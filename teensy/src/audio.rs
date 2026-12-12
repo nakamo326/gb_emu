@@ -1,23 +1,27 @@
-/// I2S オーディオ出力 (MAX98357A / PCM5102A 向け)。
+/// I2S オーディオ出力 (MAX98357A 向け, SAI2 TX)。
 ///
-/// # ピン割り当て (Teensy 4.1, SAI1 TX)
+/// # ピン割り当て (Teensy 4.1, SAI2 TX)
 ///
-/// | 信号          | Teensy ピン | パッド         | 備考                        |
-/// |--------------|------------|---------------|-----------------------------|
-/// | SAI1_TX_DATA | 7          | GPIO_B1_01    | MAX98357A DIN               |
-/// | SAI1_TX_BCLK | 26         | GPIO_AD_B1_14 | MAX98357A BCLK              |
-/// | SAI1_TX_SYNC | 27         | GPIO_AD_B1_15 | MAX98357A LRC               |
-/// | SAI1_MCLK    | 23         | GPIO_AD_B1_09 | 未接続。API 要件で渡すだけで、real-cart では初期化後にカートの D7 (GPIO) へ切り替え直す |
+/// | 信号          | Teensy ピン | パッド       | 備考                                                   |
+/// |--------------|------------|-------------|--------------------------------------------------------|
+/// | SAI2_TX_DATA | 2          | GPIO_EMC_04 | MAX98357A DIN (Left L4)                                |
+/// | SAI2_TX_SYNC | 3          | GPIO_EMC_05 | MAX98357A LRC (Left L5)                                |
+/// | SAI2_TX_BCLK | 4          | GPIO_EMC_06 | MAX98357A BCLK (Left L6)                               |
+/// | SAI2_MCLK    | 33         | GPIO_EMC_07 | 未接続。API 要件で渡すだけで、real-cart では初期化後に A15 (GPIO) へ復帰 |
+///
+/// L4–L6 に 3 本連続配置し、Display (P8–P13) から物理的に隔離している。
 ///
 /// # クロック
 ///
-/// BSP が PLL4 を設定済み: SAI1_FREQUENCY ≈ 11,293,920 Hz
+/// `teensy4-bsp` は PLL4 (Audio PLL = 677,635,200 Hz) と SAI2 クロックゲートを有効化するが、
+/// SAI2 のクロックルート自体は未設定のため `SaiAudio::new` 内で PLL4 / prediv(4) / podf(15)
+/// = 11,293,920 Hz を明示設定する (BSP の SAI1 と同一)。
 /// bclk_div(8) → BCLK = 11,293,920 / 8 ≈ 1,411,740 Hz ≈ 44100 × 32 ✓
 ///
 /// # アーキテクチャ
 ///
 /// `push()` はリングバッファ (1024 フレーム ≈ 23ms) に書き込む。
-/// SAI1 割り込みが FIFO が枯渇するたびにリングバッファから FIFO を補充する。
+/// SAI2 割り込みが FIFO が枯渇するたびにリングバッファから FIFO を補充する。
 ///
 /// # ペーシング (オーディオマスター同期)
 ///
@@ -34,23 +38,23 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use cortex_m::peripheral::DWT;
 
 use teensy4_bsp as bsp;
+use bsp::hal::ccm::{self, clock_gate};
 use bsp::hal::iomuxc::{
-    consts::U1,
-    sai as iomuxc_sai,
+    self, consts::U2, sai as iomuxc_sai, Config, DriveStrength, SlewRate, Speed,
 };
 use bsp::hal::sai::{bclk_div, Interrupts, PackingNone, Pins as SaiPins, Sai, SaiConfig, Status, Tx};
 use bsp::ral;
 
 use gb_core::platform::AudioSink;
 
-type SaiTx = Tx<1, 16, 2, PackingNone>;
+type SaiTx = Tx<2, 16, 2, PackingNone>;
 
 // --- SAI TX (main で初期化後は割り込みハンドラのみが使用) ---
 struct SaiCell(UnsafeCell<Option<SaiTx>>);
 unsafe impl Sync for SaiCell {}
 static SAI_TX: SaiCell = SaiCell(UnsafeCell::new(None));
 
-// --- SPSC リングバッファ (producer = push, consumer = SAI1 割り込み) ---
+// --- SPSC リングバッファ (producer = push, consumer = SAI2 割り込み) ---
 const RING_SIZE: usize = 1024; // 2 の累乗
 
 struct RingBuf {
@@ -78,55 +82,71 @@ const STALL_TIMEOUT_CYCLES: u32 = bsp::board::ARM_FREQUENCY / 1000;
 // 出力音量 (0.0-1.0)。
 const VOLUME: f32 = 0.2;
 
+// SAI2 クロック分周 (BSP の SAI1 と同一: PLL4 / 4 / 15 = 11,293,920 Hz)。
+const SAI2_CLK_PREDIVIDER: u32 = 4;
+const SAI2_CLK_DIVIDER: u32 = 15;
+
+// SAI 出力ピンのエッジを鈍らせ、BCLK クロストークを源で低減する pad 設定。
+// 駆動強度最弱 (DSE=1=150Ω)・SPEED 低・スルーレート遅・プル/キーパーなし (= 0x0008)。
+// BCLK は 1.4MHz なのでエッジが緩くても I2S 動作・音質に影響しない。
+const SOFT_SAI_CFG: Config = Config::zero()
+    .set_drive_strength(DriveStrength::R0)
+    .set_speed(Speed::Low)
+    .set_slew_rate(SlewRate::Slow);
+
 pub struct SaiAudio;
 
 impl SaiAudio {
-    /// SAI1 TX を初期化して `SaiAudio` を返す。
+    /// SAI2 TX を初期化して `SaiAudio` を返す。
     ///
-    /// - `p7`  : GPIO_B1_01   → SAI1_TX_DATA
-    /// - `p23` : GPIO_AD_B1_09 → SAI1_MCLK (MAX98357A 未使用、API 要件)
-    /// - `p26` : GPIO_AD_B1_14 → SAI1_TX_BCLK
-    /// - `p27` : GPIO_AD_B1_15 → SAI1_TX_SYNC
+    /// - `p2`  : GPIO_EMC_04 → SAI2_TX_DATA
+    /// - `p33` : GPIO_EMC_07 → SAI2_MCLK (MAX98357A 未使用、API 要件。IOMUXC_GPR1::SAI2_MCLK_DIR=0 のため無出力)
+    /// - `p4`  : GPIO_EMC_06 → SAI2_TX_BCLK
+    /// - `p3`  : GPIO_EMC_05 → SAI2_TX_SYNC
     ///
-    /// 呼び出し側で `NVIC::unmask(bsp::interrupt::SAI1)` を行うこと。
-    pub fn new(
-        sai1: ral::sai::SAI1,
-        p7: impl iomuxc_sai::Pin<U1, Signal = iomuxc_sai::TxData>,
-        p23: impl iomuxc_sai::Pin<U1, Signal = iomuxc_sai::Mclk>,
-        p26: impl iomuxc_sai::Pin<U1, Signal = iomuxc_sai::TxBclk>,
-        p27: impl iomuxc_sai::Pin<U1, Signal = iomuxc_sai::TxSync>,
-    ) -> Self {
+    /// 呼び出し側で `NVIC::unmask(bsp::interrupt::SAI2)` を行うこと。
+    pub fn new<Data, Mclk, Bclk, Sync>(
+        ccm: &mut ral::ccm::CCM,
+        sai2: ral::sai::SAI2,
+        mut data: Data,
+        mclk: Mclk,
+        mut bclk: Bclk,
+        mut sync: Sync,
+    ) -> Self
+    where
+        Data: iomuxc_sai::Pin<U2, Signal = iomuxc_sai::TxData>,
+        Mclk: iomuxc_sai::Pin<U2, Signal = iomuxc_sai::Mclk>,
+        Bclk: iomuxc_sai::Pin<U2, Signal = iomuxc_sai::TxBclk>,
+        Sync: iomuxc_sai::Pin<U2, Signal = iomuxc_sai::TxSync>,
+    {
+        // SAI2 クロックルートを Audio PLL (PLL4) 由来に設定 (BSP は SAI1 のみ設定するため)。
+        clock_gate::sai::<2>().set(ccm, clock_gate::OFF);
+        ccm::sai_clk::set_selection::<2>(ccm, ccm::sai_clk::Selection::Pll4);
+        ccm::sai_clk::set_predivider::<2>(ccm, SAI2_CLK_PREDIVIDER);
+        ccm::sai_clk::set_divider::<2>(ccm, SAI2_CLK_DIVIDER);
+        clock_gate::sai::<2>().set(ccm, clock_gate::ON);
+
+        // sai::prepare は mux/daisy のみ触り PAD_CTL を上書きしないため、ここでエッジを鈍らせる。
+        iomuxc::configure(&mut data, SOFT_SAI_CFG);
+        iomuxc::configure(&mut bclk, SOFT_SAI_CFG);
+        iomuxc::configure(&mut sync, SOFT_SAI_CFG);
+
         // from_tx() が内部で sai::prepare() を呼び出してピンの IOMUXC を設定する。
         let sai = Sai::from_tx(
-            sai1,
-            p23,
-            SaiPins { sync: p27, bclk: p26, data: p7 },
+            sai2,
+            mclk,
+            SaiPins { sync, bclk, data },
         );
 
         // 16-bit ステレオ、44100 Hz、bclk_div(8) で分割
         let (Some(mut tx), _) = sai.split::<16, 2, PackingNone>(&SaiConfig::i2s(bclk_div(8)))
         else {
-            panic!("SAI1 TX init failed");
+            panic!("SAI2 TX init failed");
         };
 
         // 起動直後のアンダーランを防ぐため FIFO をサイレンスで事前充填
         for _ in 0..16 {
             tx.write_frame(0, [0u16, 0u16]);
-        }
-
-        // [対策検証] SAI 出力ピンのエッジを鈍らせ、BCLK クロストークを源で低減する。
-        // sai::prepare は mux/daisy のみ設定し SW_PAD_CTL は既定値(強駆動・SPEED中)のまま。
-        // ここで駆動強度を最弱(DSE=1=150Ω)・SPEED 低・スルーレート遅に落とす。BCLK は
-        // 1.4MHz なのでエッジが緩くても I2S 動作・音質に影響しない。結合は dV/dt に比例する
-        // ため、エッジを鈍らせれば DC 線に乗るグリッチが閾値を越えにくくなる。
-        //   pin26 BCLK=GPIO_AD_B1_14(0x401F_8324), pin27 LRCLK=GPIO_AD_B1_15(0x401F_8328),
-        //   pin7 DATA=GPIO_B1_01(0x401F_8370)
-        //   値 0x0008: DSE=1(bit3), SPEED=0, SRE=0(遅スルー), keeper/pull なし
-        unsafe {
-            const SOFT: u32 = 0x0000_0008;
-            core::ptr::write_volatile(0x401F_8324 as *mut u32, SOFT); // BCLK
-            core::ptr::write_volatile(0x401F_8328 as *mut u32, SOFT); // LRCLK
-            core::ptr::write_volatile(0x401F_8370 as *mut u32, SOFT); // DATA
         }
 
         // FIFO が枯渇しかけたら割り込みで補充する
@@ -168,7 +188,7 @@ impl AudioSink for SaiAudio {
                 }
                 if DWT::cycle_count().wrapping_sub(start) > STALL_TIMEOUT_CYCLES {
                     PACING_DISABLED.store(true, Ordering::Relaxed);
-                    log::warn!("SAI1 stalled: audio pacing disabled");
+                    log::warn!("SAI2 stalled: audio pacing disabled");
                     return;
                 }
             }
@@ -190,11 +210,11 @@ impl AudioSink for SaiAudio {
     }
 }
 
-/// SAI1 割り込みハンドラ本体。`main.rs` の `#[bsp::rt::interrupt] fn SAI1()` から呼ぶ。
+/// SAI2 割り込みハンドラ本体。`main.rs` の `#[bsp::rt::interrupt] fn SAI2()` から呼ぶ。
 ///
 /// FIFO_REQUEST フラグが立っている間、リングバッファから SAI FIFO に補充する。
 /// リングバッファが空の場合はサイレンスで補充し、アンダーランを防ぐ。
-pub(crate) fn on_sai1_interrupt() {
+pub(crate) fn on_sai2_interrupt() {
     let tx = unsafe {
         let Some(tx) = (*SAI_TX.0.get()).as_mut() else { return };
         tx
