@@ -1,6 +1,6 @@
 # ハードウェア設計決定事項 — 実カートリッジのレベル変換
 
-更新日: 2026-09-24
+更新日: 2026-12-12
 対象: `teensy/src/cartridge.rs` / 実カートリッジ接続
 配線表: [real_cart_wiring.md](real_cart_wiring.md)
 
@@ -11,7 +11,7 @@
 | IC / バンク | DIR | /OE | 用途 |
 |---|---|---|---|
 | U1 / 1、2 | 3.3V | GND | A0–A15、常に A→B |
-| U2 / 1 | Teensy pin 33（/RD） | GND | D0–D7、/RD=H で A→B、L で B→A |
+| U2 / 1 | Teensy pin 34（/RD） | GND | D0–D7、/RD=H で A→B、L で B→A |
 | U2 / 2 | 3.3V | GND | 制御 4 本、常に A→B |
 
 4 本の /OE は GND に固定し、P42 は使用しない。カート側の /RD・/WR・/CS には、Teensy の GPIO が Hi-Z のとき非アサート側へ倒す 5V プルアップを設ける。TI は電源立ち上がり中に /OE を VCCA へプルアップし、両電源が安定してから有効化するよう指定しているため、この簡易配線はその電源シーケンスを満たさず、立ち上がり中の IC 出力状態は保証しない。[TI データシート](https://www.ti.com/lit/ds/symlink/sn74lvc16t245.pdf)
@@ -29,22 +29,22 @@ GB カート側では /RD・/WR・/CS を H に保てば待機状態になる。
 
 Teensy 側の /RD・/WR・/CS・/RESET は各 10kΩ で 3.3V へ、カート側は各 10kΩ で 5V へプルアップする。D0–D7 は Teensy 側を 47kΩ で 3.3V、カート側を 47kΩ で 5V にプルアップする。A0–A15 は両側を 47kΩ で GND へプルダウンする。未使用の U2/2 A 入力は GND、対応する B ピンは 47kΩ で GND に接続する。これらは TI が示す「A/B 両側の入力回路は常時有効」という条件に合わせ、GPIO が入力の間も信号が浮かないようにするためである。
 
-データバスの方向は Teensy pin 33 の /RD で決まる。読み取りでは /RD=L と同時に U2/1 が B→A となり、Teensy の D0–D7 は入力のまま読む。書き込みでは /RD=H で A→B とし、Teensy が D0–D7 を出力してから /WR を L にする。したがって現在の `GpioCart::read` / `write` のバス手順は維持できる。
+データバスの方向は Teensy pin 34 の /RD で決まる。読み取りでは /RD=L と同時に U2/1 が B→A となり、Teensy の D0–D7 は入力のまま読む。書き込みでは /RD=H で A→B とし、Teensy が D0–D7 を出力してから /WR を L にする。したがって現在の `GpioCart::read` / `write` のバス手順は維持できる。
 
 ## 電源と実装
 
-カート VCC は Teensy VIN（USB 5V）から供給する。U1/U2 の VCCA と VCCB それぞれに 100nF、カート VCC に 100nF と 100µF を置く。採用する `SN74LVC16T245DGGR` は TSSOP-48（0.5mm ピッチ）。ピン番号と接続は [配線ガイド](real_cart_wiring.md) を参照する。実機はまだ未検証のため、通電前の電源・/OE・DIR の導通確認と段階的な読み書き確認が必要。
+カート VCC は Teensy VIN（USB 5V / PCB では 5V 昇圧レール）から供給する。U1/U2 の VCCA と VCCB それぞれに 100nF、カート VCC に 100nF と 100µF を置く。採用する `SN74LVC16T245DGGR` は TSSOP-48（0.5mm ピッチ）。ピン番号と接続は [配線ガイド](real_cart_wiring.md) を参照する。
 
 ## 関連する固定ピン
 
 | 信号 | Teensy pin | 備考 |
 |---|---:|---|
-| D0–D7 | 14、15、40、41、17、16、22、23 | GPIO1[18–25]。pin 23 は SAI1_MCLK と共用 |
-| A0–A9 | 19、18、38、39、24、25、0、1、20、21 | GPIO1 の非連続ビット |
-| A10–A15 | 2、3、4、5、6、8 | pin 8 はディスプレイ RST から転用 |
-| /RD、/WR、/CS、/RESET | 33、34、35、37 | /RESET は MBC 初期化パルス |
+| D0–D7 | 14、15、40、41、17、16、22、23 | GPIO1[18–25] 連続（右側） |
+| A0–A8 | 0、1、5、6、7、10、12、24、25 | 左側 上→下 単調配置（P10/P12 は LPSPI4 から解放） |
+| A9–A15 | 21、20、19、18、39、38、33 | 右側 上→下 単調配置（pin 33 は SAI2_MCLK 初期化後に GPIO 復帰） |
+| /RD、/WR、/CS、/RESET | 34、35、36、37 | 右側下端 4 本連続・すべて GPIO2。/RD は U2/1 DIR へ直結 |
 
-ディスプレイ RST は 3.3V 直結、CLK と AUDIO_IN は未接続。
+ディスプレイ RST は 3.3V 直結、CS は GND 固定、BL_PWM は pin 8、CLK と AUDIO_IN は未接続。
 
 ## 旧案からの変更
 
