@@ -6,6 +6,7 @@ Teensy 側の **P0〜P41** を、現在の [`teensy/src/main.rs`](../teensy/src/
 
 - **通常ビルド**: ROM を Flash に埋め込む。カートリッジ用ピンはファームウェアから設定しない。
 - **`real-cart` ビルド**: `make FEATURES=real-cart build`。実 GB カートリッジ用のアドレス、データ、制御線を追加する。
+- 旧ピンアサイン（`aa3febe`）からの差分とブレッドボード差し替え手順は[ピンアサイン変更ガイド](teensy_pin_migration_guide.md)を参照。
 表の「同左」は通常ビルドと同じ用途、`—` はそのビルドで用途を割り当てていないことを示す。`real-cart` ビルドでは P0〜P41 の全 42 ピンを無駄なく割り当てている。
 
 | Teensy ピン | 物理位置 | 通常ビルド | `real-cart` ビルド | GPIO / 周辺機能 |
