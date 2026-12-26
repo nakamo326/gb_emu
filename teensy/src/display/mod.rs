@@ -123,12 +123,17 @@ where
 
     fn cmd(&mut self, c: u8) {
         let _ = self.dc.set_low();
+        // CS=GND 固定時、DC 切替の整定と LPSPI flush() のクロックドメイン遅延に対する余裕を確保
+        cortex_m::asm::delay(600);
         let _ = self.spi.write(&[c]);
+        cortex_m::asm::delay(600);
     }
 
     fn data_pio(&mut self, d: &[u8]) {
         let _ = self.dc.set_high();
+        cortex_m::asm::delay(600);
         let _ = self.spi.write(d);
+        cortex_m::asm::delay(600);
     }
 
     fn init_panel(&mut self) {
@@ -513,6 +518,7 @@ where
 
         // 4. DC を HIGH にしてデータモードに切り替え
         let _ = self.dc.set_high();
+        cortex_m::asm::delay(600);
 
         // 5. バッファを入れ替えて DMA 開始
         self.back = 1 - self.back;

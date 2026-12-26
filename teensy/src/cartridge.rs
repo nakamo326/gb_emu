@@ -190,6 +190,18 @@ const N_RESET: u32 = 1 << 19; // P37 (GPIO_B1_03)
 /// MBC のデコード遅延の分を見込んだ余裕値。実機で詰めるなら負荷 % を見ながら縮める。
 const ACCESS_DELAY: u32 = 180;
 
+/// アドレス・データ・/CS 確定後、/RD・/WR を下げる前のセットアップ待ち (≈50ns @600MHz)。
+/// ROM キャッシュヒット時は実バスを叩かないため、連続アクセス時のセットアップ余裕を確保しても
+/// 定常時の CPU 負荷にはほぼ影響しない。
+const SETUP_DELAY: u32 = 30;
+
+/// /WR 立ち上がり（MBC / SRAM のラッチエッジ）後に /CS・データ出力を解放するまでのホールド待ち (≈100ns @600MHz)。
+/// 245 経由のスキューで /WR より先にデータピンが Hi-Z へ浮くのを防ぐ。
+const WRITE_HOLD_DELAY: u32 = 60;
+
+/// /RD 立ち上がり後、次のバスアクセス（/CS 解除・245 の DIR 切替）までのリカバリ待ち (≈50ns @600MHz)。
+const READ_RECOVERY_DELAY: u32 = 30;
+
 /// /RESET の L 保持時間と解除後の安定待ち (1ms @600MHz)。
 const RESET_DELAY: u32 = 600_000;
 
@@ -284,8 +296,8 @@ impl GpioCart {
 
     /// カートリッジヘッダから MBC 種別と ROM サイズを読み、OCRAM キャッシュを初期化する。
     fn init_rom_cache(&mut self) {
-        let cart_type = self.raw_read(0x0147);
-        let rom_size = self.raw_read(0x0148);
+        let cart_type = self.raw_read_verified(0x0147);
+        let rom_size = self.raw_read_verified(0x0148);
         self.mbc = match cart_type {
             0x00 => MbcKind::RomOnly,
             0x01..=0x03 => MbcKind::Mbc1,
@@ -327,11 +339,17 @@ impl GpioCart {
                 return i;
             }
         }
-        let evict = self.next_evict;
-        self.next_evict += 1;
-        if self.next_evict >= CACHE_SLOTS {
-            self.next_evict = 1;
+        let mut evict = self.next_evict;
+        // 現在アクティブな ROM0/ROMX スロットは絶対に追い出さない (MBC1 大容量モード対策)
+        for _ in 0..2 {
+            if evict == self.cur_slot0 || evict == self.cur_slotx {
+                evict += 1;
+                if evict >= CACHE_SLOTS {
+                    evict = 1;
+                }
+            }
         }
+        self.next_evict = if evict + 1 >= CACHE_SLOTS { 1 } else { evict + 1 };
         self.slot_bank[evict] = bank;
         unsafe {
             let cache = (*ROM_CACHE.0.get()).as_mut_ptr();
@@ -407,15 +425,32 @@ impl GpioCart {
     fn raw_read(&self, addr: u16) -> u8 {
         self.set_address(addr);
         self.select_ram(addr, true);
+        asm::delay(SETUP_DELAY);
 
         // /RD=L で 245 の DIR が Cart→Teensy に切り替わる。データピンは常時入力なので衝突しない。
         ral::write_reg!(ral::gpio, self.gpio2, DR_CLEAR, N_RD);
         asm::delay(ACCESS_DELAY);
         let val = (ral::read_reg!(ral::gpio, self.gpio1, PSR) >> DATA_SHIFT) as u8;
         ral::write_reg!(ral::gpio, self.gpio2, DR_SET, N_RD);
+        asm::delay(READ_RECOVERY_DELAY);
 
         self.select_ram(addr, false);
         val
+    }
+
+    /// コールドミス時（キャッシュへ永続格納する前）の 2 回一致読み出し。
+    /// ブレッドボードの瞬間的な接触ノイズで壊れた 1 バイトがキャッシュに固定されるのを防ぐ。
+    #[inline(never)]
+    fn raw_read_verified(&self, addr: u16) -> u8 {
+        let mut prev = self.raw_read(addr);
+        for _ in 0..4 {
+            let cur = self.raw_read(addr);
+            if cur == prev {
+                return cur;
+            }
+            prev = cur;
+        }
+        prev
     }
 
     #[inline(always)]
@@ -457,7 +492,7 @@ impl CartridgeBus for GpioCart {
                 if (cache.valid[slot][word] & bit) != 0 {
                     return cache.data[slot][off];
                 }
-                let val = self.raw_read(addr);
+                let val = self.raw_read_verified(addr);
                 cache.data[slot][off] = val;
                 cache.valid[slot][word] |= bit;
                 return val;
@@ -473,10 +508,12 @@ impl CartridgeBus for GpioCart {
         put_bits!(self.gpio1, DATA_MASK, (val as u32) << DATA_SHIFT);
         ral::modify_reg!(ral::gpio, self.gpio1, GDIR, |d| d | DATA_MASK);
         self.select_ram(addr, true);
+        asm::delay(SETUP_DELAY);
 
         ral::write_reg!(ral::gpio, self.gpio2, DR_CLEAR, N_WR);
         asm::delay(ACCESS_DELAY);
         ral::write_reg!(ral::gpio, self.gpio2, DR_SET, N_WR);
+        asm::delay(WRITE_HOLD_DELAY);
 
         self.select_ram(addr, false);
         ral::modify_reg!(ral::gpio, self.gpio1, GDIR, |d| d & !DATA_MASK);
