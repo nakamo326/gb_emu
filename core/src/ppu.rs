@@ -561,6 +561,31 @@ impl Ppu {
         }
     }
 
+    /// 次の PPU モード遷移（描画/HBlank/VBlank 境界）までの通常 M-cycle 数。LCD 無効時は `u32::MAX`。
+    #[inline(always)]
+    pub fn cycles_to_next_event(&self) -> u32 {
+        if self.lcdc & PPU_ENABLE == 0 {
+            u32::MAX
+        } else {
+            self.cycle as u32
+        }
+    }
+
+    /// `n` 通常 M-cycle 進める（呼び出し側は `n <= cycles_to_next_event()` を保証すること）。
+    /// フレーム完成 (VSync) で true を返す。
+    #[inline(always)]
+    pub fn advance(&mut self, n: u32) -> bool {
+        if n == 0 || self.lcdc & PPU_ENABLE == 0 {
+            return false;
+        }
+        if n < self.cycle as u32 {
+            self.cycle -= n as u8;
+            return false;
+        }
+        self.cycle = 1;
+        self.emulate_cycle()
+    }
+
     #[inline(always)]
     pub fn emulate_cycle(&mut self) -> bool {
         if self.lcdc & PPU_ENABLE == 0 {

@@ -73,6 +73,162 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         self.cpu.debug_regs()
     }
 
+    /// `cpu_cycles` CPU M-cycle 分だけ Timer / APU / PPU を一括進行する。
+    /// `cpu_cycles` は次の Timer IRQ および次の PPU モード遷移を超えない値であること。
+    #[inline(always)]
+    fn advance_peripherals(&mut self, cpu_cycles: u32, ds: bool) -> (bool, bool) {
+        if self.mmu.timer.advance(cpu_cycles) {
+            self.mmu.if_ |= 0x04;
+        }
+
+        let av_cycles = if ds {
+            let av = if self.av_phase {
+                (cpu_cycles + 1) >> 1
+            } else {
+                cpu_cycles >> 1
+            };
+            self.av_phase ^= (cpu_cycles & 1) != 0;
+            av
+        } else {
+            self.av_phase ^= (cpu_cycles & 1) != 0;
+            cpu_cycles
+        };
+
+        if av_cycles == 0 {
+            return (false, false);
+        }
+
+        self.mmu.apu.advance(av_cycles, &mut self.audio);
+
+        self.mmu.ppu.hblank_trigger = false;
+        let mut frame_ready = false;
+        let mut quit = false;
+        if self.mmu.ppu.advance(av_cycles) {
+            self.display.draw(self.mmu.ppu.pixel_buffer());
+            let btn = self.input.poll();
+            if btn.quit {
+                quit = true;
+            }
+            self.mmu.update_joypad(&btn);
+            frame_ready = true;
+        }
+        if self.mmu.ppu.vblank_irq {
+            self.mmu.ppu.vblank_irq = false;
+            self.mmu.if_ |= 0x01;
+        }
+        if self.mmu.ppu.stat_irq {
+            self.mmu.ppu.stat_irq = false;
+            self.mmu.if_ |= 0x02;
+        }
+        if self.mmu.ppu.hblank_trigger {
+            self.mmu.step_hblank_dma();
+        }
+        (frame_ready, quit)
+    }
+
+    /// 1 フレーム完成するまで進める高速実行ループ。
+    /// - HALT 中は次の PPU/Timer イベントまで丸ごと一括スキップ（100% サイクル厳密）
+    /// - 通常命令実行中は CPU/Timer/PPU を 1 M-cycle 厳密に刻みつつ、APU だけバッチ進行して
+    ///   blargg `instr_timing` 含め `step()` と完全一致する精度を保つ。
+    pub fn run_frame(&mut self) -> StepResult {
+        let mut pending_apu: u32 = 0;
+
+        loop {
+            let ds = self.mmu.double_speed();
+
+            // HALT 中かつ割り込み未発生: 次の PPU/Timer イベントまで丸ごとスキップ！
+            if self.cpu.is_halted()
+                && self.cpu.is_done()
+                && (self.mmu.ie & self.mmu.if_ & 0x1F) == 0
+            {
+                let to_timer = self.mmu.timer.cycles_to_irq();
+                let ppu_av = self.mmu.ppu.cycles_to_next_event();
+                let to_ppu = if ppu_av == u32::MAX {
+                    u32::MAX
+                } else if ds {
+                    if self.av_phase {
+                        ppu_av * 2 - 1
+                    } else {
+                        ppu_av * 2
+                    }
+                } else {
+                    ppu_av
+                };
+                let skip = to_timer.min(to_ppu).min(256).max(1);
+                if pending_apu > 0 {
+                    self.mmu.apu.advance(pending_apu, &mut self.audio);
+                    pending_apu = 0;
+                }
+                let (frame_ready, quit) = self.advance_peripherals(skip, ds);
+                if frame_ready || quit {
+                    return StepResult {
+                        frame_ready,
+                        quit,
+                        double_speed: self.mmu.double_speed(),
+                    };
+                }
+                continue;
+            }
+
+            // 通常実行: CPU / Timer / PPU は 1 M-cycle 厳密に進め、APU のみ遅延バッチ進行
+            if pending_apu >= 32 {
+                self.mmu.apu.advance(pending_apu, &mut self.audio);
+                pending_apu = 0;
+            }
+
+            self.cpu.emulate_cycle(&mut self.mmu);
+
+            if self.mmu.timer.emulate_cycle() {
+                self.mmu.if_ |= 0x04;
+            }
+
+            self.av_phase = !self.av_phase;
+            if self.mmu.double_speed() && self.av_phase {
+                continue;
+            }
+
+            pending_apu += 1;
+
+            self.mmu.ppu.hblank_trigger = false;
+            if self.mmu.ppu.emulate_cycle() {
+                if pending_apu > 0 {
+                    self.mmu.apu.advance(pending_apu, &mut self.audio);
+                }
+                self.display.draw(self.mmu.ppu.pixel_buffer());
+                let btn = self.input.poll();
+                let quit = btn.quit;
+                self.mmu.update_joypad(&btn);
+                if self.mmu.ppu.vblank_irq {
+                    self.mmu.ppu.vblank_irq = false;
+                    self.mmu.if_ |= 0x01;
+                }
+                if self.mmu.ppu.stat_irq {
+                    self.mmu.ppu.stat_irq = false;
+                    self.mmu.if_ |= 0x02;
+                }
+                if self.mmu.ppu.hblank_trigger {
+                    self.mmu.step_hblank_dma();
+                }
+                return StepResult {
+                    frame_ready: true,
+                    quit,
+                    double_speed: self.mmu.double_speed(),
+                };
+            }
+            if self.mmu.ppu.vblank_irq {
+                self.mmu.ppu.vblank_irq = false;
+                self.mmu.if_ |= 0x01;
+            }
+            if self.mmu.ppu.stat_irq {
+                self.mmu.ppu.stat_irq = false;
+                self.mmu.if_ |= 0x02;
+            }
+            if self.mmu.ppu.hblank_trigger {
+                self.mmu.step_hblank_dma();
+            }
+        }
+    }
+
     /// 1 M-cycle 進める。フレーム完成時に display へ draw し、入力をポーリングする。
     #[inline(always)]
     pub fn step(&mut self) -> StepResult {

@@ -1,3 +1,5 @@
+use crate::platform::AudioSink;
+
 /// Game Boy APU (Audio Processing Unit)
 ///
 /// 4チャンネル構成:
@@ -756,6 +758,98 @@ impl Apu {
         let (l, r) = self.mix_raw();
         self.cur_l = l;
         self.cur_r = r;
+    }
+
+    /// `n` 通常 M-cycle まとめて進め、生成されたサンプルを `audio` へ送出する。
+    /// イベント（Frame Sequencer / 有効チャンネルのタイマー / サンプル境界）間を一括スキップすることで
+    /// `emulate_cycle()` と 100% 同一の出力を保ちつつ呼び出しコストを大幅に削減する。
+    pub fn advance<A: AudioSink>(&mut self, mut n: u32, audio: &mut A) {
+        if n == 0 {
+            return;
+        }
+        if !self.powered {
+            self.acc_l = 0;
+            self.acc_r = 0;
+            self.acc_n = 0;
+            while n > 0 {
+                let to_sample =
+                    (CPU_M_CYCLES_PER_SEC - self.sample_frac + SAMPLE_RATE - 1) / SAMPLE_RATE;
+                let step = n.min(to_sample);
+                n -= step;
+                self.sample_frac += SAMPLE_RATE * step;
+                if self.sample_frac >= CPU_M_CYCLES_PER_SEC {
+                    self.sample_frac -= CPU_M_CYCLES_PER_SEC;
+                    audio.push(0.0, 0.0);
+                }
+            }
+            return;
+        }
+
+        while n > 0 {
+            let to_fs = FS_PERIOD - self.fs_counter;
+            let to_sample =
+                (CPU_M_CYCLES_PER_SEC - self.sample_frac + SAMPLE_RATE - 1) / SAMPLE_RATE;
+            let mut step = n.min(to_fs).min(to_sample);
+            if self.ch1.enabled {
+                let t = self.ch1.freq_timer as u32;
+                if t == 0 {
+                    step = 1;
+                } else if t < step {
+                    step = t;
+                }
+            }
+            if self.ch2.enabled {
+                let t = self.ch2.freq_timer as u32;
+                if t == 0 {
+                    step = 1;
+                } else if t < step {
+                    step = t;
+                }
+            }
+            if self.ch3.enabled {
+                let t = ((self.ch3.freq_timer as u32) + 1) >> 1;
+                if t == 0 {
+                    step = 1;
+                } else if t < step {
+                    step = t;
+                }
+            }
+            if self.ch4.enabled && (self.ch4.nr43 >> 4) < 14 {
+                let t = self.ch4.freq_timer;
+                if t == 0 {
+                    step = 1;
+                } else if t < step {
+                    step = t;
+                }
+            }
+
+            if step > 1 {
+                let skip = step - 1;
+                self.fs_counter += skip;
+                if self.ch1.enabled {
+                    self.ch1.freq_timer -= skip as u16;
+                }
+                if self.ch2.enabled {
+                    self.ch2.freq_timer -= skip as u16;
+                }
+                if self.ch3.enabled {
+                    self.ch3.freq_timer -= (skip as u16) * 2;
+                }
+                if self.ch4.enabled && (self.ch4.nr43 >> 4) < 14 {
+                    self.ch4.freq_timer -= skip;
+                }
+                self.acc_l += self.cur_l * skip;
+                self.acc_r += self.cur_r * skip;
+                self.acc_n += skip;
+                self.sample_frac += SAMPLE_RATE * skip;
+                n -= skip;
+            }
+
+            n -= 1;
+            if let Some((l, r)) = self.emulate_cycle() {
+                audio.push(l, r);
+            }
+        }
     }
 
     /// 1 M-cycle 進める。サンプリングタイミングなら `Some((left, right))` を返す。

@@ -71,6 +71,18 @@ impl Cpu {
         self.regs.pc = 0x0100;
     }
 
+    /// 命令境界にいるか
+    #[inline(always)]
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// HALT 状態か
+    #[inline(always)]
+    pub fn is_halted(&self) -> bool {
+        self.halted
+    }
+
     /// デバッグ用: 現在の PC・HALT 状態・IME。
     pub fn debug_state(&self) -> (u16, bool, bool) {
         (self.regs.pc, self.halted, self.ime)

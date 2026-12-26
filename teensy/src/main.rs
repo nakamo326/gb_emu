@@ -282,7 +282,7 @@ fn main() -> ! {
     let mut frame_start = DWT::cycle_count();
 
     loop {
-        let r = gb.step();
+        let r = gb.run_frame();
 
         if r.frame_ready {
             let now = DWT::cycle_count();
