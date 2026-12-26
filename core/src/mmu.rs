@@ -203,8 +203,12 @@ impl<C: CartridgeBus> Mmu<C> {
         }
     }
 
+    #[inline(always)]
     pub fn read(&self, addr: u16) -> u8 {
         match addr {
+            0x0100..=0x7FFF | 0xA000..=0xBFFF => self.cart.read(addr),
+            0xC000..=0xFDFF => self.wram.read(addr),
+            0xFF80..=0xFFFE => self.hram.read(addr),
             0x0000..=0x00FF => {
                 if self.bootrom.is_active() {
                     self.bootrom.read(addr)
@@ -212,9 +216,7 @@ impl<C: CartridgeBus> Mmu<C> {
                     self.cart.read(addr)
                 }
             }
-            0x0100..=0x7FFF | 0xA000..=0xBFFF => self.cart.read(addr),
-            0x8000..=0x9FFF => self.ppu.read(addr),
-            0xFE00..=0xFE9F => self.ppu.read(addr),
+            0x8000..=0x9FFF | 0xFE00..=0xFE9F => self.ppu.read(addr),
             0xFF00 => self.joypad.read(),
             0xFF01 => self.serial_data,
             0xFF02 => 0x7E, // シリアル制御（転送完了）
@@ -234,9 +236,7 @@ impl<C: CartridgeBus> Mmu<C> {
                 }
             }
             0xFF70 => self.wram.read_svbk(),
-            0xC000..=0xFDFF => self.wram.read(addr),
             0xFF50 => 0xFF,
-            0xFF80..=0xFFFE => self.hram.read(addr),
             0xFFFF => self.ie,
             _ => 0xFF,
         }

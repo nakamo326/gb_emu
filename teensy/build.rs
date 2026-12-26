@@ -56,14 +56,14 @@ fn build_runtime() {
         .stack_size_env_override("TEENSY4_STACK_SIZE")
         .vectors(Memory::Dtcm)
         .text(Memory::Itcm)
-        // ROM は include_bytes! で .rodata に埋め込まれ最大数 MB になり得るため、
-        // RAM にコピーせず Flash 上 (XIP) に置く。
-        //
-        // 【将来】ROM を SDカードや実カートリッジから読むようになり include_bytes! を
-        // やめたら、.rodata は小さな定数のみになる。その場合はこの行を削除して
-        // imxrt-rt のデフォルト (OCRAM) に戻すと、オンチップ RAM 読み出しで高速化できる。
-        // 詳細: docs/teensy_setup_guide.md「rodata のメモリ配置」
-        .rodata(Memory::Flash)
+        // ROM 埋め込みビルドでは .rodata に数 MB の ROM が入るため Flash (XIP) に置く。
+        // real-cart では ROM を埋め込まず .rodata は十数 KB の定数・LUT のみなので、
+        // OCRAM に配置して高速に読めるようにする。
+        .rodata(if std::env::var_os("CARGO_FEATURE_REAL_CART").is_some() {
+            Memory::Ocram
+        } else {
+            Memory::Flash
+        })
         .data(Memory::Dtcm)
         .bss(Memory::Dtcm)
         .uninit(Memory::Ocram)

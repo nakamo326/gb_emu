@@ -147,15 +147,16 @@ impl Channel1 {
         self.nr14 = (self.nr14 & 0xF8) | ((freq >> 8) as u8 & 0x07);
     }
 
-    /// M-cycle ごとに周波数タイマーを進める
-    fn tick(&mut self) {
-        if self.freq_timer > 0 {
+    /// M-cycle ごとに周波数タイマーを進める。波形が変化しうるタイミングなら true を返す。
+    #[inline(always)]
+    fn tick(&mut self) -> bool {
+        if self.freq_timer > 1 {
             self.freq_timer -= 1;
+            return false;
         }
-        if self.freq_timer == 0 {
-            self.freq_timer = (2048 - self.freq_val()) as u16;
-            self.duty_pos = (self.duty_pos + 1) & 7;
-        }
+        self.freq_timer = (2048 - self.freq_val()) as u16;
+        self.duty_pos = (self.duty_pos + 1) & 7;
+        self.enabled
     }
 
     /// Trigger (NR14 bit7 書き込み)
@@ -334,14 +335,15 @@ impl Channel2 {
         self.nr23 as u16 | ((self.nr24 as u16 & 0x07) << 8)
     }
 
-    fn tick(&mut self) {
-        if self.freq_timer > 0 {
+    #[inline(always)]
+    fn tick(&mut self) -> bool {
+        if self.freq_timer > 1 {
             self.freq_timer -= 1;
+            return false;
         }
-        if self.freq_timer == 0 {
-            self.freq_timer = (2048 - self.freq_val()) as u16;
-            self.duty_pos = (self.duty_pos + 1) & 7;
-        }
+        self.freq_timer = (2048 - self.freq_val()) as u16;
+        self.duty_pos = (self.duty_pos + 1) & 7;
+        self.enabled
     }
 
     fn trigger(&mut self) {
@@ -451,14 +453,15 @@ impl Channel3 {
     }
 
     #[inline(always)]
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
         // CH3 の周期は (2048 - freq_val) * 2 T-cycles。
         // 1 M-cycle = 4 T-cycles なので、1 M-cycle あたり 2 回 (各 2 T-cycles) 進めることで
         // 実機と同じ周波数 (65,536 / (2048 - freq_val) Hz) を再現する。
         if self.freq_timer > 2 {
             self.freq_timer -= 2;
-            return;
+            return false;
         }
+        let mut stepped = false;
         for _ in 0..2 {
             if self.freq_timer > 0 {
                 self.freq_timer -= 1;
@@ -466,8 +469,10 @@ impl Channel3 {
             if self.freq_timer == 0 {
                 self.freq_timer = 2048 - self.freq_val();
                 self.wave_pos = (self.wave_pos + 1) & 31;
+                stepped = true;
             }
         }
+        stepped && self.enabled
     }
 
     fn trigger(&mut self) {
@@ -598,25 +603,26 @@ impl Channel4 {
         divisor << clock_shift
     }
 
-    fn tick(&mut self) {
+    #[inline(always)]
+    fn tick(&mut self) -> bool {
         // clock_shift が 14 または 15 のときは LFSR はクロックされない（実機仕様）
         if (self.nr43 >> 4) >= 14 {
-            return;
+            return false;
         }
-        if self.freq_timer > 0 {
+        if self.freq_timer > 1 {
             self.freq_timer -= 1;
+            return false;
         }
-        if self.freq_timer == 0 {
-            self.freq_timer = self.timer_period();
-            // LFSR: XOR bit0 と bit1
-            let xor_bit = (self.lfsr & 1) ^ ((self.lfsr >> 1) & 1);
-            self.lfsr >>= 1;
-            self.lfsr |= xor_bit << 14;
-            // 7ビットモード
-            if self.nr43 & 0x08 != 0 {
-                self.lfsr = (self.lfsr & !0x40) | (xor_bit << 6);
-            }
+        self.freq_timer = self.timer_period();
+        // LFSR: XOR bit0 と bit1
+        let xor_bit = (self.lfsr & 1) ^ ((self.lfsr >> 1) & 1);
+        self.lfsr >>= 1;
+        self.lfsr |= xor_bit << 14;
+        // 7ビットモード
+        if self.nr43 & 0x08 != 0 {
+            self.lfsr = (self.lfsr & !0x40) | (xor_bit << 6);
         }
+        self.enabled
     }
 
     fn trigger(&mut self) {
@@ -719,6 +725,9 @@ pub struct Apu {
     acc_l: u32,
     acc_r: u32,
     acc_n: u32,
+    // 現在の mix_raw() キャッシュ (いずれかのチャンネル出力やレジスタが変わったときだけ再計算)
+    cur_l: u32,
+    cur_r: u32,
 }
 
 impl Apu {
@@ -737,10 +746,20 @@ impl Apu {
             acc_l: 0,
             acc_r: 0,
             acc_n: 0,
+            cur_l: 0,
+            cur_r: 0,
         }
     }
 
+    #[inline(always)]
+    fn refresh_mix(&mut self) {
+        let (l, r) = self.mix_raw();
+        self.cur_l = l;
+        self.cur_r = r;
+    }
+
     /// 1 M-cycle 進める。サンプリングタイミングなら `Some((left, right))` を返す。
+    #[inline(always)]
     pub fn emulate_cycle(&mut self) -> Option<(f32, f32)> {
         if !self.powered {
             // 無音サンプルでカウンタを回す
@@ -756,22 +775,26 @@ impl Apu {
         }
 
         // 1. Frame Sequencer クロック
+        let mut dirty = false;
         self.fs_counter += 1;
         if self.fs_counter >= FS_PERIOD {
             self.fs_counter = 0;
             self.clock_frame_sequencer();
+            dirty = true;
         }
 
         // 2. 各チャンネルの周波数タイマーを進める
-        self.ch1.tick();
-        self.ch2.tick();
-        self.ch3.tick();
-        self.ch4.tick();
+        dirty |= self.ch1.tick();
+        dirty |= self.ch2.tick();
+        dirty |= self.ch3.tick();
+        dirty |= self.ch4.tick();
 
-        // 3. ミキサー出力を毎サイクル整数積算 (ボックスフィルタ。struct のコメント参照)
-        let (l, r) = self.mix_raw();
-        self.acc_l += l;
-        self.acc_r += r;
+        // 3. 出力が変化しうるサイクルだけ mix_raw() を再計算し、毎サイクル整数積算
+        if dirty {
+            self.refresh_mix();
+        }
+        self.acc_l += self.cur_l;
+        self.acc_r += self.cur_r;
         self.acc_n += 1;
 
         // 4. サンプリング判定: 前回サンプル以降の平均を出力する
@@ -901,15 +924,21 @@ impl Apu {
                     self.ch4.reset();
                     self.nr50 = 0;
                     self.nr51 = 0;
+                    self.cur_l = 0;
+                    self.cur_r = 0;
                 } else if !was_powered && self.powered {
                     // 電源 ON: Frame Sequencer リセット
                     self.fs_step = 0;
                     self.fs_counter = 0;
+                    self.refresh_mix();
                 }
                 return;
             }
             0xFF30..=0xFF3F => {
                 self.ch3.write(addr, val);
+                if self.powered {
+                    self.refresh_mix();
+                }
                 return;
             }
             _ => {}
@@ -929,7 +958,8 @@ impl Apu {
             0xFF20..=0xFF23 => self.ch4.write(addr, val),
             0xFF24 => self.nr50 = val,
             0xFF25 => self.nr51 = val,
-            _ => {}
+            _ => return,
         }
+        self.refresh_mix();
     }
 }

@@ -1,3 +1,6 @@
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+
 use bsp::hal::gpio::Port;
 use bsp::pins::t41::{
     P0, P1, P5, P6, P7, P10, P12, P14, P15, P16, P17, P18, P19, P20, P21, P22, P23, P24, P25,
@@ -29,10 +32,50 @@ use teensy4_bsp as bsp;
 /// - A15 を省略すると MBC が外部 RAM アクセスを ROM 域 (レジスタ書き込み・ROM 選択) と
 ///   誤認するため、A15 は必須。
 /// - CLK / AUDIO_IN は未接続でよい。
+/// OCRAM2 (.uninit, 512KB) に置く実カート ROM キャッシュ。
+/// 24 スロット × (16KB データ + 2KB 有効ビットマップ) = 432KB。
+/// 外部 RAM (0xA000-0xBFFF) や RTC はキャッシュせず常に実カートへ直接アクセスする。
+const BANK_SIZE: usize = 0x4000;
+const VALID_WORDS: usize = BANK_SIZE / 32; // 512 u32 = 2KB / スロット
+const CACHE_SLOTS: usize = 24;
+const BANK_NONE: u16 = 0xFFFF;
+
+struct RomCache {
+    data: [[u8; BANK_SIZE]; CACHE_SLOTS],
+    valid: [[u32; VALID_WORDS]; CACHE_SLOTS],
+}
+
+struct RomCacheCell(UnsafeCell<MaybeUninit<RomCache>>);
+unsafe impl Sync for RomCacheCell {}
+
+#[unsafe(link_section = ".uninit")]
+static ROM_CACHE: RomCacheCell = RomCacheCell(UnsafeCell::new(MaybeUninit::uninit()));
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MbcKind {
+    RomOnly,
+    Mbc1,
+    Mbc2,
+    Mbc3,
+    Mbc5,
+    Unknown,
+}
+
 pub struct GpioCart {
     gpio1: GPIO1,
     gpio2: GPIO2,
     gpio4: GPIO4,
+    mbc: MbcKind,
+    rom_bank_mask: u16,
+    mbc1_lo: u8,
+    mbc1_hi: u8,
+    mbc1_mode: u8,
+    rom0_bank: u16,
+    romx_bank: u16,
+    slot_bank: [u16; CACHE_SLOTS],
+    cur_slot0: usize,
+    cur_slotx: usize,
+    next_evict: usize,
 }
 
 /// 信号名で束ねたカートリッジ用ピン。
@@ -171,11 +214,22 @@ impl GpioCart {
         pins: CartPins,
     ) -> Self {
         // Safety: 以後このドライバは DR_SET/DR_CLEAR/GDIR/PSR の担当ビットしか触らない。
-        let cart = unsafe {
+        let mut cart = unsafe {
             Self {
                 gpio1: GPIO1::instance(),
                 gpio2: GPIO2::instance(),
                 gpio4: GPIO4::instance(),
+                mbc: MbcKind::Unknown,
+                rom_bank_mask: 0x01,
+                mbc1_lo: 1,
+                mbc1_hi: 0,
+                mbc1_mode: 0,
+                rom0_bank: 0,
+                romx_bank: 1,
+                slot_bank: [BANK_NONE; CACHE_SLOTS],
+                cur_slot0: 0,
+                cur_slotx: 1,
+                next_evict: 1,
             }
         };
 
@@ -224,7 +278,144 @@ impl GpioCart {
         ral::write_reg!(ral::gpio, cart.gpio2, DR_SET, N_RESET);
         asm::delay(RESET_DELAY);
 
+        cart.init_rom_cache();
         cart
+    }
+
+    /// カートリッジヘッダから MBC 種別と ROM サイズを読み、OCRAM キャッシュを初期化する。
+    fn init_rom_cache(&mut self) {
+        let cart_type = self.raw_read(0x0147);
+        let rom_size = self.raw_read(0x0148);
+        self.mbc = match cart_type {
+            0x00 => MbcKind::RomOnly,
+            0x01..=0x03 => MbcKind::Mbc1,
+            0x05..=0x06 => MbcKind::Mbc2,
+            0x0F..=0x13 => MbcKind::Mbc3,
+            0x19..=0x1E => MbcKind::Mbc5,
+            _ => MbcKind::Unknown,
+        };
+        if rom_size > 8 {
+            // 未挿入・読取異常時はキャッシュ無効化 (直読にフォールバック)
+            self.mbc = MbcKind::Unknown;
+            return;
+        }
+        let num_banks = 2u16 << rom_size; // 2..=512
+        self.rom_bank_mask = num_banks - 1;
+        self.rom0_bank = 0;
+        self.romx_bank = 1 & self.rom_bank_mask;
+        self.slot_bank = [BANK_NONE; CACHE_SLOTS];
+        self.slot_bank[0] = 0;
+        self.slot_bank[1] = self.romx_bank;
+        self.cur_slot0 = 0;
+        self.cur_slotx = if self.romx_bank == 0 { 0 } else { 1 };
+        self.next_evict = 2;
+
+        // Safety: GpioCart は単一インスタンス・メインスレッド専用。valid ビットマップのみ 0 初期化。
+        unsafe {
+            let cache = (*ROM_CACHE.0.get()).as_mut_ptr();
+            core::ptr::write_bytes((*cache).valid.as_mut_ptr(), 0, CACHE_SLOTS);
+        }
+    }
+
+    #[inline(always)]
+    fn slot_for_bank(&mut self, bank: u16) -> usize {
+        if bank == 0 {
+            return 0;
+        }
+        for i in 1..CACHE_SLOTS {
+            if self.slot_bank[i] == bank {
+                return i;
+            }
+        }
+        let evict = self.next_evict;
+        self.next_evict += 1;
+        if self.next_evict >= CACHE_SLOTS {
+            self.next_evict = 1;
+        }
+        self.slot_bank[evict] = bank;
+        unsafe {
+            let cache = (*ROM_CACHE.0.get()).as_mut_ptr();
+            core::ptr::write_bytes((*cache).valid[evict].as_mut_ptr(), 0, VALID_WORDS);
+        }
+        evict
+    }
+
+    #[inline(always)]
+    fn update_mbc_bank(&mut self, addr: u16, val: u8) {
+        let prev0 = self.rom0_bank;
+        let prevx = self.romx_bank;
+        match self.mbc {
+            MbcKind::RomOnly | MbcKind::Unknown => return,
+            MbcKind::Mbc1 => match addr {
+                0x2000..=0x3FFF => {
+                    let lo = val & 0x1F;
+                    self.mbc1_lo = if lo == 0 { 1 } else { lo };
+                }
+                0x4000..=0x5FFF => {
+                    self.mbc1_hi = val & 0x03;
+                }
+                0x6000..=0x7FFF => {
+                    self.mbc1_mode = val & 0x01;
+                }
+                _ => return,
+            },
+            MbcKind::Mbc2 => {
+                if addr < 0x4000 && (addr & 0x0100) != 0 {
+                    let b = val & 0x0F;
+                    self.romx_bank = (if b == 0 { 1 } else { b }) as u16 & self.rom_bank_mask;
+                } else {
+                    return;
+                }
+            }
+            MbcKind::Mbc3 => {
+                if (0x2000..=0x3FFF).contains(&addr) {
+                    let b = val & 0x7F;
+                    self.romx_bank = (if b == 0 { 1 } else { b }) as u16 & self.rom_bank_mask;
+                } else {
+                    return;
+                }
+            }
+            MbcKind::Mbc5 => match addr {
+                0x2000..=0x2FFF => {
+                    self.romx_bank = ((self.romx_bank & 0x100) | val as u16) & self.rom_bank_mask;
+                }
+                0x3000..=0x3FFF => {
+                    self.romx_bank =
+                        ((self.romx_bank & 0x0FF) | (((val & 1) as u16) << 8)) & self.rom_bank_mask;
+                }
+                _ => return,
+            },
+        }
+        if self.mbc == MbcKind::Mbc1 {
+            let hi = (self.mbc1_hi as u16) << 5;
+            self.rom0_bank = if self.mbc1_mode != 0 {
+                hi & self.rom_bank_mask
+            } else {
+                0
+            };
+            self.romx_bank = (hi | self.mbc1_lo as u16) & self.rom_bank_mask;
+        }
+        if self.rom0_bank != prev0 {
+            self.cur_slot0 = self.slot_for_bank(self.rom0_bank);
+        }
+        if self.romx_bank != prevx {
+            self.cur_slotx = self.slot_for_bank(self.romx_bank);
+        }
+    }
+
+    #[inline(always)]
+    fn raw_read(&self, addr: u16) -> u8 {
+        self.set_address(addr);
+        self.select_ram(addr, true);
+
+        // /RD=L で 245 の DIR が Cart→Teensy に切り替わる。データピンは常時入力なので衝突しない。
+        ral::write_reg!(ral::gpio, self.gpio2, DR_CLEAR, N_RD);
+        asm::delay(ACCESS_DELAY);
+        let val = (ral::read_reg!(ral::gpio, self.gpio1, PSR) >> DATA_SHIFT) as u8;
+        ral::write_reg!(ral::gpio, self.gpio2, DR_SET, N_RD);
+
+        self.select_ram(addr, false);
+        val
     }
 
     #[inline(always)]
@@ -250,18 +441,29 @@ impl GpioCart {
 }
 
 impl CartridgeBus for GpioCart {
+    #[inline(always)]
     fn read(&self, addr: u16) -> u8 {
-        self.set_address(addr);
-        self.select_ram(addr, true);
-
-        // /RD=L で 245 の DIR が Cart→Teensy に切り替わる。データピンは常時入力なので衝突しない。
-        ral::write_reg!(ral::gpio, self.gpio2, DR_CLEAR, N_RD);
-        asm::delay(ACCESS_DELAY);
-        let val = (ral::read_reg!(ral::gpio, self.gpio1, PSR) >> DATA_SHIFT) as u8;
-        ral::write_reg!(ral::gpio, self.gpio2, DR_SET, N_RD);
-
-        self.select_ram(addr, false);
-        val
+        if addr < 0x8000 && self.mbc != MbcKind::Unknown {
+            let (slot, off) = if addr < 0x4000 {
+                (self.cur_slot0, addr as usize)
+            } else {
+                (self.cur_slotx, (addr - 0x4000) as usize)
+            };
+            let word = off >> 5;
+            let bit = 1u32 << (off & 31);
+            // Safety: メインスレッド専用 (USB/SAI2 割り込みは GpioCart を参照しない)。
+            unsafe {
+                let cache = &mut *(*ROM_CACHE.0.get()).as_mut_ptr();
+                if (cache.valid[slot][word] & bit) != 0 {
+                    return cache.data[slot][off];
+                }
+                let val = self.raw_read(addr);
+                cache.data[slot][off] = val;
+                cache.valid[slot][word] |= bit;
+                return val;
+            }
+        }
+        self.raw_read(addr)
     }
 
     fn write(&mut self, addr: u16, val: u8) {
@@ -278,5 +480,9 @@ impl CartridgeBus for GpioCart {
 
         self.select_ram(addr, false);
         ral::modify_reg!(ral::gpio, self.gpio1, GDIR, |d| d & !DATA_MASK);
+
+        if addr < 0x8000 {
+            self.update_mbc_bank(addr, val);
+        }
     }
 }

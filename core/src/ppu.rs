@@ -244,21 +244,6 @@ impl Ppu {
         }
     }
 
-    /// タイルデータ 1 ピクセルを取得する。`vram_bank` で参照バンクを指定（Phase 3 で CGB 対応）。
-    fn get_pixel_from_tile(&self, tile_idx: usize, row: u8, col: u8, vram_bank: usize) -> u8 {
-        // GB タイルは 2bpp: 1 行 = 2 バイト、low/high の同ビットを組んで 1 ピクセル(0-3)。
-        // bit7 が左端なので列 col のビット位置は 7-col。
-        let r = (row * 2) as usize;
-        let c = (7 - col) as usize;
-        let tile_addr = tile_idx << 4;
-
-        let low = self.vram[vram_bank][(tile_addr | r) & 0x1FFF];
-        let high = self.vram[vram_bank][(tile_addr | (r + 1)) & 0x1FFF];
-
-        ((low >> c) & 1) | (((high >> c) & 1) << 1)
-    }
-
-
     fn render_bg(&mut self) {
         // DMG のみ: LCDC bit0=0 で BG 無効（白画面）。
         // CGB では bit0=0 は "BG master priority 無効" であり BG は普通に描画する。
@@ -267,51 +252,87 @@ impl Ppu {
             return;
         }
         let y = self.ly.wrapping_add(self.scy);
-        let tile_map = self.lcdc & BG_TILE_MAP > 0;
-        let tile_map_base = if tile_map { 0x1C00 } else { 0x1800 };
+        let tile_map_base = if self.lcdc & BG_TILE_MAP != 0 { 0x1C00 } else { 0x1800 };
+        let tile_row_base = tile_map_base + (((y >> 3) as usize) << 5);
+        let pixel_row = y & 7;
+        let unsigned_tiles = self.lcdc & TILE_DATA_ADDRESSING_MODE != 0;
+        let line_base = LCD_WIDTH * self.ly as usize;
 
-        for i in 0..LCD_WIDTH {
-            let x = (i as u8).wrapping_add(self.scx);
-            let tile_row = (y / 8) as usize;
-            let tile_col = (x / 8) as usize;
-            let tile_offset = (tile_row << 5) + tile_col;
-            let tile_addr = tile_map_base + tile_offset;
+        if self.cgb_mode {
+            let mut i = 0usize;
+            while i < LCD_WIDTH {
+                let x = (i as u8).wrapping_add(self.scx);
+                let start_col = (x & 7) as usize;
+                let count = (8 - start_col).min(LCD_WIDTH - i);
+                let tile_addr = tile_row_base + ((x >> 3) as usize);
 
-            let raw_idx = self.vram[0][tile_addr];
-            let tile_idx = if self.lcdc & TILE_DATA_ADDRESSING_MODE > 0 {
-                raw_idx as usize
-            } else {
-                (0x100i16 + (raw_idx as i8) as i16) as usize
-            };
-
-            let pixel_row = y & 7;
-            let pixel_col = x & 7;
-            let buf_idx = LCD_WIDTH * self.ly as usize + i;
-
-            if self.cgb_mode {
+                let raw_idx = self.vram[0][tile_addr];
+                let tile_idx = if unsigned_tiles {
+                    raw_idx as usize
+                } else {
+                    (0x100i16 + (raw_idx as i8) as i16) as usize
+                };
                 let attrs = self.vram[1][tile_addr];
-                let palette_num = (attrs & 0x07) as usize;
+                let pal_base = ((attrs & 0x07) as usize) * 8;
                 let vram_bank = ((attrs >> 3) & 0x01) as usize;
                 let h_flip = attrs & 0x20 != 0;
                 let v_flip = attrs & 0x40 != 0;
-                let bg_prio = attrs & 0x80 != 0;
+                let prio_bit = attrs & 0x80;
 
-                let r = if v_flip { 7 - pixel_row } else { pixel_row };
-                let c = if h_flip { 7 - pixel_col } else { pixel_col };
-                let pixel = self.get_pixel_from_tile(tile_idx, r, c, vram_bank);
+                let r = if v_flip { 7 - pixel_row } else { pixel_row } as usize;
+                let taddr = ((tile_idx << 4) | (r << 1)) & 0x1FFF;
+                let lo = self.vram[vram_bank][taddr];
+                let hi = self.vram[vram_bank][taddr + 1];
+                let pal = [
+                    u16::from_le_bytes([self.bg_palette_ram[pal_base], self.bg_palette_ram[pal_base + 1]]),
+                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 2], self.bg_palette_ram[pal_base + 3]]),
+                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 4], self.bg_palette_ram[pal_base + 5]]),
+                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 6], self.bg_palette_ram[pal_base + 7]]),
+                ];
 
-                // bit7 に BG タイル優先度を格納（Phase 4 のスプライト優先度判定で使用）
-                self.bg_pixel_buffer[buf_idx] = pixel | if bg_prio { 0x80 } else { 0 };
+                for k in 0..count {
+                    let col = start_col + k;
+                    let shift = if h_flip { col } else { 7 - col };
+                    let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
+                    let buf_idx = line_base + i + k;
+                    self.bg_pixel_buffer[buf_idx] = pixel | prio_bit;
+                    self.buffer[buf_idx] = pal[pixel as usize];
+                }
+                i += count;
+            }
+        } else {
+            let dmg_pal = [
+                DMG_PALETTE[(self.bgp & 0b11) as usize],
+                DMG_PALETTE[((self.bgp >> 2) & 0b11) as usize],
+                DMG_PALETTE[((self.bgp >> 4) & 0b11) as usize],
+                DMG_PALETTE[((self.bgp >> 6) & 0b11) as usize],
+            ];
+            let r = (pixel_row as usize) << 1;
+            let mut i = 0usize;
+            while i < LCD_WIDTH {
+                let x = (i as u8).wrapping_add(self.scx);
+                let start_col = (x & 7) as usize;
+                let count = (8 - start_col).min(LCD_WIDTH - i);
+                let tile_addr = tile_row_base + ((x >> 3) as usize);
 
-                let palette_base = palette_num * 8 + pixel as usize * 2;
-                let lo = self.bg_palette_ram[palette_base];
-                let hi = self.bg_palette_ram[palette_base + 1];
-                self.buffer[buf_idx] = lo as u16 | ((hi as u16) << 8);
-            } else {
-                let pixel = self.get_pixel_from_tile(tile_idx, pixel_row, pixel_col, 0);
-                self.bg_pixel_buffer[buf_idx] = pixel;
-                let color_idx = (self.bgp >> (pixel << 1)) & 0b11;
-                self.buffer[buf_idx] = DMG_PALETTE[color_idx as usize];
+                let raw_idx = self.vram[0][tile_addr];
+                let tile_idx = if unsigned_tiles {
+                    raw_idx as usize
+                } else {
+                    (0x100i16 + (raw_idx as i8) as i16) as usize
+                };
+                let taddr = ((tile_idx << 4) | r) & 0x1FFF;
+                let lo = self.vram[0][taddr];
+                let hi = self.vram[0][taddr + 1];
+
+                for k in 0..count {
+                    let shift = 7 - (start_col + k);
+                    let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
+                    let buf_idx = line_base + i + k;
+                    self.bg_pixel_buffer[buf_idx] = pixel;
+                    self.buffer[buf_idx] = dmg_pal[pixel as usize];
+                }
+                i += count;
             }
         }
     }
@@ -319,46 +340,41 @@ impl Ppu {
     fn collect_sprites(&mut self) {
         self.sprite_buffer.clear();
         let sprite_height: u8 = if self.lcdc & SPRITE_SIZE != 0 { 16 } else { 8 };
+        let ly16 = self.ly as u16;
+        let h16 = sprite_height as u16;
+        let y_min = ly16 + 16 - h16;
+        let y_max = ly16 + 16;
         for i in 0..40usize {
             if self.sprite_buffer.len() >= 10 {
                 break;
             }
             let base = i * 4;
             let y = self.oam[base];
-            let x = self.oam[base + 1];
-            let tile_num = self.oam[base + 2];
-            let flags = self.oam[base + 3];
-            // OAM y はスプライト上端 + 16。u8 ラップを避けるため u16 で比較する。
-            let ly16 = self.ly as u16;
             let y16 = y as u16;
-            let h16 = sprite_height as u16;
-            if y16 > ly16 + 16 - h16 && y16 <= ly16 + 16 {
+            if y16 > y_min && y16 <= y_max {
+                let x = self.oam[base + 1];
+                let tile_num = self.oam[base + 2];
+                let flags = self.oam[base + 3];
                 let _ = self.sprite_buffer.push(SpriteData { x, y, tile_num, flags, order: i as u8 });
             }
         }
-        // OPRI=0 (CGB デフォルト): OAM インデックス順（order のみで並べる）
+        // OPRI=0 (CGB デフォルト): OAM インデックス順（既に昇順なのでソート不要）
         // OPRI=1 または DMG: X 座標優先、同値は OAM 順
-        // heapless::Vec は alloc 依存の sort_by_key を持たないため slice の
-        // sort_unstable_by を使い、order を第二鍵にして安定性を確保する。
-        if self.cgb_mode && self.opri == 0 {
-            self.sprite_buffer.sort_unstable_by(|a, b| a.order.cmp(&b.order));
-        } else {
+        if !(self.cgb_mode && self.opri == 0) {
             self.sprite_buffer
                 .sort_unstable_by(|a, b| a.x.cmp(&b.x).then(a.order.cmp(&b.order)));
         }
     }
 
     fn render_sprites(&mut self) {
-        if self.lcdc & SPRITE_ENABLE == 0 {
+        if self.lcdc & SPRITE_ENABLE == 0 || self.sprite_buffer.is_empty() {
             return;
         }
         let sprite_height: u8 = if self.lcdc & SPRITE_SIZE != 0 { 16 } else { 8 };
-        // 高優先度スプライト（低 OAM インデックス / 低 X 座標）から順に処理する。
-        // 不透明ピクセルをどのスプライトが担当したかを追跡し、
-        // 一度担当が決まったピクセルには後続の低優先度スプライトが干渉できないようにする。
-        // これにより「高優先度スプライトが BG に隠れたとき低優先度スプライトが
-        // 誤って表示される」バグを防ぐ。
+        let line_base = LCD_WIDTH * self.ly as usize;
+        let bg_master_prio = self.lcdc & BG_WINDOW_ENABLE != 0;
         let mut sprite_resolved = [false; LCD_WIDTH];
+
         for i in 0..self.sprite_buffer.len() {
             let s = &self.sprite_buffer[i];
             let screen_x = s.x.wrapping_sub(8);
@@ -367,53 +383,65 @@ impl Ppu {
             let x_flip = s.flags & 0x20 != 0;
             let oam_bg_priority = s.flags & 0x80 != 0;
 
-            // CGB 属性
             let cgb_palette_num = (s.flags & 0x07) as usize;
-            let cgb_vram_bank = ((s.flags >> 3) & 0x01) as usize;
+            let vram_bank = if self.cgb_mode { ((s.flags >> 3) & 0x01) as usize } else { 0 };
 
             let row = self.ly.wrapping_sub(screen_y);
             let tile_row = if y_flip { sprite_height - 1 - row } else { row };
 
-            // 8x16 モード: 上半分は tile_num の bit0 をクリア、下半分はセット
             let tile_num = if sprite_height == 16 {
                 if tile_row < 8 { s.tile_num & 0xFE } else { s.tile_num | 0x01 }
             } else {
                 s.tile_num
             };
-            let effective_row = tile_row & 7;
+            let effective_row = (tile_row & 7) as usize;
+            let taddr = (((tile_num as usize) << 4) | (effective_row << 1)) & 0x1FFF;
+            let lo = self.vram[vram_bank][taddr];
+            let hi = self.vram[vram_bank][taddr + 1];
+            if (lo | hi) == 0 {
+                continue; // この行は全ピクセル透明
+            }
+
+            let pal = if self.cgb_mode {
+                let pb = cgb_palette_num * 8;
+                [
+                    0,
+                    u16::from_le_bytes([self.obj_palette_ram[pb + 2], self.obj_palette_ram[pb + 3]]),
+                    u16::from_le_bytes([self.obj_palette_ram[pb + 4], self.obj_palette_ram[pb + 5]]),
+                    u16::from_le_bytes([self.obj_palette_ram[pb + 6], self.obj_palette_ram[pb + 7]]),
+                ]
+            } else {
+                let p = if s.flags & 0x10 != 0 { self.obp1 } else { self.obp0 };
+                [
+                    0,
+                    DMG_PALETTE[((p >> 2) & 0b11) as usize],
+                    DMG_PALETTE[((p >> 4) & 0b11) as usize],
+                    DMG_PALETTE[((p >> 6) & 0b11) as usize],
+                ]
+            };
 
             for col in 0u8..8 {
                 let px = screen_x.wrapping_add(col);
                 if px >= LCD_WIDTH as u8 {
                     continue;
                 }
-                // 既に高優先度スプライトが担当済みのピクセルはスキップ
-                if sprite_resolved[px as usize] {
+                let px_u = px as usize;
+                if sprite_resolved[px_u] {
                     continue;
                 }
-                let tile_col = if x_flip { 7 - col } else { col };
-
-                let vram_bank = if self.cgb_mode { cgb_vram_bank } else { 0 };
-                let pixel = self.get_pixel_from_tile(tile_num as usize, effective_row, tile_col, vram_bank);
+                let shift = if x_flip { col } else { 7 - col };
+                let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
                 if pixel == 0 {
-                    continue; // カラー 0 = 透明（後続スプライトに機会を残す）
+                    continue;
                 }
-                // 不透明ピクセル: このスプライトがここを担当（隠れるかどうかに関わらず確定）
-                sprite_resolved[px as usize] = true;
+                sprite_resolved[px_u] = true;
 
-                let buf_idx = LCD_WIDTH * self.ly as usize + px as usize;
+                let buf_idx = line_base + px_u;
                 let bg_px = self.bg_pixel_buffer[buf_idx];
                 let bg_opaque = (bg_px & 0x03) != 0;
 
-                // 優先度判定
-                // CGB: LCDC bit0=0 の場合は OBJ が常に前面（BG master priority 無効）
-                // それ以外: OAM bit7=1 または BG タイル bit7=1 かつ BG が非透明 → BG 前面
                 let hidden = if self.cgb_mode {
-                    if self.lcdc & BG_WINDOW_ENABLE == 0 {
-                        false // BG master priority 無効: OBJ 常に前面
-                    } else {
-                        (oam_bg_priority || (bg_px & 0x80 != 0)) && bg_opaque
-                    }
+                    bg_master_prio && (oam_bg_priority || (bg_px & 0x80 != 0)) && bg_opaque
                 } else {
                     oam_bg_priority && bg_opaque
                 };
@@ -421,16 +449,7 @@ impl Ppu {
                     continue;
                 }
 
-                self.buffer[buf_idx] = if self.cgb_mode {
-                    let palette_base = cgb_palette_num * 8 + pixel as usize * 2;
-                    let lo = self.obj_palette_ram[palette_base];
-                    let hi = self.obj_palette_ram[palette_base + 1];
-                    lo as u16 | ((hi as u16) << 8)
-                } else {
-                    let palette = if s.flags & 0x10 != 0 { self.obp1 } else { self.obp0 };
-                    let color_idx = (palette >> (pixel << 1)) & 0b11;
-                    DMG_PALETTE[color_idx as usize]
-                };
+                self.buffer[buf_idx] = pal[pixel as usize];
             }
         }
     }
@@ -451,50 +470,84 @@ impl Ppu {
         if win_x_start >= LCD_WIDTH {
             return;
         }
-        let tile_map = self.lcdc & WINDOW_TILE_MAP != 0;
-        let tile_map_base = if tile_map { 0x1C00 } else { 0x1800 };
+        let tile_map_base = if self.lcdc & WINDOW_TILE_MAP != 0 { 0x1C00 } else { 0x1800 };
+        let tile_row_base = tile_map_base + (((self.window_line_counter >> 3) as usize) << 5);
+        let pixel_row = self.window_line_counter & 7;
+        let unsigned_tiles = self.lcdc & TILE_DATA_ADDRESSING_MODE != 0;
+        let line_base = LCD_WIDTH * self.ly as usize;
 
-        for i in win_x_start..LCD_WIDTH {
-            let x = (i - win_x_start) as u8;
-            let tile_row = (self.window_line_counter / 8) as usize;
-            let tile_col = (x / 8) as usize;
-            let tile_offset = (tile_row << 5) + tile_col;
-            let tile_addr = tile_map_base + tile_offset;
+        if self.cgb_mode {
+            let mut i = win_x_start;
+            while i < LCD_WIDTH {
+                let x = i - win_x_start;
+                let count = 8usize.min(LCD_WIDTH - i);
+                let tile_addr = tile_row_base + (x >> 3);
 
-            let raw_idx = self.vram[0][tile_addr];
-            let tile_idx = if self.lcdc & TILE_DATA_ADDRESSING_MODE > 0 {
-                raw_idx as usize
-            } else {
-                (0x100i16 + (raw_idx as i8) as i16) as usize
-            };
-
-            let pixel_row = self.window_line_counter & 7;
-            let pixel_col = x & 7;
-            let buf_idx = LCD_WIDTH * self.ly as usize + i;
-
-            if self.cgb_mode {
+                let raw_idx = self.vram[0][tile_addr];
+                let tile_idx = if unsigned_tiles {
+                    raw_idx as usize
+                } else {
+                    (0x100i16 + (raw_idx as i8) as i16) as usize
+                };
                 let attrs = self.vram[1][tile_addr];
-                let palette_num = (attrs & 0x07) as usize;
+                let pal_base = ((attrs & 0x07) as usize) * 8;
                 let vram_bank = ((attrs >> 3) & 0x01) as usize;
                 let h_flip = attrs & 0x20 != 0;
                 let v_flip = attrs & 0x40 != 0;
-                let bg_prio = attrs & 0x80 != 0;
+                let prio_bit = attrs & 0x80;
 
-                let r = if v_flip { 7 - pixel_row } else { pixel_row };
-                let c = if h_flip { 7 - pixel_col } else { pixel_col };
-                let pixel = self.get_pixel_from_tile(tile_idx, r, c, vram_bank);
+                let r = if v_flip { 7 - pixel_row } else { pixel_row } as usize;
+                let taddr = ((tile_idx << 4) | (r << 1)) & 0x1FFF;
+                let lo = self.vram[vram_bank][taddr];
+                let hi = self.vram[vram_bank][taddr + 1];
+                let pal = [
+                    u16::from_le_bytes([self.bg_palette_ram[pal_base], self.bg_palette_ram[pal_base + 1]]),
+                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 2], self.bg_palette_ram[pal_base + 3]]),
+                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 4], self.bg_palette_ram[pal_base + 5]]),
+                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 6], self.bg_palette_ram[pal_base + 7]]),
+                ];
 
-                self.bg_pixel_buffer[buf_idx] = pixel | if bg_prio { 0x80 } else { 0 };
+                for k in 0..count {
+                    let shift = if h_flip { k } else { 7 - k };
+                    let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
+                    let buf_idx = line_base + i + k;
+                    self.bg_pixel_buffer[buf_idx] = pixel | prio_bit;
+                    self.buffer[buf_idx] = pal[pixel as usize];
+                }
+                i += count;
+            }
+        } else {
+            let dmg_pal = [
+                DMG_PALETTE[(self.bgp & 0b11) as usize],
+                DMG_PALETTE[((self.bgp >> 2) & 0b11) as usize],
+                DMG_PALETTE[((self.bgp >> 4) & 0b11) as usize],
+                DMG_PALETTE[((self.bgp >> 6) & 0b11) as usize],
+            ];
+            let r = (pixel_row as usize) << 1;
+            let mut i = win_x_start;
+            while i < LCD_WIDTH {
+                let x = i - win_x_start;
+                let count = 8usize.min(LCD_WIDTH - i);
+                let tile_addr = tile_row_base + (x >> 3);
 
-                let palette_base = palette_num * 8 + pixel as usize * 2;
-                let lo = self.bg_palette_ram[palette_base];
-                let hi = self.bg_palette_ram[palette_base + 1];
-                self.buffer[buf_idx] = lo as u16 | ((hi as u16) << 8);
-            } else {
-                let pixel = self.get_pixel_from_tile(tile_idx, pixel_row, pixel_col, 0);
-                self.bg_pixel_buffer[buf_idx] = pixel;
-                let color_idx = (self.bgp >> (pixel << 1)) & 0b11;
-                self.buffer[buf_idx] = DMG_PALETTE[color_idx as usize];
+                let raw_idx = self.vram[0][tile_addr];
+                let tile_idx = if unsigned_tiles {
+                    raw_idx as usize
+                } else {
+                    (0x100i16 + (raw_idx as i8) as i16) as usize
+                };
+                let taddr = ((tile_idx << 4) | r) & 0x1FFF;
+                let lo = self.vram[0][taddr];
+                let hi = self.vram[0][taddr + 1];
+
+                for k in 0..count {
+                    let shift = 7 - k;
+                    let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
+                    let buf_idx = line_base + i + k;
+                    self.bg_pixel_buffer[buf_idx] = pixel;
+                    self.buffer[buf_idx] = dmg_pal[pixel as usize];
+                }
+                i += count;
             }
         }
         self.window_line_counter += 1;
@@ -508,6 +561,7 @@ impl Ppu {
         }
     }
 
+    #[inline(always)]
     pub fn emulate_cycle(&mut self) -> bool {
         if self.lcdc & PPU_ENABLE == 0 {
             return false;
