@@ -73,10 +73,16 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         self.cpu.debug_regs()
     }
 
-    /// `cpu_cycles` CPU M-cycle 分だけ Timer / APU / PPU を一括進行する。
+    /// `cpu_cycles` CPU M-cycle 分だけ Timer と PPU を一括進行し、経過した AV サイクル数と
+    /// フレーム完成・終了フラグを返す。
     /// `cpu_cycles` は次の Timer IRQ および次の PPU モード遷移を超えない値であること。
     #[inline(always)]
-    fn advance_peripherals(&mut self, cpu_cycles: u32, ds: bool) -> (bool, bool) {
+    fn advance_timer_ppu(
+        &mut self,
+        cpu_cycles: u32,
+        ds: bool,
+        pending_apu: &mut u32,
+    ) -> (bool, bool) {
         if self.mmu.timer.advance(cpu_cycles) {
             self.mmu.if_ |= 0x04;
         }
@@ -98,12 +104,16 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             return (false, false);
         }
 
-        self.mmu.apu.advance(av_cycles, &mut self.audio);
+        *pending_apu += av_cycles;
 
         self.mmu.ppu.hblank_trigger = false;
         let mut frame_ready = false;
         let mut quit = false;
         if self.mmu.ppu.advance(av_cycles) {
+            if *pending_apu > 0 {
+                self.mmu.apu.advance(*pending_apu, &mut self.audio);
+                *pending_apu = 0;
+            }
             self.display.draw(self.mmu.ppu.pixel_buffer());
             let btn = self.input.poll();
             if btn.quit {
@@ -123,43 +133,49 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         if self.mmu.ppu.hblank_trigger {
             self.mmu.step_hblank_dma();
         }
+        if *pending_apu >= 64 {
+            self.mmu.apu.advance(*pending_apu, &mut self.audio);
+            *pending_apu = 0;
+        }
         (frame_ready, quit)
     }
 
+    /// 次の Timer / PPU イベントまでの CPU M-cycle 数を返す。
+    #[inline(always)]
+    fn cycles_to_next_event(&self, ds: bool) -> u32 {
+        let to_timer = self.mmu.timer.cycles_to_irq();
+        let ppu_av = self.mmu.ppu.cycles_to_next_event();
+        let to_ppu = if ppu_av == u32::MAX {
+            u32::MAX
+        } else if ds {
+            if self.av_phase {
+                ppu_av * 2 - 1
+            } else {
+                ppu_av * 2
+            }
+        } else {
+            ppu_av
+        };
+        to_timer.min(to_ppu)
+    }
+
     /// 1 フレーム完成するまで進める高速実行ループ。
-    /// - HALT 中は次の PPU/Timer イベントまで丸ごと一括スキップ（100% サイクル厳密）
-    /// - 通常命令実行中は CPU/Timer/PPU を 1 M-cycle 厳密に刻みつつ、APU だけバッチ進行して
-    ///   blargg `instr_timing` 含め `step()` と完全一致する精度を保つ。
+    /// - HALT 中は次の PPU/Timer イベントまで丸ごと一括スキップ
+    /// - 通常実行中は次の Timer/PPU イベントまでを予算として `Cpu::run_fast()` で
+    ///   非 I/O 命令を一括直接実行し、Timer/PPU をまとめて進行
+    /// - I/O アクセスやイベント境界・特殊命令時のみ APU を即時同期して 1 M-cycle 厳密実行へ
+    ///   フォールバックすることで、`step()` と 100% サイクル一致する精度を保つ。
     pub fn run_frame(&mut self) -> StepResult {
         let mut pending_apu: u32 = 0;
 
         loop {
             let ds = self.mmu.double_speed();
+            let pending = self.mmu.ie & self.mmu.if_ & 0x1F;
 
-            // HALT 中かつ割り込み未発生: 次の PPU/Timer イベントまで丸ごとスキップ！
-            if self.cpu.is_halted()
-                && self.cpu.is_done()
-                && (self.mmu.ie & self.mmu.if_ & 0x1F) == 0
-            {
-                let to_timer = self.mmu.timer.cycles_to_irq();
-                let ppu_av = self.mmu.ppu.cycles_to_next_event();
-                let to_ppu = if ppu_av == u32::MAX {
-                    u32::MAX
-                } else if ds {
-                    if self.av_phase {
-                        ppu_av * 2 - 1
-                    } else {
-                        ppu_av * 2
-                    }
-                } else {
-                    ppu_av
-                };
-                let skip = to_timer.min(to_ppu).min(256).max(1);
-                if pending_apu > 0 {
-                    self.mmu.apu.advance(pending_apu, &mut self.audio);
-                    pending_apu = 0;
-                }
-                let (frame_ready, quit) = self.advance_peripherals(skip, ds);
+            // 1. HALT 中かつ割り込み未発生: 次の PPU/Timer イベントまで丸ごとスキップ
+            if self.cpu.is_halted() && self.cpu.is_done() && pending == 0 {
+                let skip = self.cycles_to_next_event(ds).min(256).max(1);
+                let (frame_ready, quit) = self.advance_timer_ppu(skip, ds, &mut pending_apu);
                 if frame_ready || quit {
                     return StepResult {
                         frame_ready,
@@ -170,8 +186,29 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 continue;
             }
 
-            // 通常実行: CPU / Timer / PPU は 1 M-cycle 厳密に進め、APU のみ遅延バッチ進行
-            if pending_apu >= 32 {
+            // 2. 命令単位の高速一括実行: 次の Timer/PPU イベントまで I/O 外の命令を一気に進める
+            if self.cpu.can_run_fast(pending) {
+                let budget = self.cycles_to_next_event(ds).min(256);
+                if budget > 0 {
+                    let spent = self.cpu.run_fast(&mut self.mmu, budget);
+                    if spent > 0 {
+                        let (frame_ready, quit) =
+                            self.advance_timer_ppu(spent, ds, &mut pending_apu);
+                        if frame_ready || quit {
+                            return StepResult {
+                                frame_ready,
+                                quit,
+                                double_speed: self.mmu.double_speed(),
+                            };
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // 3. 1 M-cycle 厳密フォールバック (I/O アクセス・境界またぎ・割り込み・特殊命令)
+            // I/O アクセス前に APU も完全同期する（NR52 読出やレジスタ書込の厳密性保証）
+            if pending_apu > 0 {
                 self.mmu.apu.advance(pending_apu, &mut self.audio);
                 pending_apu = 0;
             }
@@ -191,9 +228,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
 
             self.mmu.ppu.hblank_trigger = false;
             if self.mmu.ppu.emulate_cycle() {
-                if pending_apu > 0 {
-                    self.mmu.apu.advance(pending_apu, &mut self.audio);
-                }
+                self.mmu.apu.advance(pending_apu, &mut self.audio);
                 self.display.draw(self.mmu.ppu.pixel_buffer());
                 let btn = self.input.poll();
                 let quit = btn.quit;

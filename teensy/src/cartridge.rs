@@ -33,11 +33,11 @@ use teensy4_bsp as bsp;
 ///   誤認するため、A15 は必須。
 /// - CLK / AUDIO_IN は未接続でよい。
 /// OCRAM2 (.uninit, 512KB) に置く実カート ROM キャッシュ。
-/// 24 スロット × (16KB データ + 2KB 有効ビットマップ) = 432KB。
+/// 26 スロット × (16KB データ + 2KB 有効ビットマップ) = 468KB。
 /// 外部 RAM (0xA000-0xBFFF) や RTC はキャッシュせず常に実カートへ直接アクセスする。
 const BANK_SIZE: usize = 0x4000;
 const VALID_WORDS: usize = BANK_SIZE / 32; // 512 u32 = 2KB / スロット
-const CACHE_SLOTS: usize = 24;
+const CACHE_SLOTS: usize = 26;
 const BANK_NONE: u16 = 0xFFFF;
 
 struct RomCache {

@@ -203,19 +203,27 @@ impl<C: CartridgeBus> Mmu<C> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read(&self, addr: u16) -> u8 {
-        match addr {
-            0x0100..=0x7FFF | 0xA000..=0xBFFF => self.cart.read(addr),
-            0xC000..=0xFDFF => self.wram.read(addr),
-            0xFF80..=0xFFFE => self.hram.read(addr),
-            0x0000..=0x00FF => {
-                if self.bootrom.is_active() {
-                    self.bootrom.read(addr)
-                } else {
-                    self.cart.read(addr)
-                }
+        if addr < 0x8000 {
+            if addr >= 0x0100 || !self.bootrom.is_active() {
+                return self.cart.read(addr);
             }
+            return self.bootrom.read(addr);
+        }
+        if addr >= 0xC000 && addr < 0xFE00 {
+            return self.wram.read(addr);
+        }
+        if addr >= 0xFF80 && addr < 0xFFFF {
+            return self.hram.read(addr);
+        }
+        self.read_slow(addr)
+    }
+
+    #[inline(never)]
+    fn read_slow(&self, addr: u16) -> u8 {
+        match addr {
+            0xA000..=0xBFFF => self.cart.read(addr),
             0x8000..=0x9FFF | 0xFE00..=0xFE9F => self.ppu.read(addr),
             0xFF00 => self.joypad.read(),
             0xFF01 => self.serial_data,
@@ -242,7 +250,21 @@ impl<C: CartridgeBus> Mmu<C> {
         }
     }
 
+    #[inline(always)]
     pub fn write(&mut self, addr: u16, val: u8) {
+        if addr >= 0xC000 && addr < 0xFE00 {
+            self.wram.write(addr, val);
+            return;
+        }
+        if addr >= 0xFF80 && addr < 0xFFFF {
+            self.hram.write(addr, val);
+            return;
+        }
+        self.write_slow(addr, val);
+    }
+
+    #[inline(never)]
+    fn write_slow(&mut self, addr: u16, val: u8) {
         match addr {
             0x0000..=0x7FFF | 0xA000..=0xBFFF => {
                 self.cart.write(addr, val);
@@ -305,9 +327,7 @@ impl<C: CartridgeBus> Mmu<C> {
                 }
             }
             0xFF70 => self.wram.write_svbk(val),
-            0xC000..=0xFDFF => self.wram.write(addr, val),
             0xFF50 => self.bootrom.write(addr, val),
-            0xFF80..=0xFFFE => self.hram.write(addr, val),
             0xFFFF => self.ie = val,
             _ => {}
         }
@@ -382,11 +402,11 @@ fn slice_ends_with(buf: &[u8], pat: &[u8]) -> bool {
 }
 
 impl<C: CartridgeBus> MemoryBus for Mmu<C> {
-    #[inline]
+    #[inline(always)]
     fn read(&self, addr: u16) -> u8 {
         Mmu::read(self, addr)
     }
-    #[inline]
+    #[inline(always)]
     fn write(&mut self, addr: u16, val: u8) {
         Mmu::write(self, addr, val)
     }

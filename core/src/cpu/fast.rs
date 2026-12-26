@@ -1,0 +1,792 @@
+//! 命令単位の高速直接実行パス (`Cpu::run_fast`)。
+//!
+//! 次の Timer / PPU イベントまでの予算 `max_cycles` 内で、I/O 領域 (`0xFF00..=0xFF7F`, `0xFFFF`) を
+//! 触らない高頻度命令をステートマシン (`self.instr.step`) を経由せずに一括実行する。
+//! I/O アクセス・イベント境界またぎ・稀な命令（HALT/STOP/EI/RETI 等）に遭遇した時点で即座に中断し、
+//! 呼び出し側 (`GameBoy::run_frame`) が周辺回路を同期したうえで 1 M-cycle 厳密実行へフォールバックする。
+//! これにより `blargg` 系のサイクル厳密精度を 100% 保ったまま、ディスパッチと周辺回路の呼び出し回数を大幅に削減する。
+
+use super::Cpu;
+use crate::mmu::MemoryBus;
+
+/// Timer / PPU I/O / APU / IF / IE を含まない安全なアドレスか。
+/// - `0x0000..=0xFEFF` (ROM / VRAM / SRAM / WRAM / OAM): PPU モードはイベント境界まで不変のため安全
+/// - `0xFF80..=0xFFFE` (HRAM): 周辺回路非依存のため安全
+/// - `0xFF00..=0xFF7F` (I/O) と `0xFFFF` (IE): 周辺回路同期が必要なため除外
+#[inline(always)]
+fn is_non_io(addr: u16) -> bool {
+    addr < 0xFF00 || (addr >= 0xFF80 && addr != 0xFFFF)
+}
+
+/// 命令オペランド読出 (最大 +2 バイト) と次 fetch がすべて非 I/O 域に収まる PC か。
+#[inline(always)]
+fn is_safe_pc(pc: u16) -> bool {
+    pc < 0xFEFD || (pc >= 0xFF80 && pc <= 0xFFFB)
+}
+
+impl Cpu {
+    #[inline(always)]
+    fn fast_get_r8(&self, idx: u8) -> u8 {
+        match idx {
+            0 => self.regs.b,
+            1 => self.regs.c,
+            2 => self.regs.d,
+            3 => self.regs.e,
+            4 => self.regs.h,
+            5 => self.regs.l,
+            _ => self.regs.a,
+        }
+    }
+
+    #[inline(always)]
+    fn fast_set_r8(&mut self, idx: u8, v: u8) {
+        match idx {
+            0 => self.regs.b = v,
+            1 => self.regs.c = v,
+            2 => self.regs.d = v,
+            3 => self.regs.e = v,
+            4 => self.regs.h = v,
+            5 => self.regs.l = v,
+            _ => self.regs.a = v,
+        }
+    }
+
+    #[inline(always)]
+    fn fast_cond(&self, cc: u8) -> bool {
+        match cc {
+            0 => !self.regs.zf(),
+            1 => self.regs.zf(),
+            2 => !self.regs.cf(),
+            _ => self.regs.cf(),
+        }
+    }
+
+    #[inline(always)]
+    fn fast_alu(&mut self, op: u8, v: u8) {
+        match op {
+            0 => self.alu_add(v),
+            1 => self.alu_adc(v),
+            2 => self.alu_sub(v),
+            3 => self.alu_sbc(v),
+            4 => self.alu_and(v),
+            5 => self.alu_xor(v),
+            6 => self.alu_or(v),
+            _ => self.alu_cp(v),
+        }
+    }
+
+    /// 次の Timer/PPU イベントまで最大 `max_cycles` M-cycle 分だけ高頻度命令を一括実行し、
+    /// 実際に消費した M-cycle 数を返す。
+    ///
+    /// 前提: `self.can_run_fast(pending)` が true であること。
+    pub fn run_fast<B: MemoryBus>(&mut self, bus: &mut B, max_cycles: u32) -> u32 {
+        let mut spent: u32 = 0;
+
+        while spent < max_cycles {
+            let rem = max_cycles - spent;
+            let pc = self.regs.pc;
+            if !is_safe_pc(pc) {
+                break;
+            }
+            let op = self.opcode;
+
+            let cyc: u32 = match op {
+                // NOP
+                0x00 => 1,
+
+                // LD r, r' / LD r, (HL) / LD (HL), r (0x76 = HALT は除外)
+                0x40..=0x75 | 0x77..=0x7F => {
+                    let dst = (op >> 3) & 7;
+                    let src = op & 7;
+                    if src == 6 {
+                        if rem < 2 {
+                            break;
+                        }
+                        let hl = self.regs.hl();
+                        if !is_non_io(hl) {
+                            break;
+                        }
+                        let v = bus.read(hl);
+                        self.fast_set_r8(dst, v);
+                        2
+                    } else if dst == 6 {
+                        if rem < 2 {
+                            break;
+                        }
+                        let hl = self.regs.hl();
+                        if !is_non_io(hl) {
+                            break;
+                        }
+                        let v = self.fast_get_r8(src);
+                        bus.write(hl, v);
+                        2
+                    } else {
+                        let v = self.fast_get_r8(src);
+                        self.fast_set_r8(dst, v);
+                        1
+                    }
+                }
+
+                // 8bit ALU: ADD/ADC/SUB/SBC/AND/XOR/OR/CP r / (HL)
+                0x80..=0xBF => {
+                    let alu_op = (op >> 3) & 7;
+                    let src = op & 7;
+                    if src == 6 {
+                        if rem < 2 {
+                            break;
+                        }
+                        let hl = self.regs.hl();
+                        if !is_non_io(hl) {
+                            break;
+                        }
+                        let v = bus.read(hl);
+                        self.fast_alu(alu_op, v);
+                        2
+                    } else {
+                        let v = self.fast_get_r8(src);
+                        self.fast_alu(alu_op, v);
+                        1
+                    }
+                }
+
+                // 8bit ALU imm8: ADD/ADC/SUB/SBC/AND/XOR/OR/CP d8
+                0xC6 | 0xCE | 0xD6 | 0xDE | 0xE6 | 0xEE | 0xF6 | 0xFE => {
+                    if rem < 2 {
+                        break;
+                    }
+                    let v = bus.read(pc);
+                    self.regs.pc = pc.wrapping_add(1);
+                    self.fast_alu((op >> 3) & 7, v);
+                    2
+                }
+
+                // LD r, d8 / LD (HL), d8
+                0x06 | 0x0E | 0x16 | 0x1E | 0x26 | 0x2E | 0x36 | 0x3E => {
+                    let dst = (op >> 3) & 7;
+                    if dst == 6 {
+                        if rem < 3 {
+                            break;
+                        }
+                        let hl = self.regs.hl();
+                        if !is_non_io(hl) {
+                            break;
+                        }
+                        let v = bus.read(pc);
+                        self.regs.pc = pc.wrapping_add(1);
+                        bus.write(hl, v);
+                        3
+                    } else {
+                        if rem < 2 {
+                            break;
+                        }
+                        let v = bus.read(pc);
+                        self.regs.pc = pc.wrapping_add(1);
+                        self.fast_set_r8(dst, v);
+                        2
+                    }
+                }
+
+                // INC r / INC (HL)
+                0x04 | 0x0C | 0x14 | 0x1C | 0x24 | 0x2C | 0x34 | 0x3C => {
+                    let dst = (op >> 3) & 7;
+                    if dst == 6 {
+                        if rem < 3 {
+                            break;
+                        }
+                        let hl = self.regs.hl();
+                        if !is_non_io(hl) {
+                            break;
+                        }
+                        let v = bus.read(hl);
+                        let nv = self.inc8_val(v);
+                        bus.write(hl, nv);
+                        3
+                    } else {
+                        let v = self.fast_get_r8(dst);
+                        let nv = self.inc8_val(v);
+                        self.fast_set_r8(dst, nv);
+                        1
+                    }
+                }
+
+                // DEC r / DEC (HL)
+                0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D => {
+                    let dst = (op >> 3) & 7;
+                    if dst == 6 {
+                        if rem < 3 {
+                            break;
+                        }
+                        let hl = self.regs.hl();
+                        if !is_non_io(hl) {
+                            break;
+                        }
+                        let v = bus.read(hl);
+                        let nv = self.dec8_val(v);
+                        bus.write(hl, nv);
+                        3
+                    } else {
+                        let v = self.fast_get_r8(dst);
+                        let nv = self.dec8_val(v);
+                        self.fast_set_r8(dst, nv);
+                        1
+                    }
+                }
+
+                // LD rr, d16
+                0x01 | 0x11 | 0x21 | 0x31 => {
+                    if rem < 3 {
+                        break;
+                    }
+                    let lo = bus.read(pc) as u16;
+                    let hi = bus.read(pc.wrapping_add(1)) as u16;
+                    self.regs.pc = pc.wrapping_add(2);
+                    let val = lo | (hi << 8);
+                    match (op >> 4) & 3 {
+                        0 => self.regs.write_bc(val),
+                        1 => self.regs.write_de(val),
+                        2 => self.regs.write_hl(val),
+                        _ => self.regs.sp = val,
+                    }
+                    3
+                }
+
+                // INC rr / DEC rr
+                0x03 | 0x13 | 0x23 | 0x33 => {
+                    if rem < 2 {
+                        break;
+                    }
+                    match (op >> 4) & 3 {
+                        0 => self.regs.write_bc(self.regs.bc().wrapping_add(1)),
+                        1 => self.regs.write_de(self.regs.de().wrapping_add(1)),
+                        2 => self.regs.write_hl(self.regs.hl().wrapping_add(1)),
+                        _ => self.regs.sp = self.regs.sp.wrapping_add(1),
+                    }
+                    2
+                }
+                0x0B | 0x1B | 0x2B | 0x3B => {
+                    if rem < 2 {
+                        break;
+                    }
+                    match (op >> 4) & 3 {
+                        0 => self.regs.write_bc(self.regs.bc().wrapping_sub(1)),
+                        1 => self.regs.write_de(self.regs.de().wrapping_sub(1)),
+                        2 => self.regs.write_hl(self.regs.hl().wrapping_sub(1)),
+                        _ => self.regs.sp = self.regs.sp.wrapping_sub(1),
+                    }
+                    2
+                }
+
+                // ADD HL, rr
+                0x09 | 0x19 | 0x29 | 0x39 => {
+                    if rem < 2 {
+                        break;
+                    }
+                    let v = match (op >> 4) & 3 {
+                        0 => self.regs.bc(),
+                        1 => self.regs.de(),
+                        2 => self.regs.hl(),
+                        _ => self.regs.sp,
+                    };
+                    let hl = self.regs.hl();
+                    let (r, c) = hl.overflowing_add(v);
+                    self.regs.set_nf(false);
+                    self.regs.set_hf((hl & 0x0FFF) + (v & 0x0FFF) > 0x0FFF);
+                    self.regs.set_cf(c);
+                    self.regs.write_hl(r);
+                    2
+                }
+
+                // LD (BC/DE/HL+/HL-), A
+                0x02 | 0x12 | 0x22 | 0x32 => {
+                    if rem < 2 {
+                        break;
+                    }
+                    let addr = match op {
+                        0x02 => self.regs.bc(),
+                        0x12 => self.regs.de(),
+                        _ => self.regs.hl(),
+                    };
+                    if !is_non_io(addr) {
+                        break;
+                    }
+                    if op == 0x22 {
+                        self.regs.write_hl(addr.wrapping_add(1));
+                    } else if op == 0x32 {
+                        self.regs.write_hl(addr.wrapping_sub(1));
+                    }
+                    bus.write(addr, self.regs.a);
+                    2
+                }
+
+                // LD A, (BC/DE/HL+/HL-)
+                0x0A | 0x1A | 0x2A | 0x3A => {
+                    if rem < 2 {
+                        break;
+                    }
+                    let addr = match op {
+                        0x0A => self.regs.bc(),
+                        0x1A => self.regs.de(),
+                        _ => self.regs.hl(),
+                    };
+                    if !is_non_io(addr) {
+                        break;
+                    }
+                    if op == 0x2A {
+                        self.regs.write_hl(addr.wrapping_add(1));
+                    } else if op == 0x3A {
+                        self.regs.write_hl(addr.wrapping_sub(1));
+                    }
+                    self.regs.a = bus.read(addr);
+                    2
+                }
+
+                // LDH (a8), A / LDH A, (a8) — HRAM (0xFF80..=0xFFFE) のみ高速実行
+                0xE0 => {
+                    if rem < 3 {
+                        break;
+                    }
+                    let a8 = bus.read(pc);
+                    if a8 < 0x80 || a8 == 0xFF {
+                        break;
+                    }
+                    self.regs.pc = pc.wrapping_add(1);
+                    bus.write(0xFF00 | a8 as u16, self.regs.a);
+                    3
+                }
+                0xF0 => {
+                    if rem < 3 {
+                        break;
+                    }
+                    let a8 = bus.read(pc);
+                    if a8 < 0x80 || a8 == 0xFF {
+                        break;
+                    }
+                    self.regs.pc = pc.wrapping_add(1);
+                    self.regs.a = bus.read(0xFF00 | a8 as u16);
+                    3
+                }
+
+                // LD (a16), A / LD A, (a16)
+                0xEA => {
+                    if rem < 4 {
+                        break;
+                    }
+                    let lo = bus.read(pc) as u16;
+                    let hi = bus.read(pc.wrapping_add(1)) as u16;
+                    let addr = lo | (hi << 8);
+                    if !is_non_io(addr) {
+                        break;
+                    }
+                    self.regs.pc = pc.wrapping_add(2);
+                    bus.write(addr, self.regs.a);
+                    4
+                }
+                0xFA => {
+                    if rem < 4 {
+                        break;
+                    }
+                    let lo = bus.read(pc) as u16;
+                    let hi = bus.read(pc.wrapping_add(1)) as u16;
+                    let addr = lo | (hi << 8);
+                    if !is_non_io(addr) {
+                        break;
+                    }
+                    self.regs.pc = pc.wrapping_add(2);
+                    self.regs.a = bus.read(addr);
+                    4
+                }
+
+                // LD SP, HL
+                0xF9 => {
+                    if rem < 2 {
+                        break;
+                    }
+                    self.regs.sp = self.regs.hl();
+                    2
+                }
+
+                // ローテート・フラグ操作・DI
+                0x07 => {
+                    let a = self.regs.a;
+                    let c = a & 0x80 != 0;
+                    self.regs.a = (a << 1) | c as u8;
+                    self.regs.f = if c { 0x10 } else { 0x00 };
+                    1
+                }
+                0x0F => {
+                    let a = self.regs.a;
+                    let c = a & 0x01 != 0;
+                    self.regs.a = (a >> 1) | ((c as u8) << 7);
+                    self.regs.f = if c { 0x10 } else { 0x00 };
+                    1
+                }
+                0x17 => {
+                    let a = self.regs.a;
+                    let oc = self.regs.cf() as u8;
+                    let nc = a & 0x80 != 0;
+                    self.regs.a = (a << 1) | oc;
+                    self.regs.f = if nc { 0x10 } else { 0x00 };
+                    1
+                }
+                0x1F => {
+                    let a = self.regs.a;
+                    let oc = self.regs.cf() as u8;
+                    let nc = a & 0x01 != 0;
+                    self.regs.a = (a >> 1) | (oc << 7);
+                    self.regs.f = if nc { 0x10 } else { 0x00 };
+                    1
+                }
+                0x2F => {
+                    self.regs.a = !self.regs.a;
+                    self.regs.set_nf(true);
+                    self.regs.set_hf(true);
+                    1
+                }
+                0x37 => {
+                    self.regs.set_nf(false);
+                    self.regs.set_hf(false);
+                    self.regs.set_cf(true);
+                    1
+                }
+                0x3F => {
+                    let c = self.regs.cf();
+                    self.regs.set_nf(false);
+                    self.regs.set_hf(false);
+                    self.regs.set_cf(!c);
+                    1
+                }
+                0xF3 => {
+                    self.ime = false;
+                    self.ei_delay = false;
+                    1
+                }
+
+                // JR e8 / JR cc, e8
+                0x18 => {
+                    if rem < 3 {
+                        break;
+                    }
+                    let off = bus.read(pc) as i8 as u16;
+                    let target = pc.wrapping_add(1).wrapping_add(off);
+                    if !is_non_io(target) {
+                        break;
+                    }
+                    self.regs.pc = target;
+                    3
+                }
+                0x20 | 0x28 | 0x30 | 0x38 => {
+                    let take = self.fast_cond((op >> 3) & 3);
+                    if take {
+                        if rem < 3 {
+                            break;
+                        }
+                        let off = bus.read(pc) as i8 as u16;
+                        let target = pc.wrapping_add(1).wrapping_add(off);
+                        if !is_non_io(target) {
+                            break;
+                        }
+                        self.regs.pc = target;
+                        3
+                    } else {
+                        if rem < 2 {
+                            break;
+                        }
+                        self.regs.pc = pc.wrapping_add(1);
+                        2
+                    }
+                }
+
+                // JP nn / JP cc, nn / JP HL
+                0xC3 => {
+                    if rem < 4 {
+                        break;
+                    }
+                    let lo = bus.read(pc) as u16;
+                    let hi = bus.read(pc.wrapping_add(1)) as u16;
+                    let target = lo | (hi << 8);
+                    if !is_non_io(target) {
+                        break;
+                    }
+                    self.regs.pc = target;
+                    4
+                }
+                0xC2 | 0xCA | 0xD2 | 0xDA => {
+                    let take = self.fast_cond((op >> 3) & 3);
+                    if take {
+                        if rem < 4 {
+                            break;
+                        }
+                        let lo = bus.read(pc) as u16;
+                        let hi = bus.read(pc.wrapping_add(1)) as u16;
+                        let target = lo | (hi << 8);
+                        if !is_non_io(target) {
+                            break;
+                        }
+                        self.regs.pc = target;
+                        4
+                    } else {
+                        if rem < 3 {
+                            break;
+                        }
+                        self.regs.pc = pc.wrapping_add(2);
+                        3
+                    }
+                }
+                0xE9 => {
+                    let target = self.regs.hl();
+                    if !is_non_io(target) {
+                        break;
+                    }
+                    self.regs.pc = target;
+                    1
+                }
+
+                // CALL nn / CALL cc, nn
+                0xCD => {
+                    if rem < 6 {
+                        break;
+                    }
+                    let sp1 = self.regs.sp.wrapping_sub(1);
+                    let sp2 = self.regs.sp.wrapping_sub(2);
+                    if !is_non_io(sp1) || !is_non_io(sp2) {
+                        break;
+                    }
+                    let lo = bus.read(pc) as u16;
+                    let hi = bus.read(pc.wrapping_add(1)) as u16;
+                    let target = lo | (hi << 8);
+                    if !is_non_io(target) {
+                        break;
+                    }
+                    let ret = pc.wrapping_add(2);
+                    bus.write(sp1, (ret >> 8) as u8);
+                    bus.write(sp2, ret as u8);
+                    self.regs.sp = sp2;
+                    self.regs.pc = target;
+                    6
+                }
+                0xC4 | 0xCC | 0xD4 | 0xDC => {
+                    let take = self.fast_cond((op >> 3) & 3);
+                    if take {
+                        if rem < 6 {
+                            break;
+                        }
+                        let sp1 = self.regs.sp.wrapping_sub(1);
+                        let sp2 = self.regs.sp.wrapping_sub(2);
+                        if !is_non_io(sp1) || !is_non_io(sp2) {
+                            break;
+                        }
+                        let lo = bus.read(pc) as u16;
+                        let hi = bus.read(pc.wrapping_add(1)) as u16;
+                        let target = lo | (hi << 8);
+                        if !is_non_io(target) {
+                            break;
+                        }
+                        let ret = pc.wrapping_add(2);
+                        bus.write(sp1, (ret >> 8) as u8);
+                        bus.write(sp2, ret as u8);
+                        self.regs.sp = sp2;
+                        self.regs.pc = target;
+                        6
+                    } else {
+                        if rem < 3 {
+                            break;
+                        }
+                        self.regs.pc = pc.wrapping_add(2);
+                        3
+                    }
+                }
+
+                // RET / RET cc
+                0xC9 => {
+                    if rem < 4 {
+                        break;
+                    }
+                    let sp0 = self.regs.sp;
+                    let sp1 = sp0.wrapping_add(1);
+                    if !is_non_io(sp0) || !is_non_io(sp1) {
+                        break;
+                    }
+                    let lo = bus.read(sp0) as u16;
+                    let hi = bus.read(sp1) as u16;
+                    let target = lo | (hi << 8);
+                    if !is_non_io(target) {
+                        break;
+                    }
+                    self.regs.sp = sp0.wrapping_add(2);
+                    self.regs.pc = target;
+                    4
+                }
+                0xC0 | 0xC8 | 0xD0 | 0xD8 => {
+                    let take = self.fast_cond((op >> 3) & 3);
+                    if take {
+                        if rem < 5 {
+                            break;
+                        }
+                        let sp0 = self.regs.sp;
+                        let sp1 = sp0.wrapping_add(1);
+                        if !is_non_io(sp0) || !is_non_io(sp1) {
+                            break;
+                        }
+                        let lo = bus.read(sp0) as u16;
+                        let hi = bus.read(sp1) as u16;
+                        let target = lo | (hi << 8);
+                        if !is_non_io(target) {
+                            break;
+                        }
+                        self.regs.sp = sp0.wrapping_add(2);
+                        self.regs.pc = target;
+                        5
+                    } else {
+                        if rem < 2 {
+                            break;
+                        }
+                        2
+                    }
+                }
+
+                // RST n
+                0xC7 | 0xCF | 0xD7 | 0xDF | 0xE7 | 0xEF | 0xF7 | 0xFF => {
+                    if rem < 4 {
+                        break;
+                    }
+                    let sp1 = self.regs.sp.wrapping_sub(1);
+                    let sp2 = self.regs.sp.wrapping_sub(2);
+                    if !is_non_io(sp1) || !is_non_io(sp2) {
+                        break;
+                    }
+                    bus.write(sp1, (pc >> 8) as u8);
+                    bus.write(sp2, pc as u8);
+                    self.regs.sp = sp2;
+                    self.regs.pc = (op & 0x38) as u16;
+                    4
+                }
+
+                // PUSH rr
+                0xC5 | 0xD5 | 0xE5 | 0xF5 => {
+                    if rem < 4 {
+                        break;
+                    }
+                    let sp1 = self.regs.sp.wrapping_sub(1);
+                    let sp2 = self.regs.sp.wrapping_sub(2);
+                    if !is_non_io(sp1) || !is_non_io(sp2) {
+                        break;
+                    }
+                    let val = match (op >> 4) & 3 {
+                        0 => self.regs.bc(),
+                        1 => self.regs.de(),
+                        2 => self.regs.hl(),
+                        _ => self.regs.af(),
+                    };
+                    bus.write(sp1, (val >> 8) as u8);
+                    bus.write(sp2, val as u8);
+                    self.regs.sp = sp2;
+                    4
+                }
+
+                // POP rr
+                0xC1 | 0xD1 | 0xE1 | 0xF1 => {
+                    if rem < 3 {
+                        break;
+                    }
+                    let sp0 = self.regs.sp;
+                    let sp1 = sp0.wrapping_add(1);
+                    if !is_non_io(sp0) || !is_non_io(sp1) {
+                        break;
+                    }
+                    let lo = bus.read(sp0) as u16;
+                    let hi = bus.read(sp1) as u16;
+                    let val = lo | (hi << 8);
+                    self.regs.sp = sp0.wrapping_add(2);
+                    match (op >> 4) & 3 {
+                        0 => self.regs.write_bc(val),
+                        1 => self.regs.write_de(val),
+                        2 => self.regs.write_hl(val),
+                        _ => self.regs.write_af(val),
+                    }
+                    3
+                }
+
+                // CB プリフィックス（レジスタ対象 2 サイクル、および (HL) の BIT 3 / RMW 4 サイクル）
+                0xCB => {
+                    let cb = bus.read(pc);
+                    let r = cb & 7;
+                    let kind = cb >> 6;
+                    let bit = (cb >> 3) & 7;
+                    if r != 6 {
+                        if rem < 2 {
+                            break;
+                        }
+                        self.regs.pc = pc.wrapping_add(1);
+                        let v = self.fast_get_r8(r);
+                        match kind {
+                            0 => {
+                                let nv = match bit {
+                                    0 => self.rlc_t(v),
+                                    1 => self.rrc_t(v),
+                                    2 => self.rl_t(v),
+                                    3 => self.rr_t(v),
+                                    4 => self.sla_t(v),
+                                    5 => self.sra_t(v),
+                                    6 => self.swap_t(v),
+                                    _ => self.srl_t(v),
+                                };
+                                self.fast_set_r8(r, nv);
+                            }
+                            1 => self.bit_test(v, bit),
+                            2 => self.fast_set_r8(r, v & !(1 << bit)),
+                            _ => self.fast_set_r8(r, v | (1 << bit)),
+                        }
+                        2
+                    } else {
+                        let hl = self.regs.hl();
+                        if !is_non_io(hl) {
+                            break;
+                        }
+                        if kind == 1 {
+                            if rem < 3 {
+                                break;
+                            }
+                            self.regs.pc = pc.wrapping_add(1);
+                            let v = bus.read(hl);
+                            self.bit_test(v, bit);
+                            3
+                        } else {
+                            if rem < 4 {
+                                break;
+                            }
+                            self.regs.pc = pc.wrapping_add(1);
+                            let v = bus.read(hl);
+                            let nv = match kind {
+                                0 => match bit {
+                                    0 => self.rlc_t(v),
+                                    1 => self.rrc_t(v),
+                                    2 => self.rl_t(v),
+                                    3 => self.rr_t(v),
+                                    4 => self.sla_t(v),
+                                    5 => self.sra_t(v),
+                                    6 => self.swap_t(v),
+                                    _ => self.srl_t(v),
+                                },
+                                2 => v & !(1 << bit),
+                                _ => v | (1 << bit),
+                            };
+                            bus.write(hl, nv);
+                            4
+                        }
+                    }
+                }
+
+                // HALT / STOP / EI / RETI / DAA / LD (C),A / LD A,(C) / LD (a16),SP / ADD SP,e8 / LD HL,SP+e8 等は厳密パスへ
+                _ => break,
+            };
+
+            // 次命令のオーバーラップ fetch (halt_bug == false は前提)
+            let next_pc = self.regs.pc;
+            self.opcode = bus.read(next_pc);
+            self.regs.pc = next_pc.wrapping_add(1);
+            spent += cyc;
+        }
+
+        spent
+    }
+}

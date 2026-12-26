@@ -42,12 +42,10 @@ const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
 /// RGB555 (bits 0-4=R, 5-9=G, 10-14=B) → RGB565 変換
 #[inline(always)]
 const fn rgb555_to_rgb565(px: u16) -> u16 {
-    let r5 = px & 0x1F;
-    let g5 = (px >> 5) & 0x1F;
-    let b5 = (px >> 10) & 0x1F;
-    // G を 5bit→6bit に拡張（MSB を LSB に複製）
-    let g6 = (g5 << 1) | (g5 >> 4);
-    (r5 << 11) | (g6 << 5) | b5
+    let r = px << 11;
+    let g = ((px & 0x03E0) << 1) | ((px >> 4) & 0x0020);
+    let b = (px >> 10) & 0x001F;
+    r | g | b
 }
 
 // LPSPI4 TX の DMA ソース番号 (i.MX RT1060)
@@ -392,16 +390,10 @@ where
     }
 
     fn fill_buffer(buf: &mut [u32; BUF_U32], pixels: &[u16]) {
-        let len = pixels.len().min(PIXEL_COUNT);
-        let pairs = len / 2;
-        for i in 0..pairs {
-            let c0 = rgb555_to_rgb565(pixels[i * 2]);
-            let c1 = rgb555_to_rgb565(pixels[i * 2 + 1]);
-            buf[i] = (c0 as u32) << 16 | c1 as u32;
-        }
-        if len & 1 != 0 {
-            let c = rgb555_to_rgb565(pixels[len - 1]);
-            buf[pairs] = (c as u32) << 16;
+        for (dst, pair) in buf.iter_mut().zip(pixels.chunks_exact(2)) {
+            let c0 = rgb555_to_rgb565(pair[0]);
+            let c1 = rgb555_to_rgb565(pair[1]);
+            *dst = ((c0 as u32) << 16) | (c1 as u32);
         }
     }
 

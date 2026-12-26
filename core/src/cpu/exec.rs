@@ -86,7 +86,8 @@ impl Cpu {
     }
 
     // ── 8bit ALU(A レジスタ対象) ──
-    fn alu_add(&mut self, v: u8) {
+    #[inline(always)]
+    pub(super) fn alu_add(&mut self, v: u8) {
         let a = self.regs.a;
         let (r, c) = a.overflowing_add(v);
         self.regs.set_zf(r == 0);
@@ -95,7 +96,8 @@ impl Cpu {
         self.regs.set_cf(c);
         self.regs.a = r;
     }
-    fn alu_adc(&mut self, v: u8) {
+    #[inline(always)]
+    pub(super) fn alu_adc(&mut self, v: u8) {
         let a = self.regs.a;
         let c = self.regs.cf() as u8;
         let r = a.wrapping_add(v).wrapping_add(c);
@@ -105,7 +107,8 @@ impl Cpu {
         self.regs.set_cf((a as u16) + (v as u16) + (c as u16) > 0xFF);
         self.regs.a = r;
     }
-    fn alu_sub(&mut self, v: u8) {
+    #[inline(always)]
+    pub(super) fn alu_sub(&mut self, v: u8) {
         let a = self.regs.a;
         let (r, c) = a.overflowing_sub(v);
         self.regs.set_zf(r == 0);
@@ -114,7 +117,8 @@ impl Cpu {
         self.regs.set_cf(c);
         self.regs.a = r;
     }
-    fn alu_sbc(&mut self, v: u8) {
+    #[inline(always)]
+    pub(super) fn alu_sbc(&mut self, v: u8) {
         let a = self.regs.a;
         let c = self.regs.cf() as u8;
         let r = a.wrapping_sub(v).wrapping_sub(c);
@@ -124,28 +128,32 @@ impl Cpu {
         self.regs.set_cf((a as u16) < (v as u16) + (c as u16));
         self.regs.a = r;
     }
-    fn alu_and(&mut self, v: u8) {
+    #[inline(always)]
+    pub(super) fn alu_and(&mut self, v: u8) {
         self.regs.a &= v;
         self.regs.set_zf(self.regs.a == 0);
         self.regs.set_nf(false);
         self.regs.set_hf(true);
         self.regs.set_cf(false);
     }
-    fn alu_or(&mut self, v: u8) {
+    #[inline(always)]
+    pub(super) fn alu_or(&mut self, v: u8) {
         self.regs.a |= v;
         self.regs.set_zf(self.regs.a == 0);
         self.regs.set_nf(false);
         self.regs.set_hf(false);
         self.regs.set_cf(false);
     }
-    fn alu_xor(&mut self, v: u8) {
+    #[inline(always)]
+    pub(super) fn alu_xor(&mut self, v: u8) {
         self.regs.a ^= v;
         self.regs.set_zf(self.regs.a == 0);
         self.regs.set_nf(false);
         self.regs.set_hf(false);
         self.regs.set_cf(false);
     }
-    fn alu_cp(&mut self, v: u8) {
+    #[inline(always)]
+    pub(super) fn alu_cp(&mut self, v: u8) {
         let a = self.regs.a;
         let (r, c) = a.overflowing_sub(v);
         self.regs.set_zf(r == 0);
@@ -153,14 +161,16 @@ impl Cpu {
         self.regs.set_hf((a & 0x0F) < (v & 0x0F));
         self.regs.set_cf(c);
     }
-    fn inc8_val(&mut self, v: u8) -> u8 {
+    #[inline(always)]
+    pub(super) fn inc8_val(&mut self, v: u8) -> u8 {
         let r = v.wrapping_add(1);
         self.regs.set_zf(r == 0);
         self.regs.set_nf(false);
         self.regs.set_hf((v & 0x0F) == 0x0F);
         r
     }
-    fn dec8_val(&mut self, v: u8) -> u8 {
+    #[inline(always)]
+    pub(super) fn dec8_val(&mut self, v: u8) -> u8 {
         let r = v.wrapping_sub(1);
         self.regs.set_zf(r == 0);
         self.regs.set_nf(true);
@@ -169,43 +179,50 @@ impl Cpu {
     }
 
     // ── CB ローテート/シフト変換(フラグ設定込み) ──
-    fn rlc_t(&mut self, v: u8) -> u8 {
+    #[inline(always)]
+    pub(super) fn rlc_t(&mut self, v: u8) -> u8 {
         let c = v & 0x80 != 0;
         let r = (v << 1) | c as u8;
         self.set_logic_flags(r, c);
         r
     }
-    fn rrc_t(&mut self, v: u8) -> u8 {
+    #[inline(always)]
+    pub(super) fn rrc_t(&mut self, v: u8) -> u8 {
         let c = v & 0x01 != 0;
         let r = (v >> 1) | ((c as u8) << 7);
         self.set_logic_flags(r, c);
         r
     }
-    fn rl_t(&mut self, v: u8) -> u8 {
+    #[inline(always)]
+    pub(super) fn rl_t(&mut self, v: u8) -> u8 {
         let r = (v << 1) | self.regs.cf() as u8;
         self.set_logic_flags(r, v & 0x80 != 0);
         r
     }
-    fn rr_t(&mut self, v: u8) -> u8 {
+    #[inline(always)]
+    pub(super) fn rr_t(&mut self, v: u8) -> u8 {
         let oc = self.regs.cf() as u8;
         let nc = v & 0x01 != 0;
         let r = (v >> 1) | (oc << 7);
         self.set_logic_flags(r, nc);
         r
     }
-    fn sla_t(&mut self, v: u8) -> u8 {
+    #[inline(always)]
+    pub(super) fn sla_t(&mut self, v: u8) -> u8 {
         let c = v & 0x80 != 0;
         let r = v << 1;
         self.set_logic_flags(r, c);
         r
     }
-    fn sra_t(&mut self, v: u8) -> u8 {
+    #[inline(always)]
+    pub(super) fn sra_t(&mut self, v: u8) -> u8 {
         let c = v & 0x01 != 0;
         let r = (v >> 1) | (v & 0x80);
         self.set_logic_flags(r, c);
         r
     }
-    fn swap_t(&mut self, v: u8) -> u8 {
+    #[inline(always)]
+    pub(super) fn swap_t(&mut self, v: u8) -> u8 {
         let r = v.rotate_left(4); // 上位/下位ニブル入れ替え
         self.regs.set_zf(r == 0);
         self.regs.set_nf(false);
@@ -213,20 +230,23 @@ impl Cpu {
         self.regs.set_cf(false);
         r
     }
-    fn srl_t(&mut self, v: u8) -> u8 {
+    #[inline(always)]
+    pub(super) fn srl_t(&mut self, v: u8) -> u8 {
         let c = v & 0x01 != 0;
         let r = v >> 1;
         self.set_logic_flags(r, c);
         r
     }
     /// ローテート/シフト系の共通フラグ(Z=結果0, N=0, H=0, C=carry)
+    #[inline(always)]
     fn set_logic_flags(&mut self, r: u8, carry: bool) {
         self.regs.set_zf(r == 0);
         self.regs.set_nf(false);
         self.regs.set_hf(false);
         self.regs.set_cf(carry);
     }
-    fn bit_test(&mut self, v: u8, n: u8) {
+    #[inline(always)]
+    pub(super) fn bit_test(&mut self, v: u8, n: u8) {
         self.regs.set_zf(v & (1 << n) == 0);
         self.regs.set_nf(false);
         self.regs.set_hf(true);

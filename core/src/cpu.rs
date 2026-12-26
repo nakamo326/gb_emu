@@ -1,5 +1,6 @@
 mod decode;
 mod exec;
+mod fast;
 mod instr;
 mod operand;
 mod registers;
@@ -81,6 +82,16 @@ impl Cpu {
     #[inline(always)]
     pub fn is_halted(&self) -> bool {
         self.halted
+    }
+
+    /// 命令単位の高速一括実行 (`run_fast`) に入れる状態か
+    #[inline(always)]
+    pub fn can_run_fast(&self, pending_irq: u8) -> bool {
+        self.done
+            && !self.halted
+            && !self.ei_delay
+            && !self.halt_bug
+            && !(self.ime && pending_irq != 0)
     }
 
     /// デバッグ用: 現在の PC・HALT 状態・IME。

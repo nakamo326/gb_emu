@@ -23,24 +23,23 @@ impl WRam {
         self.svbk = if n == 0 { 1 } else { n };
     }
 
+    #[inline(always)]
     pub fn read(&self, addr: u16) -> u8 {
-        match addr {
-            0xC000..=0xCFFF => self.banks[0][(addr - 0xC000) as usize],
-            0xD000..=0xDFFF => self.banks[self.svbk as usize][(addr - 0xD000) as usize],
-            // エコー領域 0xE000–0xFDFF は MMU 側でマスクして渡すが念のため対応
-            0xE000..=0xEFFF => self.banks[0][(addr - 0xE000) as usize],
-            0xF000..=0xFDFF => self.banks[self.svbk as usize][(addr - 0xF000) as usize],
-            _ => 0xFF,
-        }
+        let bank = if (addr & 0x1000) == 0 {
+            0
+        } else {
+            (self.svbk & 0x07) as usize
+        };
+        self.banks[bank][(addr & 0x0FFF) as usize]
     }
 
+    #[inline(always)]
     pub fn write(&mut self, addr: u16, val: u8) {
-        match addr {
-            0xC000..=0xCFFF => self.banks[0][(addr - 0xC000) as usize] = val,
-            0xD000..=0xDFFF => self.banks[self.svbk as usize][(addr - 0xD000) as usize] = val,
-            0xE000..=0xEFFF => self.banks[0][(addr - 0xE000) as usize] = val,
-            0xF000..=0xFDFF => self.banks[self.svbk as usize][(addr - 0xF000) as usize] = val,
-            _ => {}
-        }
+        let bank = if (addr & 0x1000) == 0 {
+            0
+        } else {
+            (self.svbk & 0x07) as usize
+        };
+        self.banks[bank][(addr & 0x0FFF) as usize] = val;
     }
 }
