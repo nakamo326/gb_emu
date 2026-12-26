@@ -396,6 +396,101 @@ impl Cpu {
                     4
                 }
 
+                // LD ($FF00+C), A / LD A, ($FF00+C) — HRAM (C >= 0x80 && C != 0xFF) のみ高速実行
+                0xE2 => {
+                    if rem < 2 {
+                        break;
+                    }
+                    let c = self.regs.c;
+                    if c < 0x80 || c == 0xFF {
+                        break;
+                    }
+                    bus.write(0xFF00 | c as u16, self.regs.a);
+                    2
+                }
+                0xF2 => {
+                    if rem < 2 {
+                        break;
+                    }
+                    let c = self.regs.c;
+                    if c < 0x80 || c == 0xFF {
+                        break;
+                    }
+                    self.regs.a = bus.read(0xFF00 | c as u16);
+                    2
+                }
+
+                // LD (a16), SP
+                0x08 => {
+                    if rem < 5 {
+                        break;
+                    }
+                    let lo = bus.read(pc) as u16;
+                    let hi = bus.read(pc.wrapping_add(1)) as u16;
+                    let addr = lo | (hi << 8);
+                    let addr1 = addr.wrapping_add(1);
+                    if !is_non_io(addr) || !is_non_io(addr1) {
+                        break;
+                    }
+                    self.regs.pc = pc.wrapping_add(2);
+                    bus.write(addr, self.regs.sp as u8);
+                    bus.write(addr1, (self.regs.sp >> 8) as u8);
+                    5
+                }
+
+                // ADD SP, e8 / LD HL, SP+e8
+                0xE8 => {
+                    if rem < 4 {
+                        break;
+                    }
+                    let e = bus.read(pc) as i8 as i16 as u16;
+                    let sp = self.regs.sp;
+                    self.regs.pc = pc.wrapping_add(1);
+                    self.regs.f = ((((sp & 0x000F) + (e & 0x000F) > 0x000F) as u8) << 5)
+                        | ((((sp & 0x00FF) + (e & 0x00FF) > 0x00FF) as u8) << 4);
+                    self.regs.sp = sp.wrapping_add(e);
+                    4
+                }
+                0xF8 => {
+                    if rem < 3 {
+                        break;
+                    }
+                    let e = bus.read(pc) as i8 as i16 as u16;
+                    let sp = self.regs.sp;
+                    self.regs.pc = pc.wrapping_add(1);
+                    self.regs.f = ((((sp & 0x000F) + (e & 0x000F) > 0x000F) as u8) << 5)
+                        | ((((sp & 0x00FF) + (e & 0x00FF) > 0x00FF) as u8) << 4);
+                    self.regs.write_hl(sp.wrapping_add(e));
+                    3
+                }
+
+                // DAA
+                0x27 => {
+                    let mut a = self.regs.a;
+                    let mut cf = self.regs.cf();
+                    if !self.regs.nf() {
+                        if cf || a > 0x99 {
+                            a = a.wrapping_add(0x60);
+                            cf = true;
+                        }
+                        if self.regs.hf() || (a & 0x0F) > 0x09 {
+                            a = a.wrapping_add(0x06);
+                        }
+                    } else {
+                        if cf {
+                            a = a.wrapping_sub(0x60);
+                        }
+                        if self.regs.hf() {
+                            a = a.wrapping_sub(0x06);
+                        }
+                    }
+                    self.regs.a = a;
+                    self.regs.f = (self.regs.f & 0x40)
+                        | (((a == 0) as u8) << 7)
+                        | ((cf as u8) << 4);
+                    1
+                }
+
                 // LD SP, HL
                 0xF9 => {
                     if rem < 2 {

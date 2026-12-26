@@ -17,6 +17,7 @@ impl Bootrom {
         Self { rom: [0; 0x100], active: false }
     }
 
+    #[inline(always)]
     pub fn is_active(&self) -> bool {
         self.active
     }

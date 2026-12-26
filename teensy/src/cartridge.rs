@@ -137,12 +137,13 @@ const GPIO1_ADDR_MASK: u32 = port_mask(1);
 const GPIO2_ADDR_MASK: u32 = port_mask(2);
 const GPIO4_ADDR_MASK: u32 = port_mask(4);
 
+// GPIO2/GPIO7 には上位アドレス線 (A8-A15) が無いため G2_LO_LUT のみ。
+// GPIO4/GPIO9 は A2(bit8) と A15(bit7) の 2 本だけなので直接ビット操作する。
+const A15_BIT: u32 = 1 << 7;
+
 static G1_LO_LUT: [u32; 256] = build_byte_lut(1, 0);
 static G1_HI_LUT: [u32; 256] = build_byte_lut(1, 8);
 static G2_LO_LUT: [u32; 256] = build_byte_lut(2, 0);
-static G2_HI_LUT: [u32; 256] = build_byte_lut(2, 8);
-static G4_LO_LUT: [u32; 256] = build_byte_lut(4, 0);
-static G4_HI_LUT: [u32; 256] = build_byte_lut(4, 8);
 
 // 制御 4 線はすべて GPIO2/GPIO7 (右側下端 R20-R23 連続)。
 const N_RD: u32 = 1 << 29;    // P34 (GPIO_B1_13)
@@ -151,17 +152,17 @@ const N_CS: u32 = 1 << 18;    // P36 (GPIO_B1_02)
 const N_RESET: u32 = 1 << 19; // P37 (GPIO_B1_03)
 const CTRL_MASK: u32 = N_RD | N_WR | N_CS | N_RESET;
 
-/// アドレス・データ・/CS 確定後、/RD・/WR を下げる前のセットアップ待ち (≈50ns @600MHz)。
+/// ROM 読出 (0x0000-0x7FFF) のセットアップ／アクセス待ち (@600MHz)。
+/// 実機ブレッドボード実測 (32KB 全ビット反転スイープ) で限界 ≈173〜178ns。
+/// 古い 90 年代 DMG マスク ROM との互換マージンを十分確保した ≈220ns (s=5, a=100) に設定する。
+const ROM_SETUP_DELAY: u32 = 5;
+const ROM_ACCESS_DELAY: u32 = 100;
+
+/// 外部 RAM 読出・MBC/SRAM 書込のセットアップ／アクセス／ホールド／リカバリ待ち (@600MHz)。
+/// 発生頻度が極めて低いため、電池バックアップ SRAM 保護と確実なラッチを優先し余裕値とする。
 const SETUP_DELAY: u32 = 30;
-
-/// /RD または /WR をアサートしてからデータが確定するまでの待ち (≈250〜300ns @600MHz)。
-/// ROM のアクセスタイム (150ns 前後) + 245 往復伝搬遅延 + MBC デコード遅延の安全余裕値。
 const ACCESS_DELAY: u32 = 180;
-
-/// /WR 立ち上がり（MBC / SRAM のラッチエッジ）後に /CS・データ出力を解放するまでのホールド待ち (≈100ns)。
 const WRITE_HOLD_DELAY: u32 = 60;
-
-/// /RD 立ち上がり後、次のバスアクセス（/CS 解除・245 の DIR 切替）までのリカバリ待ち (≈50ns)。
 const READ_RECOVERY_DELAY: u32 = 30;
 
 /// /RESET の L 保持時間と解除後の安定待ち (1ms @600MHz)。
@@ -237,9 +238,10 @@ impl GpioCart {
             let gpio9 = GPIO9::instance();
 
             // 2. Fast GPIO へ切り替える前に、出力値と入出力方向 (GDIR) を確定させておく。
-            //    制御線は /RD=/WR=/CS=H、/RESET=L にしてリセットを開始。
+            //    制御線は /RD=/WR=/CS=H、/RESET=L にしてリセットを開始。A15=L を初期状態とする。
             ral::write_reg!(ral::gpio, gpio7, DR_SET, N_RD | N_WR | N_CS);
             ral::write_reg!(ral::gpio, gpio7, DR_CLEAR, N_RESET);
+            ral::write_reg!(ral::gpio, gpio9, DR_CLEAR, A15_BIT);
             ral::modify_reg!(ral::gpio, gpio6, GDIR, |d| (d & !DATA_MASK) | GPIO1_ADDR_MASK);
             ral::modify_reg!(ral::gpio, gpio7, GDIR, |d| d | GPIO2_ADDR_MASK | CTRL_MASK);
             ral::modify_reg!(ral::gpio, gpio9, GDIR, |d| d | GPIO4_ADDR_MASK);
@@ -263,12 +265,13 @@ impl GpioCart {
     }
 
     #[inline(always)]
-    fn set_address(&self, addr: u16) {
+    fn set_address_full(&self, addr: u16) {
         let lo = (addr & 0xFF) as usize;
         let hi = (addr >> 8) as usize;
-        put_bits!(self.gpio6, GPIO1_ADDR_MASK, G1_LO_LUT[lo] | G1_HI_LUT[hi]);
-        put_bits!(self.gpio7, GPIO2_ADDR_MASK, G2_LO_LUT[lo] | G2_HI_LUT[hi]);
-        put_bits!(self.gpio9, GPIO4_ADDR_MASK, G4_LO_LUT[lo] | G4_HI_LUT[hi]);
+        ral::write_reg!(ral::gpio, self.gpio6, DR, G1_LO_LUT[lo] | G1_HI_LUT[hi]);
+        put_bits!(self.gpio7, GPIO2_ADDR_MASK, G2_LO_LUT[lo]);
+        let g9 = (((addr as u32) & 4) << 6) | (((addr as u32) & 0x8000) >> 8);
+        ral::write_reg!(ral::gpio, self.gpio9, DR, g9);
     }
 
     /// 外部 RAM 域 (0xA000-0xBFFF) のアクセス中だけ /CS をアサートする (実機 GB と同じ)。
@@ -279,6 +282,7 @@ impl GpioCart {
                 ral::write_reg!(ral::gpio, self.gpio7, DR_CLEAR, N_CS);
             } else {
                 ral::write_reg!(ral::gpio, self.gpio7, DR_SET, N_CS);
+                ral::write_reg!(ral::gpio, self.gpio9, DR_CLEAR, A15_BIT);
             }
         }
     }
@@ -286,8 +290,29 @@ impl GpioCart {
 
 impl CartridgeBus for GpioCart {
     #[inline(always)]
+    fn read_rom(&self, addr: u16) -> u8 {
+        let lo = (addr & 0xFF) as usize;
+        let hi = (addr >> 8) as usize;
+        let g2 = G2_LO_LUT[lo];
+        // GPIO6/7/9 はカート専用ビットのみルーティング済みのため DR 直書き 1 発で確定できる
+        ral::write_reg!(ral::gpio, self.gpio6, DR, G1_LO_LUT[lo] | G1_HI_LUT[hi]);
+        ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | CTRL_MASK);
+        ral::write_reg!(ral::gpio, self.gpio9, DR, ((addr as u32) & 4) << 6);
+        asm::delay(ROM_SETUP_DELAY);
+
+        ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | (N_WR | N_CS | N_RESET));
+        asm::delay(ROM_ACCESS_DELAY);
+        let val = (ral::read_reg!(ral::gpio, self.gpio6, PSR) >> DATA_SHIFT) as u8;
+        ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | CTRL_MASK);
+        val
+    }
+
+    #[inline(always)]
     fn read(&self, addr: u16) -> u8 {
-        self.set_address(addr);
+        if addr < 0x8000 {
+            return self.read_rom(addr);
+        }
+        self.set_address_full(addr);
         self.select_ram(addr, true);
         asm::delay(SETUP_DELAY);
 
@@ -303,7 +328,7 @@ impl CartridgeBus for GpioCart {
     }
 
     fn write(&mut self, addr: u16, val: u8) {
-        self.set_address(addr);
+        self.set_address_full(addr);
 
         // /RD=H (DIR=Teensy→Cart) の間だけデータピンを出力にする。
         put_bits!(self.gpio6, DATA_MASK, (val as u32) << DATA_SHIFT);

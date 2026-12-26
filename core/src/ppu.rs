@@ -46,6 +46,27 @@ const fn encode_color(rgb555: u16) -> u16 {
     }
 }
 
+/// 8bit を 2bit 間隔へ展開するテーブル（ビット b → 位置 2*b）。
+/// 2 プレーン (lo, hi) から 8 ピクセル分の 2bit インデックスを `EXPAND[lo] | (EXPAND[hi] << 1)`
+/// の 2 回のテーブル引きで一括パックする (512 バイト)。
+const EXPAND_2BPP: [u16; 256] = {
+    let mut lut = [0u16; 256];
+    let mut v = 0usize;
+    while v < 256 {
+        let mut out = 0u16;
+        let mut b = 0usize;
+        while b < 8 {
+            if (v & (1 << b)) != 0 {
+                out |= 1u16 << (b * 2);
+            }
+            b += 1;
+        }
+        lut[v] = out;
+        v += 1;
+    }
+    lut
+};
+
 /// DMG グリーン 4 色パレット
 const DMG_PALETTE: [u16; 4] = [
     encode_color(rgb555(0xE0, 0xF8, 0xD0)),
@@ -279,7 +300,7 @@ impl Ppu {
         }
     }
 
-    /// 8 ピクセル分のタイル行を境界チェックなし・アンロール済みで書き出す。
+    /// 8 ピクセル分のタイル行を境界チェックなし・2bpp LUT 展開＋アンロールで書き出す。
     #[inline(always)]
     fn write_tile8(
         dst_buf: &mut [u16],
@@ -292,40 +313,41 @@ impl Ppu {
     ) {
         let b = &mut dst_buf[..8];
         let p = &mut dst_px[..8];
+        let packed = (EXPAND_2BPP[lo as usize] | (EXPAND_2BPP[hi as usize] << 1)) as usize;
         if !h_flip {
-            let p0 = ((lo >> 7) & 1) | (((hi >> 7) & 1) << 1);
-            let p1 = ((lo >> 6) & 1) | (((hi >> 6) & 1) << 1);
-            let p2 = ((lo >> 5) & 1) | (((hi >> 5) & 1) << 1);
-            let p3 = ((lo >> 4) & 1) | (((hi >> 4) & 1) << 1);
-            let p4 = ((lo >> 3) & 1) | (((hi >> 3) & 1) << 1);
-            let p5 = ((lo >> 2) & 1) | (((hi >> 2) & 1) << 1);
-            let p6 = ((lo >> 1) & 1) | (((hi >> 1) & 1) << 1);
-            let p7 = (lo & 1) | ((hi & 1) << 1);
-            p[0] = p0 | prio_bit; b[0] = pal[p0 as usize];
-            p[1] = p1 | prio_bit; b[1] = pal[p1 as usize];
-            p[2] = p2 | prio_bit; b[2] = pal[p2 as usize];
-            p[3] = p3 | prio_bit; b[3] = pal[p3 as usize];
-            p[4] = p4 | prio_bit; b[4] = pal[p4 as usize];
-            p[5] = p5 | prio_bit; b[5] = pal[p5 as usize];
-            p[6] = p6 | prio_bit; b[6] = pal[p6 as usize];
-            p[7] = p7 | prio_bit; b[7] = pal[p7 as usize];
+            let p0 = packed >> 14;
+            let p1 = (packed >> 12) & 3;
+            let p2 = (packed >> 10) & 3;
+            let p3 = (packed >> 8) & 3;
+            let p4 = (packed >> 6) & 3;
+            let p5 = (packed >> 4) & 3;
+            let p6 = (packed >> 2) & 3;
+            let p7 = packed & 3;
+            p[0] = p0 as u8 | prio_bit; b[0] = pal[p0];
+            p[1] = p1 as u8 | prio_bit; b[1] = pal[p1];
+            p[2] = p2 as u8 | prio_bit; b[2] = pal[p2];
+            p[3] = p3 as u8 | prio_bit; b[3] = pal[p3];
+            p[4] = p4 as u8 | prio_bit; b[4] = pal[p4];
+            p[5] = p5 as u8 | prio_bit; b[5] = pal[p5];
+            p[6] = p6 as u8 | prio_bit; b[6] = pal[p6];
+            p[7] = p7 as u8 | prio_bit; b[7] = pal[p7];
         } else {
-            let p0 = (lo & 1) | ((hi & 1) << 1);
-            let p1 = ((lo >> 1) & 1) | (((hi >> 1) & 1) << 1);
-            let p2 = ((lo >> 2) & 1) | (((hi >> 2) & 1) << 1);
-            let p3 = ((lo >> 3) & 1) | (((hi >> 3) & 1) << 1);
-            let p4 = ((lo >> 4) & 1) | (((hi >> 4) & 1) << 1);
-            let p5 = ((lo >> 5) & 1) | (((hi >> 5) & 1) << 1);
-            let p6 = ((lo >> 6) & 1) | (((hi >> 6) & 1) << 1);
-            let p7 = ((lo >> 7) & 1) | (((hi >> 7) & 1) << 1);
-            p[0] = p0 | prio_bit; b[0] = pal[p0 as usize];
-            p[1] = p1 | prio_bit; b[1] = pal[p1 as usize];
-            p[2] = p2 | prio_bit; b[2] = pal[p2 as usize];
-            p[3] = p3 | prio_bit; b[3] = pal[p3 as usize];
-            p[4] = p4 | prio_bit; b[4] = pal[p4 as usize];
-            p[5] = p5 | prio_bit; b[5] = pal[p5 as usize];
-            p[6] = p6 | prio_bit; b[6] = pal[p6 as usize];
-            p[7] = p7 | prio_bit; b[7] = pal[p7 as usize];
+            let p0 = packed & 3;
+            let p1 = (packed >> 2) & 3;
+            let p2 = (packed >> 4) & 3;
+            let p3 = (packed >> 6) & 3;
+            let p4 = (packed >> 8) & 3;
+            let p5 = (packed >> 10) & 3;
+            let p6 = (packed >> 12) & 3;
+            let p7 = packed >> 14;
+            p[0] = p0 as u8 | prio_bit; b[0] = pal[p0];
+            p[1] = p1 as u8 | prio_bit; b[1] = pal[p1];
+            p[2] = p2 as u8 | prio_bit; b[2] = pal[p2];
+            p[3] = p3 as u8 | prio_bit; b[3] = pal[p3];
+            p[4] = p4 as u8 | prio_bit; b[4] = pal[p4];
+            p[5] = p5 as u8 | prio_bit; b[5] = pal[p5];
+            p[6] = p6 as u8 | prio_bit; b[6] = pal[p6];
+            p[7] = p7 as u8 | prio_bit; b[7] = pal[p7];
         }
     }
 
@@ -445,22 +467,19 @@ impl Ppu {
     fn collect_sprites(&mut self) {
         self.sprite_buffer.clear();
         let sprite_height: u8 = if self.lcdc & SPRITE_SIZE != 0 { 16 } else { 8 };
-        let ly16 = self.ly as u16;
-        let h16 = sprite_height as u16;
-        let y_min = ly16 + 16 - h16;
-        let y_max = ly16 + 16;
+        let ly_plus16 = self.ly.wrapping_add(16);
         for i in 0..40usize {
-            if self.sprite_buffer.len() >= 10 {
-                break;
-            }
             let base = i * 4;
             let y = self.oam[base];
-            let y16 = y as u16;
-            if y16 > y_min && y16 <= y_max {
+            // y <= ly + 16 < y + sprite_height  ⇔  (ly + 16) - y < sprite_height (y == 0 は非表示)
+            if y != 0 && ly_plus16.wrapping_sub(y) < sprite_height && y <= ly_plus16 {
                 let x = self.oam[base + 1];
                 let tile_num = self.oam[base + 2];
                 let flags = self.oam[base + 3];
                 let _ = self.sprite_buffer.push(SpriteData { x, y, tile_num, flags, order: i as u8 });
+                if self.sprite_buffer.len() >= 10 {
+                    break;
+                }
             }
         }
         // OPRI=0 (CGB デフォルト): OAM インデックス順（既に昇順なのでソート不要）
@@ -478,7 +497,8 @@ impl Ppu {
         let sprite_height: u8 = if self.lcdc & SPRITE_SIZE != 0 { 16 } else { 8 };
         let line_base = LCD_WIDTH * self.ly as usize;
         let bg_master_prio = self.lcdc & BG_WINDOW_ENABLE != 0;
-        let mut sprite_resolved = [false; LCD_WIDTH];
+        // 160 ピクセル分の解決済みビットセット (160B 配列の memset を 24B レジスタ初期化へ圧縮)
+        let mut resolved = [0u64; 3];
 
         for i in 0..self.sprite_buffer.len() {
             let s = &self.sprite_buffer[i];
@@ -525,7 +545,9 @@ impl Ppu {
                     continue;
                 }
                 let px_u = px as usize;
-                if sprite_resolved[px_u] {
+                let word = px_u >> 6;
+                let bit = 1u64 << (px_u & 63);
+                if (resolved[word] & bit) != 0 {
                     continue;
                 }
                 let shift = if x_flip { col } else { 7 - col };
@@ -533,7 +555,7 @@ impl Ppu {
                 if pixel == 0 {
                     continue;
                 }
-                sprite_resolved[px_u] = true;
+                resolved[word] |= bit;
 
                 let buf_idx = line_base + px_u;
                 let bg_px = self.bg_pixel_buffer[buf_idx];

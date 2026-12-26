@@ -381,10 +381,18 @@ where
     }
 
     /// `gb-core` の `rgb565-output` 機能により PPU が直接 RGB565 を生成しているため、
-    /// ここでは 2 ピクセルを 1 u32 にパックするだけでよい。
+    /// 隣接する 2 ピクセルを 32bit ロード＋`rotate_right(16)`（ARM `ROR #16` 1 命令）でパックする。
     fn fill_buffer(buf: &mut [u32; BUF_U32], pixels: &[u16]) {
-        for (dst, pair) in buf.iter_mut().zip(pixels.chunks_exact(2)) {
-            *dst = ((pair[0] as u32) << 16) | (pair[1] as u32);
+        // Safety: u16 スライスを 4 バイト境界に揃えて u32 として読むだけ（全ビットパターン有効）。
+        let (head, mid, _) = unsafe { pixels.align_to::<u32>() };
+        if head.is_empty() && mid.len() >= BUF_U32 {
+            for (dst, &pair32) in buf.iter_mut().zip(mid[..BUF_U32].iter()) {
+                *dst = pair32.rotate_right(16);
+            }
+        } else {
+            for (dst, pair) in buf.iter_mut().zip(pixels.chunks_exact(2)) {
+                *dst = ((pair[0] as u32) << 16) | (pair[1] as u32);
+            }
         }
     }
 

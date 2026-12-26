@@ -207,7 +207,7 @@ impl<C: CartridgeBus> Mmu<C> {
     pub fn read(&self, addr: u16) -> u8 {
         if addr < 0x8000 {
             if addr >= 0x0100 || !self.bootrom.is_active() {
-                return self.cart.read(addr);
+                return self.cart.read_rom(addr);
             }
             return self.bootrom.read(addr);
         }

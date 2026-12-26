@@ -19,6 +19,12 @@ pub trait AudioSink {
 /// 0xA000–0xBFFF（外部 RAM）のアドレスが渡される。
 pub trait CartridgeBus {
     fn read(&self, addr: u16) -> u8;
+    /// ROM 領域 (`0x0000..=0x7FFF`) 専用の高速読み出し。
+    /// 実カートドライバは `A15=0`・`/CS=H` 固定を前提に分岐を省略できる。
+    #[inline(always)]
+    fn read_rom(&self, addr: u16) -> u8 {
+        self.read(addr)
+    }
     fn write(&mut self, addr: u16, val: u8);
 }
 
