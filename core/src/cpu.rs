@@ -82,7 +82,8 @@ impl Cpu {
     }
 
     /// 次のオペコードを先読みする（実機同様のオーバーラップ fetch）
-    pub fn fetch(&mut self, bus: &dyn MemoryBus) {
+    #[inline(always)]
+    pub fn fetch<B: MemoryBus>(&mut self, bus: &B) {
         self.opcode = bus.read(self.regs.pc);
         if self.halt_bug {
             // HALT バグ: PC をインクリメントしない（次命令の第1オペランドが opcode と同じアドレスになる）
@@ -93,7 +94,7 @@ impl Cpu {
     }
 
     /// 1 M-cycle 進める。完了なら次命令を decode、未完了なら現命令を継続する。
-    pub fn emulate_cycle(&mut self, bus: &mut dyn MemoryBus) {
+    pub fn emulate_cycle<B: MemoryBus>(&mut self, bus: &mut B) {
         if self.done {
             // === 命令境界 ===
             // EI の遅延処理: 前の命令が EI だったら今ここで IME を有効化。
@@ -125,8 +126,7 @@ impl Cpu {
             self.done = false;
         }
 
-        let exec = self.instr.exec;
-        if exec(self, bus) {
+        if self.instr.op.dispatch(self, bus) {
             self.fetch(bus);
             self.done = true;
         }
@@ -160,7 +160,7 @@ mod tests {
     }
 
     /// 指定 M-cycle 数だけ実行
-    fn run(cpu: &mut Cpu, mmu: &mut dyn MemoryBus, cycles: usize) {
+    fn run<B: MemoryBus>(cpu: &mut Cpu, mmu: &mut B, cycles: usize) {
         for _ in 0..cycles {
             cpu.emulate_cycle(mmu);
         }

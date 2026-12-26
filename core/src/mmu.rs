@@ -203,7 +203,7 @@ impl<C: CartridgeBus> Mmu<C> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn read(&self, addr: u16) -> u8 {
         match addr {
             0x0100..=0x7FFF | 0xA000..=0xBFFF => self.cart.read(addr),
@@ -382,21 +382,27 @@ fn slice_ends_with(buf: &[u8], pat: &[u8]) -> bool {
 }
 
 impl<C: CartridgeBus> MemoryBus for Mmu<C> {
+    #[inline]
     fn read(&self, addr: u16) -> u8 {
         Mmu::read(self, addr)
     }
+    #[inline]
     fn write(&mut self, addr: u16, val: u8) {
         Mmu::write(self, addr, val)
     }
+    #[inline(always)]
     fn if_(&self) -> u8 {
         self.if_
     }
+    #[inline(always)]
     fn set_if(&mut self, val: u8) {
         self.if_ = val;
     }
+    #[inline(always)]
     fn ie(&self) -> u8 {
         self.ie
     }
+    #[inline(always)]
     fn perform_speed_switch(&mut self) {
         Mmu::perform_speed_switch(self)
     }

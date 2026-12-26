@@ -74,6 +74,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     }
 
     /// 1 M-cycle 進める。フレーム完成時に display へ draw し、入力をポーリングする。
+    #[inline(always)]
     pub fn step(&mut self) -> StepResult {
         let mut result = StepResult::default();
 

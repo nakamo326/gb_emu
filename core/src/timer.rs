@@ -20,10 +20,11 @@ impl Timer {
     }
 
     /// 1 M-cycle進める。タイマー割り込みが発生したら true を返す。
+    #[inline(always)]
     pub fn emulate_cycle(&mut self) -> bool {
         self.div_counter = self.div_counter.wrapping_add(1);
         // DIV は 64 M-cycle ごとにインクリメント (4MHz / 64 = 16384Hz)
-        if self.div_counter % 64 == 0 {
+        if self.div_counter & 63 == 0 {
             self.div = self.div.wrapping_add(1);
         }
 
