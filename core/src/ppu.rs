@@ -539,6 +539,7 @@ impl Ppu {
                 ]
             };
 
+            let packed = (EXPAND_2BPP[lo as usize] | (EXPAND_2BPP[hi as usize] << 1)) as usize;
             for col in 0u8..8 {
                 let px = screen_x.wrapping_add(col);
                 if px >= LCD_WIDTH as u8 {
@@ -550,8 +551,8 @@ impl Ppu {
                 if (resolved[word] & bit) != 0 {
                     continue;
                 }
-                let shift = if x_flip { col } else { 7 - col };
-                let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
+                let shift = if x_flip { (col as usize) << 1 } else { (7 - col as usize) << 1 };
+                let pixel = (packed >> shift) & 3;
                 if pixel == 0 {
                     continue;
                 }
@@ -570,7 +571,7 @@ impl Ppu {
                     continue;
                 }
 
-                self.buffer[buf_idx] = pal[pixel as usize];
+                self.buffer[buf_idx] = pal[pixel];
             }
         }
     }

@@ -35,8 +35,6 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
-use cortex_m::peripheral::DWT;
-
 use teensy4_bsp as bsp;
 use bsp::hal::ccm::{self, clock_gate};
 use bsp::hal::iomuxc::{
@@ -46,6 +44,13 @@ use bsp::hal::sai::{bclk_div, Interrupts, PackingNone, Pins as SaiPins, Sai, Sai
 use bsp::ral;
 
 use gb_core::platform::AudioSink;
+
+/// GPT1 (1MHz = 1µs/tick, WFI 中も動作) の現在カウンタ値を読む。
+#[inline(always)]
+fn gpt1_us() -> u32 {
+    // Safety: main 側で GPT1 を 1MHz フリーラン設定済み。CNT の読み取りは副作用なし。
+    unsafe { ral::read_reg!(ral::gpt, ral::gpt::GPT1, CNT) }
+}
 
 type SaiTx = Tx<2, 16, 2, PackingNone>;
 
@@ -72,12 +77,12 @@ static RING: RingBuf = RingBuf {
     tail: AtomicU16::new(0),
 };
 
-// push() がペーシング待ちに費やした累積サイクル (フレーム負荷計測から除外するため)。
-static BLOCKED_CYCLES: AtomicU32 = AtomicU32::new(0);
+// push() が WFI スリープ／ペーシング待ちに費やした累積時間 [µs] (負荷計測から除外するため)。
+static BLOCKED_US: AtomicU32 = AtomicU32::new(0);
 // SAI 停止検出後 true: 以降 push() は待たずにドロップする (エミュ全体のハング防止)。
 static PACING_DISABLED: AtomicBool = AtomicBool::new(false);
-// consumer は約 22.7µs ごとに 1 スロット空ける。1ms 待って空かなければ SAI 停止とみなす。
-const STALL_TIMEOUT_CYCLES: u32 = bsp::board::ARM_FREQUENCY / 1000;
+// consumer は約 227µs ごとに FIFO 割り込みで 10 フレームまとめて補充する。2ms 待って空かなければ SAI 停止とみなす。
+const STALL_TIMEOUT_US: u32 = 2_000;
 
 // 出力音量 (0.0-1.0)。
 const VOLUME: f32 = 0.2;
@@ -138,8 +143,13 @@ impl SaiAudio {
             SaiPins { sync, bclk, data },
         );
 
-        // 16-bit ステレオ、44100 Hz、bclk_div(8) で分割
-        let (Some(mut tx), _) = sai.split::<16, 2, PackingNone>(&SaiConfig::i2s(bclk_div(8)))
+        // 16-bit ステレオ、44100 Hz、bclk_div(8) で分割。
+        // FIFO (32ワード = 16ステレオフレーム) のウォーターマークを 8 ワード (残 4 フレーム ≈ 91µs)
+        // に下げ、割り込み 1 回あたり 10 フレームまとめて補充することで、SAI2 割り込みと WFI 復帰頻度を
+        // 44.1kHz → 4.41kHz へ 10 分の 1 に削減する。
+        let mut sai_cfg = SaiConfig::i2s(bclk_div(8));
+        sai_cfg.tx_fifo_wm = 8;
+        let (Some(mut tx), _) = sai.split::<16, 2, PackingNone>(&sai_cfg)
         else {
             panic!("SAI2 TX init failed");
         };
@@ -160,18 +170,18 @@ impl SaiAudio {
 }
 
 impl SaiAudio {
-    /// 直前の呼び出し以降に `push()` がペーシング待ちに費やしたサイクル数を返し 0 に戻す。
+    /// 直前の呼び出し以降に `push()` が WFI スリープ／ペーシング待ちに費やした時間 [µs] を返し 0 に戻す。
     /// main ループがフレーム負荷計測 (record_work) から待機時間を除外するために使う。
-    pub fn take_blocked_cycles() -> u32 {
-        BLOCKED_CYCLES.swap(0, Ordering::Relaxed)
+    pub fn take_blocked_us() -> u32 {
+        BLOCKED_US.swap(0, Ordering::Relaxed)
     }
 }
 
 impl AudioSink for SaiAudio {
     /// APU から呼ばれる (44100 Hz)。サンプルをリングバッファに積む。
     ///
-    /// バッファ満杯時は 1 スロット空くまでスピン待機し、エミュレーションを
-    /// SAI の実サンプルレートに同期させる (モジュール冒頭のコメント参照)。
+    /// バッファ満杯時は 1 スロット空くまで ARM `WFI` スリープで待機し、
+    /// エミュレーションを SAI の実サンプルレートに同期させつつ消費電力を抑える。
     fn push(&mut self, left: f32, right: f32) {
         let head = RING.head.load(Ordering::Relaxed);
         let mut tail = RING.tail.load(Ordering::Acquire);
@@ -180,22 +190,27 @@ impl AudioSink for SaiAudio {
             if PACING_DISABLED.load(Ordering::Relaxed) {
                 return; // フェイルセーフモード: 従来どおりドロップ
             }
-            let start = DWT::cycle_count();
+            let start_us = gpt1_us();
             loop {
+                // 割り込み競合を防いだレースフリー WFI:
+                // PRIMASK=1 でも NVIC ペンディング割り込み (SAI2 / USB_OTG1) で WFI は即復帰する。
+                cortex_m::interrupt::disable();
                 tail = RING.tail.load(Ordering::Acquire);
                 if (head.wrapping_sub(tail) as usize) < RING_SIZE {
+                    unsafe { cortex_m::interrupt::enable() };
                     break;
                 }
-                if DWT::cycle_count().wrapping_sub(start) > STALL_TIMEOUT_CYCLES {
+                if gpt1_us().wrapping_sub(start_us) > STALL_TIMEOUT_US {
+                    unsafe { cortex_m::interrupt::enable() };
                     PACING_DISABLED.store(true, Ordering::Relaxed);
                     log::warn!("SAI2 stalled: audio pacing disabled");
                     return;
                 }
+                cortex_m::asm::dsb();
+                cortex_m::asm::wfi();
+                unsafe { cortex_m::interrupt::enable() };
             }
-            BLOCKED_CYCLES.fetch_add(
-                DWT::cycle_count().wrapping_sub(start),
-                Ordering::Relaxed,
-            );
+            BLOCKED_US.fetch_add(gpt1_us().wrapping_sub(start_us), Ordering::Relaxed);
         }
 
         let idx = (head as usize & (RING_SIZE - 1)) * 2;
@@ -222,7 +237,13 @@ pub(crate) fn on_sai2_interrupt() {
 
     tx.clear_status(Status::FIFO_ERROR);
 
-    while tx.status().contains(Status::FIFO_REQUEST) {
+    if !tx.status().contains(Status::FIFO_REQUEST) {
+        return;
+    }
+
+    // ウォーターマーク 8 ワード以下で発火 (空き >= 24 ワード = 12 ステレオフレーム)。
+    // 10 フレーム (20 ワード) をまとめて補充し、次回割り込みまで約 227µs 連続スリープさせる。
+    for _ in 0..10 {
         let head = RING.head.load(Ordering::Acquire);
         let tail = RING.tail.load(Ordering::Relaxed);
 

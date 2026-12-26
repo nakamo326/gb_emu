@@ -88,6 +88,7 @@ fn main() -> ! {
     let board::Resources {
         usb,
         mut ccm,
+        mut gpt1,
         lpspi4,
         sai2,
         flexpwm1,
@@ -111,9 +112,18 @@ fn main() -> ! {
     cp.SCB.enable_icache();
     cp.SCB.enable_dcache(&mut cp.CPUID);
 
-    // ------- DWT サイクルカウンタ有効化 (フレームペーシングのタイマー) -------
+    // ------- DWT サイクルカウンタ & GPT1 1MHz ウォールクロックタイマー有効化 -------
+    // WFI スリープ中は ARM コアクロック停止に伴い DWT も止まり得るため、
+    // ペーシング・フレーム計測の基準時刻には WFI 中も刻み続ける GPT1 (PERCLK = 1MHz = 1µs/tick) を使う。
     cp.DCB.enable_trace();
     cp.DWT.enable_cycle_counter();
+
+    gpt1.disable();
+    gpt1.set_clock_source(bsp::hal::gpt::ClockSource::PeripheralClock);
+    gpt1.set_divider(1); // board::PERCLK_FREQUENCY (1MHz) → 1 tick = 1µs
+    gpt1.set_mode(bsp::hal::gpt::Mode::FreeRunning);
+    gpt1.set_wait_mode_enable(true);
+    gpt1.enable();
 
     // ------- USB シリアルログ (imxrt-log) -------
     let poller = imxrt_log::log::usbd(usb, imxrt_log::Interrupts::Enabled).unwrap();
@@ -267,44 +277,40 @@ fn main() -> ! {
     let mmu = Mmu::new(bootrom, cart);
     let mut gb = GameBoy::new(mmu, display, audio, input);
 
-    // ------- メインループ (フレームペーシング) -------
+    // ------- メインループ (フレームペーシング + WFI 省電力) -------
     // 一次ペーシングはオーディオが担う: `SaiAudio::push()` がリングバッファ満杯時に
-    // ブロックするため、エミュレーションは SAI の実消費レート (≈44117 Hz、フレーム換算
-    // ≈59.75fps) に正確にロックされる。LCD オフ期間中 (frame_ready が来ない間) も効く。
-    // DWT の締切は名目フレーム周期より 5% 速いセーフティキャップに留め、通常は発動しない。
-    // 役割は (1) オーディオ停止時 (push がドロップ動作へ退避した場合) の暴走防止、
-    // (2) アンダーラン後にバッファを再充填する際の追い上げ速度の上限 (+5%)。
-    use cortex_m::peripheral::DWT;
-    const FRAME_CYCLES_NOMINAL: u32 = (board::ARM_FREQUENCY as u64 * 70224 / 4_194_304) as u32;
-    const FRAME_CYCLES_CAP: u32 = (FRAME_CYCLES_NOMINAL as u64 * 100 / 105) as u32;
-    let mut next_deadline = DWT::cycle_count().wrapping_add(FRAME_CYCLES_CAP);
-    // フレーム処理開始時刻 (ビジーウェイト解除直後)。実処理サイクル計測の基準。
-    let mut frame_start = DWT::cycle_count();
+    // ARM `WFI` でスリープ待機するため、エミュレーションは SAI の実消費レート (≈44117 Hz,
+    // ≈59.75fps) に正確にロックされつつ、空き時間 (75〜80%) の消費電力を大幅に削減する。
+    // GPT1 (1MHz = 1µs/tick, WFI 中も動作) の締切は名目フレーム周期より 5% 速い
+    // セーフティキャップに留め、通常は発動しない。
+    const FRAME_US_NOMINAL: u32 = (board::PERCLK_FREQUENCY as u64 * 70224 / 4_194_304) as u32;
+    const FRAME_US_CAP: u32 = (FRAME_US_NOMINAL as u64 * 100 / 105) as u32;
+    let mut next_deadline = gpt1.count().wrapping_add(FRAME_US_CAP);
+    // フレーム処理開始時刻 [µs] (ビジーウェイト解除直後)。実処理時間計測の基準。
+    let mut frame_start = gpt1.count();
 
     loop {
         let r = gb.run_frame();
 
         if r.frame_ready {
-            let now = DWT::cycle_count();
-            // このフレームの実処理サイクル (step 群 + draw) を記録。オーディオペーシングの
-            // 待機時間は除外する。オーバーレイの2行目に負荷% とコマ落ち回数として表示される。
-            let work = now
-                .wrapping_sub(frame_start)
-                .saturating_sub(audio::SaiAudio::take_blocked_cycles());
-            gb.display_mut().record_work(work, FRAME_CYCLES_NOMINAL);
+            let now = gpt1.count();
+            let blocked = audio::SaiAudio::take_blocked_us();
+            // このフレームの実処理時間 (step 群 + draw) を記録。WFI スリープ待機時間は除外する。
+            let work = now.wrapping_sub(frame_start).saturating_sub(blocked);
+            gb.display_mut().record_work(work, FRAME_US_NOMINAL);
 
             if (now.wrapping_sub(next_deadline) as i32) >= 0 {
                 // 締切超過。オーディオペーシングが効いている通常運転では毎フレーム
                 // ここに入る (キャップは名目より速いため)。同期しなおすだけで良い。
-                next_deadline = now.wrapping_add(FRAME_CYCLES_CAP);
+                next_deadline = now.wrapping_add(FRAME_US_CAP);
             } else {
                 // オーディオが仕事をしていない (停止 or バッファ再充填中) 場合のみ
                 // ここに来る。キャップ (+5%) まで待機して暴走を防ぐ。
-                while (DWT::cycle_count().wrapping_sub(next_deadline) as i32) < 0 {}
-                next_deadline = next_deadline.wrapping_add(FRAME_CYCLES_CAP);
+                while (gpt1.count().wrapping_sub(next_deadline) as i32) < 0 {}
+                next_deadline = next_deadline.wrapping_add(FRAME_US_CAP);
             }
             // 待機を終えた地点を次フレームの処理開始基準にする。
-            frame_start = DWT::cycle_count();
+            frame_start = gpt1.count();
         }
     }
 }

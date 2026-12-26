@@ -152,11 +152,28 @@ const N_CS: u32 = 1 << 18;    // P36 (GPIO_B1_02)
 const N_RESET: u32 = 1 << 19; // P37 (GPIO_B1_03)
 const CTRL_MASK: u32 = N_RD | N_WR | N_CS | N_RESET;
 
-/// ROM 読出 (0x0000-0x7FFF) のセットアップ／アクセス待ち (@600MHz)。
-/// 実機ブレッドボード実測 (32KB 全ビット反転スイープ) で限界 ≈173〜178ns。
-/// 古い 90 年代 DMG マスク ROM との互換マージンを十分確保した ≈220ns (s=5, a=100) に設定する。
-const ROM_SETUP_DELAY: u32 = 5;
-const ROM_ACCESS_DELAY: u32 = 100;
+/// 8 バイトアライン固定の精密サイクル待機 (Cortex-M7 上 2.0 cycle/iter)。
+/// `cortex-m 0.7.7` の `__delay` はリンカ配置により 1〜2 倍にブレるため、
+/// `.p2align 3` を明示した自前ループでビルド非依存の安定タイミングを保証する。
+#[inline(never)]
+fn delay_exact(iters: u32) {
+    unsafe {
+        core::arch::asm!(
+            ".p2align 3",
+            "2:",
+            "subs {0}, #1",
+            "bne 2b",
+            inout(reg) iters => _,
+            options(nomem, nostack),
+        );
+    }
+}
+
+/// ROM 読出 (0x0000-0x7FFF) のセットアップ／アクセス待ち (@600MHz, 2.0 cyc/iter)。
+/// 実機ブレッドボード実測の限界 ≈173ns に対し、s=5 (10cyc) + a=52 (104cyc) + GPIO/呼出 (≈25cyc)
+/// = 合計 ≈139cyc (≈232ns) の安全マージン (+59ns) を確保しつつ最速駆動する。
+const ROM_SETUP_ITERS: u32 = 5;
+const ROM_ACCESS_ITERS: u32 = 52;
 
 /// 外部 RAM 読出・MBC/SRAM 書込のセットアップ／アクセス／ホールド／リカバリ待ち (@600MHz)。
 /// 発生頻度が極めて低いため、電池バックアップ SRAM 保護と確実なラッチを優先し余裕値とする。
@@ -298,10 +315,10 @@ impl CartridgeBus for GpioCart {
         ral::write_reg!(ral::gpio, self.gpio6, DR, G1_LO_LUT[lo] | G1_HI_LUT[hi]);
         ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | CTRL_MASK);
         ral::write_reg!(ral::gpio, self.gpio9, DR, ((addr as u32) & 4) << 6);
-        asm::delay(ROM_SETUP_DELAY);
+        delay_exact(ROM_SETUP_ITERS);
 
         ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | (N_WR | N_CS | N_RESET));
-        asm::delay(ROM_ACCESS_DELAY);
+        delay_exact(ROM_ACCESS_ITERS);
         let val = (ral::read_reg!(ral::gpio, self.gpio6, PSR) >> DATA_SHIFT) as u8;
         ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | CTRL_MASK);
         val
