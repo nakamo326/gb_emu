@@ -1,29 +1,35 @@
-use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
-
 use bsp::hal::gpio::Port;
 use bsp::pins::t41::{
     P0, P1, P5, P6, P7, P10, P12, P14, P15, P16, P17, P18, P19, P20, P21, P22, P23, P24, P25,
     P33, P34, P35, P36, P37, P38, P39, P40, P41,
 };
-use bsp::ral::{self, gpio::{GPIO1, GPIO2, GPIO4}};
+use bsp::ral::{
+    self,
+    gpio::{GPIO2, GPIO6, GPIO7, GPIO9},
+    iomuxc_gpr::IOMUXC_GPR,
+};
 use cortex_m::asm;
 use gb_core::platform::CartridgeBus;
 use teensy4_bsp as bsp;
 
-/// 実 GB カートリッジ GPIO バスドライバ。
+/// 実 GB カートリッジ リアルタイム GPIO バスドライバ (Fast GPIO 版)。
+///
+/// キャッシュを介さず、Game Boy CPU からのメモリアクセスごとに毎回実カートリッジの
+/// アドレス・データ・制御線を直接駆動する。
+/// i.MX RT1062 の 600MHz 直結 Fast GPIO (`GPIO6 / GPIO7 / GPIO9`) を使用し、
+/// 通常の IPG 経由 `GPIO1 / GPIO2 / GPIO4` のレジスタ待機レイテンシを排除している。
 ///
 /// # ピン割り当て (Teensy 4.1, PCB 最適化版)
 ///
-/// | 信号    | Teensy ピン | GPIO ポート / ビット | 備考 |
-/// |--------|------------|-------------------|-----|
-/// | D0-D7  | 14,15,40,41,17,16,22,23 | GPIO1[18-25] | 右側連続 8bit・高速読出 |
-/// | A0-A8  | 0,1,5,6,7,10,12,24,25   | GPIO1/2/4    | 左側上→下の単調配置 (P10/P12 は LPSPI4 から解放) |
-/// | A9-A15 | 21,20,19,18,39,38,33    | GPIO1/4      | 右側上→下の単調配置 (A15=P33 は SAI2_MCLK 初期化後に GPIO 復帰) |
-/// | /RD    | 34         | GPIO2[29]         | 右側下端 R23。U2 データバンクの DIR にも直結 |
-/// | /WR    | 35         | GPIO2[28]         | 右側下端 R22 |
-/// | /CS    | 36         | GPIO2[18]         | 右側下端 R21。0xA000-0xBFFF (外部 RAM) でアサート |
-/// | /RESET | 37         | GPIO2[19]         | 右側下端 R20。初期化時に L→H パルスで MBC を初期化 |
+/// | 信号    | Teensy ピン | Fast GPIO ポート / ビット | 備考 |
+/// |--------|------------|-------------------------|-----|
+/// | D0-D7  | 14,15,40,41,17,16,22,23 | GPIO6[18-25] | 右側連続 8bit・高速読出 |
+/// | A0-A8  | 0,1,5,6,7,10,12,24,25   | GPIO6/7/9    | 左側上→下の単調配置 (P10/P12 は LPSPI4 から解放) |
+/// | A9-A15 | 21,20,19,18,39,38,33    | GPIO6/9      | 右側上→下の単調配置 (A15=P33 は SAI2_MCLK 初期化後に GPIO 復帰) |
+/// | /RD    | 34         | GPIO7[29]         | 右側下端 R23。U2 データバンクの DIR にも直結 |
+/// | /WR    | 35         | GPIO7[28]         | 右側下端 R22 |
+/// | /CS    | 36         | GPIO7[18]         | 右側下端 R21。0xA000-0xBFFF (外部 RAM) でアサート |
+/// | /RESET | 37         | GPIO7[19]         | 右側下端 R20。初期化時に L→H パルスで MBC を初期化 |
 ///
 /// # 配線の注意
 ///
@@ -32,50 +38,10 @@ use teensy4_bsp as bsp;
 /// - A15 を省略すると MBC が外部 RAM アクセスを ROM 域 (レジスタ書き込み・ROM 選択) と
 ///   誤認するため、A15 は必須。
 /// - CLK / AUDIO_IN は未接続でよい。
-/// OCRAM2 (.uninit, 512KB) に置く実カート ROM キャッシュ。
-/// 26 スロット × (16KB データ + 2KB 有効ビットマップ) = 468KB。
-/// 外部 RAM (0xA000-0xBFFF) や RTC はキャッシュせず常に実カートへ直接アクセスする。
-const BANK_SIZE: usize = 0x4000;
-const VALID_WORDS: usize = BANK_SIZE / 32; // 512 u32 = 2KB / スロット
-const CACHE_SLOTS: usize = 26;
-const BANK_NONE: u16 = 0xFFFF;
-
-struct RomCache {
-    data: [[u8; BANK_SIZE]; CACHE_SLOTS],
-    valid: [[u32; VALID_WORDS]; CACHE_SLOTS],
-}
-
-struct RomCacheCell(UnsafeCell<MaybeUninit<RomCache>>);
-unsafe impl Sync for RomCacheCell {}
-
-#[unsafe(link_section = ".uninit")]
-static ROM_CACHE: RomCacheCell = RomCacheCell(UnsafeCell::new(MaybeUninit::uninit()));
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MbcKind {
-    RomOnly,
-    Mbc1,
-    Mbc2,
-    Mbc3,
-    Mbc5,
-    Unknown,
-}
-
 pub struct GpioCart {
-    gpio1: GPIO1,
-    gpio2: GPIO2,
-    gpio4: GPIO4,
-    mbc: MbcKind,
-    rom_bank_mask: u16,
-    mbc1_lo: u8,
-    mbc1_hi: u8,
-    mbc1_mode: u8,
-    rom0_bank: u16,
-    romx_bank: u16,
-    slot_bank: [u16; CACHE_SLOTS],
-    cur_slot0: usize,
-    cur_slotx: usize,
-    next_evict: usize,
+    gpio6: GPIO6, // Fast mirror of GPIO1 (D0-D7, A0, A1, A7-A14)
+    gpio7: GPIO7, // Fast mirror of GPIO2 (A3-A6, /RD, /WR, /CS, /RESET)
+    gpio9: GPIO9, // Fast mirror of GPIO4 (A2, A15)
 }
 
 /// 信号名で束ねたカートリッジ用ピン。
@@ -113,9 +79,8 @@ pub struct CartPins {
 const DATA_SHIFT: u32 = 18;
 const DATA_MASK: u32 = 0xFF << DATA_SHIFT;
 
-/// A0-A15 各ビットの (GPIO ポート番号, ビット位置) 対応表。
-/// PCB 配線最適化でアドレス順を入れ替える際は、この表と `CartPins` だけ更新すれば
-/// マスクと LUT がコンパイル時に自動再生成される。
+/// A0-A15 各ビットの (GPIO ポート番号 1/2/4, ビット位置) 対応表。
+/// Fast GPIO では 1→GPIO6, 2→GPIO7, 4→GPIO9 に対応する。
 const ADDR_MAP: [(u8, u32); 16] = [
     (1, 3),  // A0  = P0  (L2,  GPIO_AD_B0_03)
     (1, 2),  // A1  = P1  (L3,  GPIO_AD_B0_02)
@@ -179,34 +144,31 @@ static G2_HI_LUT: [u32; 256] = build_byte_lut(2, 8);
 static G4_LO_LUT: [u32; 256] = build_byte_lut(4, 0);
 static G4_HI_LUT: [u32; 256] = build_byte_lut(4, 8);
 
-// 制御 4 線はすべて GPIO2 (右側下端 R20-R23 連続)。
+// 制御 4 線はすべて GPIO2/GPIO7 (右側下端 R20-R23 連続)。
 const N_RD: u32 = 1 << 29;    // P34 (GPIO_B1_13)
 const N_WR: u32 = 1 << 28;    // P35 (GPIO_B1_12)
 const N_CS: u32 = 1 << 18;    // P36 (GPIO_B1_02)
 const N_RESET: u32 = 1 << 19; // P37 (GPIO_B1_03)
-
-/// /RD または /WR をアサートしてからデータが確定するまでの待ち (≈300ns @600MHz)。
-/// ROM のアクセスタイム (150ns 前後) ぎりぎりには詰めていない: 245 を往復する伝搬遅延と
-/// MBC のデコード遅延の分を見込んだ余裕値。実機で詰めるなら負荷 % を見ながら縮める。
-const ACCESS_DELAY: u32 = 180;
+const CTRL_MASK: u32 = N_RD | N_WR | N_CS | N_RESET;
 
 /// アドレス・データ・/CS 確定後、/RD・/WR を下げる前のセットアップ待ち (≈50ns @600MHz)。
-/// ROM キャッシュヒット時は実バスを叩かないため、連続アクセス時のセットアップ余裕を確保しても
-/// 定常時の CPU 負荷にはほぼ影響しない。
 const SETUP_DELAY: u32 = 30;
 
-/// /WR 立ち上がり（MBC / SRAM のラッチエッジ）後に /CS・データ出力を解放するまでのホールド待ち (≈100ns @600MHz)。
-/// 245 経由のスキューで /WR より先にデータピンが Hi-Z へ浮くのを防ぐ。
+/// /RD または /WR をアサートしてからデータが確定するまでの待ち (≈250〜300ns @600MHz)。
+/// ROM のアクセスタイム (150ns 前後) + 245 往復伝搬遅延 + MBC デコード遅延の安全余裕値。
+const ACCESS_DELAY: u32 = 180;
+
+/// /WR 立ち上がり（MBC / SRAM のラッチエッジ）後に /CS・データ出力を解放するまでのホールド待ち (≈100ns)。
 const WRITE_HOLD_DELAY: u32 = 60;
 
-/// /RD 立ち上がり後、次のバスアクセス（/CS 解除・245 の DIR 切替）までのリカバリ待ち (≈50ns @600MHz)。
+/// /RD 立ち上がり後、次のバスアクセス（/CS 解除・245 の DIR 切替）までのリカバリ待ち (≈50ns)。
 const READ_RECOVERY_DELAY: u32 = 30;
 
 /// /RESET の L 保持時間と解除後の安定待ち (1ms @600MHz)。
 const RESET_DELAY: u32 = 600_000;
 
 /// `mask` 内のビットを `bits` の値にする。DR の read-modify-write を避け、
-/// 同じポートの他のピン (ディスプレイ DC、ボタン走査線) を割り込みと競合させない。
+/// 同じポートの他ピンと干渉しない。
 macro_rules! put_bits {
     ($gpio:expr, $mask:expr, $bits:expr) => {{
         ral::write_reg!(ral::gpio, $gpio, DR_CLEAR, $mask & !$bits);
@@ -215,7 +177,7 @@ macro_rules! put_bits {
 }
 
 impl GpioCart {
-    /// ピンを GPIO に設定し、カートリッジにリセットパルスを与える。
+    /// ピンを Fast GPIO (GPIO6/7/9) に設定し、カートリッジにリセットパルスを与える。
     ///
     /// `pins.a15` (p33) は SAI2 の MCLK にも割り当てられているため、
     /// オーディオ初期化 **後** に呼んで GPIO へ切り替え直すこと。
@@ -225,33 +187,14 @@ impl GpioCart {
         gpio4: &mut Port<4>,
         pins: CartPins,
     ) -> Self {
-        // Safety: 以後このドライバは DR_SET/DR_CLEAR/GDIR/PSR の担当ビットしか触らない。
-        let mut cart = unsafe {
-            Self {
-                gpio1: GPIO1::instance(),
-                gpio2: GPIO2::instance(),
-                gpio4: GPIO4::instance(),
-                mbc: MbcKind::Unknown,
-                rom_bank_mask: 0x01,
-                mbc1_lo: 1,
-                mbc1_hi: 0,
-                mbc1_mode: 0,
-                rom0_bank: 0,
-                romx_bank: 1,
-                slot_bank: [BANK_NONE; CACHE_SLOTS],
-                cur_slot0: 0,
-                cur_slotx: 1,
-                next_evict: 1,
-            }
-        };
+        // 出力へ切り替えた瞬間に制御線が L (アサート) で出ないよう、GPIO2 側にも先に H を書いておく。
+        unsafe {
+            let gpio2_raw = GPIO2::instance();
+            ral::write_reg!(ral::gpio, gpio2_raw, DR_SET, N_RD | N_WR | N_CS);
+            ral::write_reg!(ral::gpio, gpio2_raw, DR_CLEAR, N_RESET);
+        }
 
-        // 出力へ切り替えた瞬間に制御線が L (アサート) で出ないよう、先に H を書いておく。
-        // /RESET だけはここで L にしてリセットを開始する。
-        ral::write_reg!(ral::gpio, cart.gpio2, DR_SET, N_RD | N_WR | N_CS);
-        ral::write_reg!(ral::gpio, cart.gpio2, DR_CLEAR, N_RESET);
-
-        // output()/input() は IOMUXC を GPIO モードに設定する。戻り値のハンドルは
-        // 保持しない (以後はビットマスクでまとめて操作する)。
+        // 1. まず BSP の Port<1/2/4> で全ピンの IOMUXC ALT5 (GPIO 機能) とパッド設定を確定する。
         let CartPins {
             d0, d1, d2, d3, d4, d5, d6, d7,
             a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
@@ -286,180 +229,46 @@ impl GpioCart {
         gpio2.output(n_cs);
         gpio2.output(n_reset);
 
-        asm::delay(RESET_DELAY);
-        ral::write_reg!(ral::gpio, cart.gpio2, DR_SET, N_RESET);
-        asm::delay(RESET_DELAY);
+        // Safety: 以後このドライバはカート担当ビットだけを Fast GPIO (GPIO6/7/9) 経由で操作する。
+        // ディスプレイ DC (P9=GPIO2[9]) やボタン入力は引き続き GPIO1/2/3/4 側に残るため干渉しない。
+        let cart = unsafe {
+            let gpio6 = GPIO6::instance();
+            let gpio7 = GPIO7::instance();
+            let gpio9 = GPIO9::instance();
 
-        cart.init_rom_cache();
-        cart
-    }
+            // 2. Fast GPIO へ切り替える前に、出力値と入出力方向 (GDIR) を確定させておく。
+            //    制御線は /RD=/WR=/CS=H、/RESET=L にしてリセットを開始。
+            ral::write_reg!(ral::gpio, gpio7, DR_SET, N_RD | N_WR | N_CS);
+            ral::write_reg!(ral::gpio, gpio7, DR_CLEAR, N_RESET);
+            ral::modify_reg!(ral::gpio, gpio6, GDIR, |d| (d & !DATA_MASK) | GPIO1_ADDR_MASK);
+            ral::modify_reg!(ral::gpio, gpio7, GDIR, |d| d | GPIO2_ADDR_MASK | CTRL_MASK);
+            ral::modify_reg!(ral::gpio, gpio9, GDIR, |d| d | GPIO4_ADDR_MASK);
 
-    /// カートリッジヘッダから MBC 種別と ROM サイズを読み、OCRAM キャッシュを初期化する。
-    fn init_rom_cache(&mut self) {
-        let cart_type = self.raw_read_verified(0x0147);
-        let rom_size = self.raw_read_verified(0x0148);
-        self.mbc = match cart_type {
-            0x00 => MbcKind::RomOnly,
-            0x01..=0x03 => MbcKind::Mbc1,
-            0x05..=0x06 => MbcKind::Mbc2,
-            0x0F..=0x13 => MbcKind::Mbc3,
-            0x19..=0x1E => MbcKind::Mbc5,
-            _ => MbcKind::Unknown,
+            // 3. IOMUXC_GPR26/27/29 でカート担当ピンだけを Fast GPIO (GPIO6/7/9) へ接続。
+            let gpr = IOMUXC_GPR::instance();
+            ral::modify_reg!(ral::iomuxc_gpr, gpr, GPR26, |v| v | GPIO1_ADDR_MASK | DATA_MASK);
+            ral::modify_reg!(ral::iomuxc_gpr, gpr, GPR27, |v| v | GPIO2_ADDR_MASK | CTRL_MASK);
+            ral::modify_reg!(ral::iomuxc_gpr, gpr, GPR29, |v| v | GPIO4_ADDR_MASK);
+            asm::dsb();
+            asm::isb();
+
+            Self { gpio6, gpio7, gpio9 }
         };
-        if rom_size > 8 {
-            // 未挿入・読取異常時はキャッシュ無効化 (直読にフォールバック)
-            self.mbc = MbcKind::Unknown;
-            return;
-        }
-        let num_banks = 2u16 << rom_size; // 2..=512
-        self.rom_bank_mask = num_banks - 1;
-        self.rom0_bank = 0;
-        self.romx_bank = 1 & self.rom_bank_mask;
-        self.slot_bank = [BANK_NONE; CACHE_SLOTS];
-        self.slot_bank[0] = 0;
-        self.slot_bank[1] = self.romx_bank;
-        self.cur_slot0 = 0;
-        self.cur_slotx = if self.romx_bank == 0 { 0 } else { 1 };
-        self.next_evict = 2;
 
-        // Safety: GpioCart は単一インスタンス・メインスレッド専用。valid ビットマップのみ 0 初期化。
-        unsafe {
-            let cache = (*ROM_CACHE.0.get()).as_mut_ptr();
-            core::ptr::write_bytes((*cache).valid.as_mut_ptr(), 0, CACHE_SLOTS);
-        }
-    }
+        asm::delay(RESET_DELAY);
+        ral::write_reg!(ral::gpio, cart.gpio7, DR_SET, N_RESET);
+        asm::delay(RESET_DELAY);
 
-    #[inline(always)]
-    fn slot_for_bank(&mut self, bank: u16) -> usize {
-        if bank == 0 {
-            return 0;
-        }
-        for i in 1..CACHE_SLOTS {
-            if self.slot_bank[i] == bank {
-                return i;
-            }
-        }
-        let mut evict = self.next_evict;
-        // 現在アクティブな ROM0/ROMX スロットは絶対に追い出さない (MBC1 大容量モード対策)
-        for _ in 0..2 {
-            if evict == self.cur_slot0 || evict == self.cur_slotx {
-                evict += 1;
-                if evict >= CACHE_SLOTS {
-                    evict = 1;
-                }
-            }
-        }
-        self.next_evict = if evict + 1 >= CACHE_SLOTS { 1 } else { evict + 1 };
-        self.slot_bank[evict] = bank;
-        unsafe {
-            let cache = (*ROM_CACHE.0.get()).as_mut_ptr();
-            core::ptr::write_bytes((*cache).valid[evict].as_mut_ptr(), 0, VALID_WORDS);
-        }
-        evict
-    }
-
-    #[inline(always)]
-    fn update_mbc_bank(&mut self, addr: u16, val: u8) {
-        let prev0 = self.rom0_bank;
-        let prevx = self.romx_bank;
-        match self.mbc {
-            MbcKind::RomOnly | MbcKind::Unknown => return,
-            MbcKind::Mbc1 => match addr {
-                0x2000..=0x3FFF => {
-                    let lo = val & 0x1F;
-                    self.mbc1_lo = if lo == 0 { 1 } else { lo };
-                }
-                0x4000..=0x5FFF => {
-                    self.mbc1_hi = val & 0x03;
-                }
-                0x6000..=0x7FFF => {
-                    self.mbc1_mode = val & 0x01;
-                }
-                _ => return,
-            },
-            MbcKind::Mbc2 => {
-                if addr < 0x4000 && (addr & 0x0100) != 0 {
-                    let b = val & 0x0F;
-                    self.romx_bank = (if b == 0 { 1 } else { b }) as u16 & self.rom_bank_mask;
-                } else {
-                    return;
-                }
-            }
-            MbcKind::Mbc3 => {
-                if (0x2000..=0x3FFF).contains(&addr) {
-                    let b = val & 0x7F;
-                    self.romx_bank = (if b == 0 { 1 } else { b }) as u16 & self.rom_bank_mask;
-                } else {
-                    return;
-                }
-            }
-            MbcKind::Mbc5 => match addr {
-                0x2000..=0x2FFF => {
-                    self.romx_bank = ((self.romx_bank & 0x100) | val as u16) & self.rom_bank_mask;
-                }
-                0x3000..=0x3FFF => {
-                    self.romx_bank =
-                        ((self.romx_bank & 0x0FF) | (((val & 1) as u16) << 8)) & self.rom_bank_mask;
-                }
-                _ => return,
-            },
-        }
-        if self.mbc == MbcKind::Mbc1 {
-            let hi = (self.mbc1_hi as u16) << 5;
-            self.rom0_bank = if self.mbc1_mode != 0 {
-                hi & self.rom_bank_mask
-            } else {
-                0
-            };
-            self.romx_bank = (hi | self.mbc1_lo as u16) & self.rom_bank_mask;
-        }
-        if self.rom0_bank != prev0 {
-            self.cur_slot0 = self.slot_for_bank(self.rom0_bank);
-        }
-        if self.romx_bank != prevx {
-            self.cur_slotx = self.slot_for_bank(self.romx_bank);
-        }
-    }
-
-    #[inline(always)]
-    fn raw_read(&self, addr: u16) -> u8 {
-        self.set_address(addr);
-        self.select_ram(addr, true);
-        asm::delay(SETUP_DELAY);
-
-        // /RD=L で 245 の DIR が Cart→Teensy に切り替わる。データピンは常時入力なので衝突しない。
-        ral::write_reg!(ral::gpio, self.gpio2, DR_CLEAR, N_RD);
-        asm::delay(ACCESS_DELAY);
-        let val = (ral::read_reg!(ral::gpio, self.gpio1, PSR) >> DATA_SHIFT) as u8;
-        ral::write_reg!(ral::gpio, self.gpio2, DR_SET, N_RD);
-        asm::delay(READ_RECOVERY_DELAY);
-
-        self.select_ram(addr, false);
-        val
-    }
-
-    /// コールドミス時（キャッシュへ永続格納する前）の 2 回一致読み出し。
-    /// ブレッドボードの瞬間的な接触ノイズで壊れた 1 バイトがキャッシュに固定されるのを防ぐ。
-    #[inline(never)]
-    fn raw_read_verified(&self, addr: u16) -> u8 {
-        let mut prev = self.raw_read(addr);
-        for _ in 0..4 {
-            let cur = self.raw_read(addr);
-            if cur == prev {
-                return cur;
-            }
-            prev = cur;
-        }
-        prev
+        cart
     }
 
     #[inline(always)]
     fn set_address(&self, addr: u16) {
         let lo = (addr & 0xFF) as usize;
         let hi = (addr >> 8) as usize;
-        put_bits!(self.gpio1, GPIO1_ADDR_MASK, G1_LO_LUT[lo] | G1_HI_LUT[hi]);
-        put_bits!(self.gpio2, GPIO2_ADDR_MASK, G2_LO_LUT[lo] | G2_HI_LUT[hi]);
-        put_bits!(self.gpio4, GPIO4_ADDR_MASK, G4_LO_LUT[lo] | G4_HI_LUT[hi]);
+        put_bits!(self.gpio6, GPIO1_ADDR_MASK, G1_LO_LUT[lo] | G1_HI_LUT[hi]);
+        put_bits!(self.gpio7, GPIO2_ADDR_MASK, G2_LO_LUT[lo] | G2_HI_LUT[hi]);
+        put_bits!(self.gpio9, GPIO4_ADDR_MASK, G4_LO_LUT[lo] | G4_HI_LUT[hi]);
     }
 
     /// 外部 RAM 域 (0xA000-0xBFFF) のアクセス中だけ /CS をアサートする (実機 GB と同じ)。
@@ -467,9 +276,9 @@ impl GpioCart {
     fn select_ram(&self, addr: u16, assert: bool) {
         if addr >= 0xA000 {
             if assert {
-                ral::write_reg!(ral::gpio, self.gpio2, DR_CLEAR, N_CS);
+                ral::write_reg!(ral::gpio, self.gpio7, DR_CLEAR, N_CS);
             } else {
-                ral::write_reg!(ral::gpio, self.gpio2, DR_SET, N_CS);
+                ral::write_reg!(ral::gpio, self.gpio7, DR_SET, N_CS);
             }
         }
     }
@@ -478,48 +287,36 @@ impl GpioCart {
 impl CartridgeBus for GpioCart {
     #[inline(always)]
     fn read(&self, addr: u16) -> u8 {
-        if addr < 0x8000 && self.mbc != MbcKind::Unknown {
-            let (slot, off) = if addr < 0x4000 {
-                (self.cur_slot0, addr as usize)
-            } else {
-                (self.cur_slotx, (addr - 0x4000) as usize)
-            };
-            let word = off >> 5;
-            let bit = 1u32 << (off & 31);
-            // Safety: メインスレッド専用 (USB/SAI2 割り込みは GpioCart を参照しない)。
-            unsafe {
-                let cache = &mut *(*ROM_CACHE.0.get()).as_mut_ptr();
-                if (cache.valid[slot][word] & bit) != 0 {
-                    return cache.data[slot][off];
-                }
-                let val = self.raw_read_verified(addr);
-                cache.data[slot][off] = val;
-                cache.valid[slot][word] |= bit;
-                return val;
-            }
-        }
-        self.raw_read(addr)
+        self.set_address(addr);
+        self.select_ram(addr, true);
+        asm::delay(SETUP_DELAY);
+
+        // /RD=L で 245 の DIR が Cart→Teensy に切り替わる。データピンは常時入力なので衝突しない。
+        ral::write_reg!(ral::gpio, self.gpio7, DR_CLEAR, N_RD);
+        asm::delay(ACCESS_DELAY);
+        let val = (ral::read_reg!(ral::gpio, self.gpio6, PSR) >> DATA_SHIFT) as u8;
+        ral::write_reg!(ral::gpio, self.gpio7, DR_SET, N_RD);
+        asm::delay(READ_RECOVERY_DELAY);
+
+        self.select_ram(addr, false);
+        val
     }
 
     fn write(&mut self, addr: u16, val: u8) {
         self.set_address(addr);
 
         // /RD=H (DIR=Teensy→Cart) の間だけデータピンを出力にする。
-        put_bits!(self.gpio1, DATA_MASK, (val as u32) << DATA_SHIFT);
-        ral::modify_reg!(ral::gpio, self.gpio1, GDIR, |d| d | DATA_MASK);
+        put_bits!(self.gpio6, DATA_MASK, (val as u32) << DATA_SHIFT);
+        ral::modify_reg!(ral::gpio, self.gpio6, GDIR, |d| d | DATA_MASK);
         self.select_ram(addr, true);
         asm::delay(SETUP_DELAY);
 
-        ral::write_reg!(ral::gpio, self.gpio2, DR_CLEAR, N_WR);
+        ral::write_reg!(ral::gpio, self.gpio7, DR_CLEAR, N_WR);
         asm::delay(ACCESS_DELAY);
-        ral::write_reg!(ral::gpio, self.gpio2, DR_SET, N_WR);
+        ral::write_reg!(ral::gpio, self.gpio7, DR_SET, N_WR);
         asm::delay(WRITE_HOLD_DELAY);
 
         self.select_ram(addr, false);
-        ral::modify_reg!(ral::gpio, self.gpio1, GDIR, |d| d & !DATA_MASK);
-
-        if addr < 0x8000 {
-            self.update_mbc_bank(addr, val);
-        }
+        ral::modify_reg!(ral::gpio, self.gpio6, GDIR, |d| d & !DATA_MASK);
     }
 }
