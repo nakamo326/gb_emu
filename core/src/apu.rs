@@ -115,6 +115,7 @@ struct Channel1 {
     sweep_timer: u8,
     sweep_enabled: bool,
     sweep_shadow: u16, // 周波数シャドウレジスタ
+    sweep_negate_used: bool,
 }
 
 impl Channel1 {
@@ -133,6 +134,7 @@ impl Channel1 {
             sweep_timer: 0,
             sweep_enabled: false,
             sweep_shadow: 0,
+            sweep_negate_used: false,
         }
     }
 
@@ -170,6 +172,7 @@ impl Channel1 {
         let sweep_step = self.nr10 & 0x07;
         self.sweep_timer = if sweep_pace == 0 { 8 } else { sweep_pace };
         self.sweep_enabled = sweep_pace > 0 || sweep_step > 0;
+        self.sweep_negate_used = false;
         // Sweep step != 0 なら即座にオーバーフローチェック
         if sweep_step > 0 {
             self.sweep_calc_and_check();
@@ -182,6 +185,7 @@ impl Channel1 {
         let negate = self.nr10 & 0x08 != 0;
         let delta = self.sweep_shadow >> step;
         let new_freq = if negate {
+            self.sweep_negate_used = true;
             self.sweep_shadow.wrapping_sub(delta)
         } else {
             self.sweep_shadow + delta
@@ -206,6 +210,7 @@ impl Channel1 {
                 let negate = self.nr10 & 0x08 != 0;
                 let delta = self.sweep_shadow >> step;
                 let new_freq = if negate {
+                    self.sweep_negate_used = true;
                     self.sweep_shadow.wrapping_sub(delta)
                 } else {
                     self.sweep_shadow + delta
@@ -231,19 +236,29 @@ impl Channel1 {
         }
     }
 
-    /// 現在の出力サンプル (0.0 ~ 1.0)
-    fn output(&self) -> f32 {
+    /// 現在の出力サンプル (0..=15)
+    #[inline(always)]
+    fn output_raw(&self) -> u32 {
         if !self.enabled || !self.envelope.dac_enabled() {
-            return 0.0;
+            return 0;
         }
         let duty = (self.nr11 >> 6) as usize;
-        let bit = DUTY_TABLE[duty][self.duty_pos as usize];
-        bit as f32 * self.envelope.current_vol as f32 / 15.0
+        if DUTY_TABLE[duty][self.duty_pos as usize] != 0 {
+            self.envelope.current_vol as u32
+        } else {
+            0
+        }
     }
 
     fn write(&mut self, addr: u16, val: u8) {
         match addr {
-            0xFF10 => self.nr10 = val & 0x7F,
+            0xFF10 => {
+                // 減算スイープ計算後に negate ビットをクリアすると即座にチャンネル無効化（実機仕様）
+                if self.sweep_negate_used && (val & 0x08 == 0) {
+                    self.enabled = false;
+                }
+                self.nr10 = val & 0x7F;
+            }
             0xFF11 => {
                 self.nr11 = val;
                 self.length.counter = 64 - (val & 0x3F) as u16;
@@ -287,6 +302,7 @@ impl Channel1 {
         self.length = LengthCounter::new(64);
         self.envelope = VolumeEnvelope::new();
         self.sweep_timer = 0; self.sweep_enabled = false; self.sweep_shadow = 0;
+        self.sweep_negate_used = false;
     }
 }
 
@@ -343,13 +359,17 @@ impl Channel2 {
         }
     }
 
-    fn output(&self) -> f32 {
+    #[inline(always)]
+    fn output_raw(&self) -> u32 {
         if !self.enabled || !self.envelope.dac_enabled() {
-            return 0.0;
+            return 0;
         }
         let duty = (self.nr21 >> 6) as usize;
-        let bit = DUTY_TABLE[duty][self.duty_pos as usize];
-        bit as f32 * self.envelope.current_vol as f32 / 15.0
+        if DUTY_TABLE[duty][self.duty_pos as usize] != 0 {
+            self.envelope.current_vol as u32
+        } else {
+            0
+        }
     }
 
     fn write(&mut self, addr: u16, val: u8) {
@@ -430,16 +450,23 @@ impl Channel3 {
         self.nr30 & 0x80 != 0
     }
 
+    #[inline(always)]
     fn tick(&mut self) {
-        if self.freq_timer > 0 {
-            self.freq_timer -= 1;
+        // CH3 の周期は (2048 - freq_val) * 2 T-cycles。
+        // 1 M-cycle = 4 T-cycles なので、1 M-cycle あたり 2 回 (各 2 T-cycles) 進めることで
+        // 実機と同じ周波数 (65,536 / (2048 - freq_val) Hz) を再現する。
+        if self.freq_timer > 2 {
+            self.freq_timer -= 2;
+            return;
         }
-        if self.freq_timer == 0 {
-            // CH3のリロード値は (2048 - freq_val) * 2 T-cycles = (2048 - freq_val) / 2 M-cycles
-            // ただし sdl2 は T-cycle 単位ではなく M-cycle 単位で動くため
-            // 実際には (2048 - freq_val) を使い、tick()が 1 M-cycle ごとに呼ばれる
-            self.freq_timer = 2048 - self.freq_val();
-            self.wave_pos = (self.wave_pos + 1) & 31;
+        for _ in 0..2 {
+            if self.freq_timer > 0 {
+                self.freq_timer -= 1;
+            }
+            if self.freq_timer == 0 {
+                self.freq_timer = 2048 - self.freq_val();
+                self.wave_pos = (self.wave_pos + 1) & 31;
+            }
         }
     }
 
@@ -463,9 +490,10 @@ impl Channel3 {
         if self.wave_pos % 2 == 0 { byte >> 4 } else { byte & 0x0F }
     }
 
-    fn output(&self) -> f32 {
+    #[inline(always)]
+    fn output_raw(&self) -> u32 {
         if !self.enabled || !self.dac_enabled() {
-            return 0.0;
+            return 0;
         }
         let sample = self.current_sample();
         // NR32 bits 6-5: 出力レベル
@@ -475,7 +503,7 @@ impl Channel3 {
             2 => sample >> 1,
             _ => sample >> 2,
         };
-        shifted as f32 / 15.0
+        shifted as u32
     }
 
     fn write(&mut self, addr: u16, val: u8) {
@@ -562,13 +590,19 @@ impl Channel4 {
     }
 
     fn timer_period(&self) -> u32 {
+        // T-cycle 単位では (r==0 ? 8 : r*16) << s。
+        // tick() は M-cycle (4 T-cycles) ごとに呼ばれるため 1/4 した値を返す。
         let divisor_code = self.nr43 & 0x07;
         let clock_shift = (self.nr43 >> 4) as u32;
-        let divisor: u32 = if divisor_code == 0 { 8 } else { divisor_code as u32 * 16 };
+        let divisor: u32 = if divisor_code == 0 { 2 } else { divisor_code as u32 * 4 };
         divisor << clock_shift
     }
 
     fn tick(&mut self) {
+        // clock_shift が 14 または 15 のときは LFSR はクロックされない（実機仕様）
+        if (self.nr43 >> 4) >= 14 {
+            return;
+        }
         if self.freq_timer > 0 {
             self.freq_timer -= 1;
         }
@@ -601,15 +635,16 @@ impl Channel4 {
         }
     }
 
-    fn output(&self) -> f32 {
+    #[inline(always)]
+    fn output_raw(&self) -> u32 {
         if !self.enabled || !self.envelope.dac_enabled() {
-            return 0.0;
+            return 0;
         }
         // LFSR bit0 が 0 のとき音が出る
         if self.lfsr & 1 == 0 {
-            self.envelope.current_vol as f32 / 15.0
+            self.envelope.current_vol as u32
         } else {
-            0.0
+            0
         }
     }
 
@@ -678,11 +713,11 @@ pub struct Apu {
     // サンプリング（分数カウンタ方式）
     sample_frac: u32,
 
-    // ダウンサンプリング用のボックスフィルタ累積 (前回サンプル以降の mix() 出力の総和)。
+    // ダウンサンプリング用のボックスフィルタ累積 (前回サンプル以降の mix_raw() 出力の整数総和)。
     // 瞬時値の間引きだと矩形波/ノイズの高調波が折り返してエイリアシング (耳障りな
-    // ざらつき) になるため、サンプル間の全 M-cycle を平均してから出力する。
-    acc_l: f32,
-    acc_r: f32,
+    // ざらつき) になるため、サンプル間の全 M-cycle を整数で積算し出力時だけ f32 化する。
+    acc_l: u32,
+    acc_r: u32,
     acc_n: u32,
 }
 
@@ -699,8 +734,8 @@ impl Apu {
             fs_counter: 0,
             fs_step: 0,
             sample_frac: 0,
-            acc_l: 0.0,
-            acc_r: 0.0,
+            acc_l: 0,
+            acc_r: 0,
             acc_n: 0,
         }
     }
@@ -709,8 +744,8 @@ impl Apu {
     pub fn emulate_cycle(&mut self) -> Option<(f32, f32)> {
         if !self.powered {
             // 無音サンプルでカウンタを回す
-            self.acc_l = 0.0;
-            self.acc_r = 0.0;
+            self.acc_l = 0;
+            self.acc_r = 0;
             self.acc_n = 0;
             self.sample_frac += SAMPLE_RATE;
             if self.sample_frac >= CPU_M_CYCLES_PER_SEC {
@@ -733,20 +768,22 @@ impl Apu {
         self.ch3.tick();
         self.ch4.tick();
 
-        // 3. ミキサー出力を毎サイクル積算 (ボックスフィルタ。struct のコメント参照)
-        let (l, r) = self.mix();
+        // 3. ミキサー出力を毎サイクル整数積算 (ボックスフィルタ。struct のコメント参照)
+        let (l, r) = self.mix_raw();
         self.acc_l += l;
         self.acc_r += r;
         self.acc_n += 1;
 
         // 4. サンプリング判定: 前回サンプル以降の平均を出力する
+        //    mix_raw() の最大値は 4ch(各0..15) * vol(0..7) = 420。
+        //    従来式 (sum/15 / 4) * (vol/7) * 0.5 = raw / 840.0。
         self.sample_frac += SAMPLE_RATE;
         if self.sample_frac >= CPU_M_CYCLES_PER_SEC {
             self.sample_frac -= CPU_M_CYCLES_PER_SEC;
-            let n = self.acc_n as f32;
-            let out = (self.acc_l / n, self.acc_r / n);
-            self.acc_l = 0.0;
-            self.acc_r = 0.0;
+            let inv = 1.0 / (840.0 * self.acc_n as f32);
+            let out = (self.acc_l as f32 * inv, self.acc_r as f32 * inv);
+            self.acc_l = 0;
+            self.acc_r = 0;
             self.acc_n = 0;
             return Some(out);
         }
@@ -781,31 +818,30 @@ impl Apu {
         self.fs_step = (self.fs_step + 1) & 7;
     }
 
-    fn mix(&self) -> (f32, f32) {
-        let ch1 = self.ch1.output();
-        let ch2 = self.ch2.output();
-        let ch3 = self.ch3.output();
-        let ch4 = self.ch4.output();
+    #[inline(always)]
+    fn mix_raw(&self) -> (u32, u32) {
+        let ch1 = self.ch1.output_raw();
+        let ch2 = self.ch2.output_raw();
+        let ch3 = self.ch3.output_raw();
+        let ch4 = self.ch4.output_raw();
 
         // NR51: bit7=CH4左, bit6=CH3左, bit5=CH2左, bit4=CH1左
         //       bit3=CH4右, bit2=CH3右, bit1=CH2右, bit0=CH1右
-        let left = (if self.nr51 & 0x10 != 0 { ch1 } else { 0.0 })
-            + (if self.nr51 & 0x20 != 0 { ch2 } else { 0.0 })
-            + (if self.nr51 & 0x40 != 0 { ch3 } else { 0.0 })
-            + (if self.nr51 & 0x80 != 0 { ch4 } else { 0.0 });
-        let right = (if self.nr51 & 0x01 != 0 { ch1 } else { 0.0 })
-            + (if self.nr51 & 0x02 != 0 { ch2 } else { 0.0 })
-            + (if self.nr51 & 0x04 != 0 { ch3 } else { 0.0 })
-            + (if self.nr51 & 0x08 != 0 { ch4 } else { 0.0 });
+        let nr51 = self.nr51;
+        let left = (if nr51 & 0x10 != 0 { ch1 } else { 0 })
+            + (if nr51 & 0x20 != 0 { ch2 } else { 0 })
+            + (if nr51 & 0x40 != 0 { ch3 } else { 0 })
+            + (if nr51 & 0x80 != 0 { ch4 } else { 0 });
+        let right = (if nr51 & 0x01 != 0 { ch1 } else { 0 })
+            + (if nr51 & 0x02 != 0 { ch2 } else { 0 })
+            + (if nr51 & 0x04 != 0 { ch3 } else { 0 })
+            + (if nr51 & 0x08 != 0 { ch4 } else { 0 });
 
         // NR50: bits 6-4 = 左ボリューム(0-7), bits 2-0 = 右ボリューム(0-7)
-        let left_vol = ((self.nr50 >> 4) & 0x07) as f32 / 7.0;
-        let right_vol = (self.nr50 & 0x07) as f32 / 7.0;
+        let left_vol = ((self.nr50 >> 4) & 0x07) as u32;
+        let right_vol = (self.nr50 & 0x07) as u32;
 
-        // 4チャンネル合計(最大4.0)を正規化 → ボリューム適用 → 0.5 で余裕を持たせる
-        let l = (left / 4.0) * left_vol * 0.5;
-        let r = (right / 4.0) * right_vol * 0.5;
-        (l, r)
+        (left * left_vol, right * right_vol)
     }
 
     pub fn read(&self, addr: u16) -> u8 {
