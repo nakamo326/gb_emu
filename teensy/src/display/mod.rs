@@ -439,14 +439,16 @@ where
             core::ptr::write_volatile(der, der_val | 1);
         }
 
-        // TCR: 32-bit frame, continuous mode, RX mask, MSB first
+        // TCR: 32-bit frame, continuous mode, RX mask, MSB first, MODE 3 (CPOL=1, CPHA=1)
         // enqueue_transaction が使えないため TCR を直接書く
         unsafe {
             const LPSPI4_TCR: *mut u32 = (0x403A_0000 + 0x60) as *mut u32;
-            // FRAMESZ=31, RXMSK=1(bit 19), CONT=1(bit 21), PCS=0, WIDTH=0, LSBF=0
+            // FRAMESZ=31, RXMSK=1(bit 19), CONT=1(bit 21), CPHA=1(bit 30), CPOL=1(bit 31)
             let tcr_val: u32 = 31 // FRAMESZ = 31 (32 bits)
                 | (1 << 19)       // RXMSK
-                | (1 << 21); // CONT
+                | (1 << 21)       // CONT
+                | (1 << 30)       // CPHA=1 (MODE 3)
+                | (1 << 31); // CPOL=1 (MODE 3)
             core::ptr::write_volatile(LPSPI4_TCR, tcr_val);
         }
 
@@ -457,11 +459,11 @@ where
     }
 
     fn finalize_continuous_transfer(&mut self) {
-        // continuous モードを終了させる: CONT=0, CONTC=0 の TCR を書く
+        // continuous モードを終了させる: CONT=0, CONTC=0 の TCR を書く (MODE 3 維持)
         unsafe {
             const LPSPI4_TCR: *mut u32 = (0x403A_0000 + 0x60) as *mut u32;
-            // FRAMESZ=31, RXMSK=1, CONT=0, CONTC=0
-            let tcr_val: u32 = 31 | (1 << 19);
+            // FRAMESZ=31, RXMSK=1, CONT=0, CONTC=0, CPHA=1, CPOL=1
+            let tcr_val: u32 = 31 | (1 << 19) | (1 << 30) | (1 << 31);
             core::ptr::write_volatile(LPSPI4_TCR, tcr_val);
         }
 

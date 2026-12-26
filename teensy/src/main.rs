@@ -125,15 +125,13 @@ fn main() -> ! {
     // ------- ST7789 ディスプレイ (LPSPI4) -------
     // CS は GND 固定・MISO は未使用のため、Lpspi::without_pins で SDO(P11) と SCK(P13) のみ
     // SPI に割り当て、P10(PCS0)・P12(SDI) をカートリッジ用 GPIO として解放する。
-    let mut spi_sdo = pins.p11;
-    let mut spi_sck = pins.p13;
-    bsp::hal::iomuxc::lpspi::prepare(&mut spi_sdo);
-    bsp::hal::iomuxc::lpspi::prepare(&mut spi_sck);
+    // ST7789 は CS=GND 固定時に MODE 0 では初期化できないため MODE 3 (CPOL=1, CPHA=1) を使う。
     let mut spi = bsp::hal::lpspi::Lpspi::without_pins(lpspi4);
     // BSP の set_spi_clock は分周 half_div を下限3でクランプ → SCKDIV=4 固定。
     // SPI = 132MHz/(4+2) = 約22MHz が実効上限で、ここに何を渡しても 22MHz になる。
     // 実クロックは直後の CCR 直書きで設定するため、この値は形式的なもの。
     spi.disabled(|spi| spi.set_clock_hz(board::LPSPI_FREQUENCY, 24_000_000));
+    spi.set_mode(bsp::hal::lpspi::MODE_3);
 
     // BSP のクランプを外し、CCR を直接書き換えて SPI を高速化する。
     // SCKDIV=2 → 132MHz/(2+2) = 33MHz。これで全画面 DMA 転送が約11msに収まり、
@@ -144,6 +142,7 @@ fn main() -> ! {
         const LPSPI4_BASE: u32 = 0x403A_0000;
         let cr = (LPSPI4_BASE + 0x10) as *mut u32; // 制御レジスタ
         let ccr = (LPSPI4_BASE + 0x40) as *mut u32; // クロック構成レジスタ
+        let tcr = (LPSPI4_BASE + 0x60) as *mut u32; // 転送コマンドレジスタ
         const SCKDIV: u32 = 2; // 132/(2+2)=33MHz。22MHz に戻すなら 4
         const DLY: u32 = 1; // DBT/PCSSCK/SCKPCS (= half_div-1)
 
@@ -154,7 +153,14 @@ fn main() -> ! {
             (DLY << 24) | (DLY << 16) | (DLY << 8) | SCKDIV, // SCKPCS|PCSSCK|DBT|SCKDIV
         );
         core::ptr::write_volatile(cr, core::ptr::read_volatile(cr) | men); // MEN 復帰
+        // ピンを SPI へ接続する前に SCK のアイドル極性を CPOL=1 (HIGH) へ確定させる。
+        core::ptr::write_volatile(tcr, (1 << 31) | (1 << 30) | (1 << 19) | 7);
     }
+
+    let mut spi_sdo = pins.p11;
+    let mut spi_sck = pins.p13;
+    bsp::hal::iomuxc::lpspi::prepare(&mut spi_sdo);
+    bsp::hal::iomuxc::lpspi::prepare(&mut spi_sck);
 
     // ------- バックライト PWM (P8 = FLEXPWM1_PWMA3) -------
     // 初期状態は 100% 点灯 (PCB 上の N-MOSFET 駆動を想定)。ブレッドボード未配線でも無害。
