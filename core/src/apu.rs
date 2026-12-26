@@ -720,6 +720,8 @@ pub struct Apu {
 
     // サンプリング（分数カウンタ方式）
     sample_frac: u32,
+    /// 次のサンプル送出までの残り通常 M-cycle 数 (常に 1..=24。除算なしでイベント境界を算出)
+    sample_rem: u32,
 
     // ダウンサンプリング用のボックスフィルタ累積 (前回サンプル以降の mix_raw() 出力の整数総和)。
     // 瞬時値の間引きだと矩形波/ノイズの高調波が折り返してエイリアシング (耳障りな
@@ -745,6 +747,7 @@ impl Apu {
             fs_counter: 0,
             fs_step: 0,
             sample_frac: 0,
+            sample_rem: 24,
             acc_l: 0,
             acc_r: 0,
             acc_n: 0,
@@ -760,6 +763,16 @@ impl Apu {
         self.cur_r = r;
     }
 
+    #[inline(always)]
+    fn next_sample_rem(sample_frac: u32) -> u32 {
+        // 1_048_576 / 44_100 = 23.777... → ラップ直後は必ず 23 または 24 サイクル後
+        if sample_frac >= CPU_M_CYCLES_PER_SEC - 23 * SAMPLE_RATE {
+            23
+        } else {
+            24
+        }
+    }
+
     /// `n` 通常 M-cycle まとめて進め、生成されたサンプルを `audio` へ送出する。
     /// イベント（Frame Sequencer / 有効チャンネルのタイマー / サンプル境界）間を一括スキップすることで
     /// `emulate_cycle()` と 100% 同一の出力を保ちつつ呼び出しコストを大幅に削減する。
@@ -772,13 +785,13 @@ impl Apu {
             self.acc_r = 0;
             self.acc_n = 0;
             while n > 0 {
-                let to_sample =
-                    (CPU_M_CYCLES_PER_SEC - self.sample_frac + SAMPLE_RATE - 1) / SAMPLE_RATE;
-                let step = n.min(to_sample);
+                let step = n.min(self.sample_rem);
                 n -= step;
                 self.sample_frac += SAMPLE_RATE * step;
-                if self.sample_frac >= CPU_M_CYCLES_PER_SEC {
+                self.sample_rem -= step;
+                if self.sample_rem == 0 {
                     self.sample_frac -= CPU_M_CYCLES_PER_SEC;
+                    self.sample_rem = Self::next_sample_rem(self.sample_frac);
                     audio.push(0.0, 0.0);
                 }
             }
@@ -787,9 +800,7 @@ impl Apu {
 
         while n > 0 {
             let to_fs = FS_PERIOD - self.fs_counter;
-            let to_sample =
-                (CPU_M_CYCLES_PER_SEC - self.sample_frac + SAMPLE_RATE - 1) / SAMPLE_RATE;
-            let mut step = n.min(to_fs).min(to_sample);
+            let mut step = n.min(to_fs).min(self.sample_rem);
             if self.ch1.enabled {
                 let t = self.ch1.freq_timer as u32;
                 if t == 0 {
@@ -842,6 +853,7 @@ impl Apu {
                 self.acc_r += self.cur_r * skip;
                 self.acc_n += skip;
                 self.sample_frac += SAMPLE_RATE * skip;
+                self.sample_rem -= skip;
                 n -= skip;
             }
 
@@ -861,8 +873,10 @@ impl Apu {
             self.acc_r = 0;
             self.acc_n = 0;
             self.sample_frac += SAMPLE_RATE;
-            if self.sample_frac >= CPU_M_CYCLES_PER_SEC {
+            self.sample_rem -= 1;
+            if self.sample_rem == 0 {
                 self.sample_frac -= CPU_M_CYCLES_PER_SEC;
+                self.sample_rem = Self::next_sample_rem(self.sample_frac);
                 return Some((0.0, 0.0));
             }
             return None;
@@ -895,9 +909,15 @@ impl Apu {
         //    mix_raw() の最大値は 4ch(各0..15) * vol(0..7) = 420。
         //    従来式 (sum/15 / 4) * (vol/7) * 0.5 = raw / 840.0。
         self.sample_frac += SAMPLE_RATE;
-        if self.sample_frac >= CPU_M_CYCLES_PER_SEC {
+        self.sample_rem -= 1;
+        if self.sample_rem == 0 {
             self.sample_frac -= CPU_M_CYCLES_PER_SEC;
-            let inv = 1.0 / (840.0 * self.acc_n as f32);
+            self.sample_rem = Self::next_sample_rem(self.sample_frac);
+            let inv = match self.acc_n {
+                23 => 1.0 / (840.0 * 23.0),
+                24 => 1.0 / (840.0 * 24.0),
+                n => 1.0 / (840.0 * n as f32),
+            };
             let out = (self.acc_l as f32 * inv, self.acc_r as f32 * inv);
             self.acc_l = 0;
             self.acc_r = 0;

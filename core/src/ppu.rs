@@ -29,12 +29,29 @@ const fn rgb555(r: u8, g: u8, b: u8) -> u16 {
     (r as u16 >> 3) | ((g as u16 >> 3) << 5) | ((b as u16 >> 3) << 10)
 }
 
-/// DMG グリーン 4 色パレット（RGB555）
+/// PPU 出力バッファ用のピクセル形式へ変換する。
+/// デフォルトは RGB555、`rgb565-output` 有効時は LCD (ST7789 等) 向けの RGB565 を直接生成する。
+#[inline(always)]
+const fn encode_color(rgb555: u16) -> u16 {
+    #[cfg(feature = "rgb565-output")]
+    {
+        let r = rgb555 << 11;
+        let g = ((rgb555 & 0x03E0) << 1) | ((rgb555 >> 4) & 0x0020);
+        let b = (rgb555 >> 10) & 0x001F;
+        r | g | b
+    }
+    #[cfg(not(feature = "rgb565-output"))]
+    {
+        rgb555
+    }
+}
+
+/// DMG グリーン 4 色パレット
 const DMG_PALETTE: [u16; 4] = [
-    rgb555(0xE0, 0xF8, 0xD0),
-    rgb555(0x88, 0xC0, 0x70),
-    rgb555(0x34, 0x68, 0x56),
-    rgb555(0x0E, 0x18, 0x20),
+    encode_color(rgb555(0xE0, 0xF8, 0xD0)),
+    encode_color(rgb555(0x88, 0xC0, 0x70)),
+    encode_color(rgb555(0x34, 0x68, 0x56)),
+    encode_color(rgb555(0x0E, 0x18, 0x20)),
 ];
 
 struct SpriteData {
@@ -82,10 +99,14 @@ pub struct Ppu {
     pub hblank_trigger: bool,
     /// CGB BG カラーパレット RAM (8 パレット × 4 色 × 2 バイト = 64 バイト)
     bg_palette_ram: [u8; 64],
+    /// 事前変換済み CGB BG パレットキャッシュ (`0xFF69` 書込時にのみ更新)
+    bg_pal_cache: [[u16; 4]; 8],
     /// BCPS (0xFF68): BG パレット仕様レジスタ（インデックス + オートインクリメント）
     bcps: u8,
     /// CGB OBJ カラーパレット RAM (8 パレット × 4 色 × 2 バイト = 64 バイト)
     obj_palette_ram: [u8; 64],
+    /// 事前変換済み CGB OBJ パレットキャッシュ (`0xFF6B` 書込時にのみ更新)
+    obj_pal_cache: [[u16; 4]; 8],
     /// OCPS (0xFF6A): OBJ パレット仕様レジスタ
     ocps: u8,
     /// OPRI (0xFF6C): OBJ 優先度モード (0=OAM 順, 1=X 座標順/DMG 互換)
@@ -120,8 +141,10 @@ impl Ppu {
             stat_irq: false,
             hblank_trigger: false,
             bg_palette_ram: [0xFF; 64],
+            bg_pal_cache: [[encode_color(0xFFFF); 4]; 8],
             bcps: 0,
             obj_palette_ram: [0xFF; 64],
+            obj_pal_cache: [[encode_color(0xFFFF); 4]; 8],
             ocps: 0,
             opri: 0,
         }
@@ -216,6 +239,12 @@ impl Ppu {
                 if self.cgb_mode {
                     let idx = (self.bcps & 0x3F) as usize;
                     self.bg_palette_ram[idx] = val;
+                    let base = idx & !1;
+                    let raw = u16::from_le_bytes([
+                        self.bg_palette_ram[base],
+                        self.bg_palette_ram[base + 1],
+                    ]);
+                    self.bg_pal_cache[idx >> 3][(idx >> 1) & 3] = encode_color(raw);
                     if self.bcps & 0x80 != 0 {
                         self.bcps = (self.bcps & 0x80) | ((idx as u8 + 1) & 0x3F);
                     }
@@ -230,6 +259,12 @@ impl Ppu {
                 if self.cgb_mode {
                     let idx = (self.ocps & 0x3F) as usize;
                     self.obj_palette_ram[idx] = val;
+                    let base = idx & !1;
+                    let raw = u16::from_le_bytes([
+                        self.obj_palette_ram[base],
+                        self.obj_palette_ram[base + 1],
+                    ]);
+                    self.obj_pal_cache[idx >> 3][(idx >> 1) & 3] = encode_color(raw);
                     if self.ocps & 0x80 != 0 {
                         self.ocps = (self.ocps & 0x80) | ((idx as u8 + 1) & 0x3F);
                     }
@@ -241,6 +276,56 @@ impl Ppu {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 8 ピクセル分のタイル行を境界チェックなし・アンロール済みで書き出す。
+    #[inline(always)]
+    fn write_tile8(
+        dst_buf: &mut [u16],
+        dst_px: &mut [u8],
+        lo: u8,
+        hi: u8,
+        pal: &[u16; 4],
+        prio_bit: u8,
+        h_flip: bool,
+    ) {
+        let b = &mut dst_buf[..8];
+        let p = &mut dst_px[..8];
+        if !h_flip {
+            let p0 = ((lo >> 7) & 1) | (((hi >> 7) & 1) << 1);
+            let p1 = ((lo >> 6) & 1) | (((hi >> 6) & 1) << 1);
+            let p2 = ((lo >> 5) & 1) | (((hi >> 5) & 1) << 1);
+            let p3 = ((lo >> 4) & 1) | (((hi >> 4) & 1) << 1);
+            let p4 = ((lo >> 3) & 1) | (((hi >> 3) & 1) << 1);
+            let p5 = ((lo >> 2) & 1) | (((hi >> 2) & 1) << 1);
+            let p6 = ((lo >> 1) & 1) | (((hi >> 1) & 1) << 1);
+            let p7 = (lo & 1) | ((hi & 1) << 1);
+            p[0] = p0 | prio_bit; b[0] = pal[p0 as usize];
+            p[1] = p1 | prio_bit; b[1] = pal[p1 as usize];
+            p[2] = p2 | prio_bit; b[2] = pal[p2 as usize];
+            p[3] = p3 | prio_bit; b[3] = pal[p3 as usize];
+            p[4] = p4 | prio_bit; b[4] = pal[p4 as usize];
+            p[5] = p5 | prio_bit; b[5] = pal[p5 as usize];
+            p[6] = p6 | prio_bit; b[6] = pal[p6 as usize];
+            p[7] = p7 | prio_bit; b[7] = pal[p7 as usize];
+        } else {
+            let p0 = (lo & 1) | ((hi & 1) << 1);
+            let p1 = ((lo >> 1) & 1) | (((hi >> 1) & 1) << 1);
+            let p2 = ((lo >> 2) & 1) | (((hi >> 2) & 1) << 1);
+            let p3 = ((lo >> 3) & 1) | (((hi >> 3) & 1) << 1);
+            let p4 = ((lo >> 4) & 1) | (((hi >> 4) & 1) << 1);
+            let p5 = ((lo >> 5) & 1) | (((hi >> 5) & 1) << 1);
+            let p6 = ((lo >> 6) & 1) | (((hi >> 6) & 1) << 1);
+            let p7 = ((lo >> 7) & 1) | (((hi >> 7) & 1) << 1);
+            p[0] = p0 | prio_bit; b[0] = pal[p0 as usize];
+            p[1] = p1 | prio_bit; b[1] = pal[p1 as usize];
+            p[2] = p2 | prio_bit; b[2] = pal[p2 as usize];
+            p[3] = p3 | prio_bit; b[3] = pal[p3 as usize];
+            p[4] = p4 | prio_bit; b[4] = pal[p4 as usize];
+            p[5] = p5 | prio_bit; b[5] = pal[p5 as usize];
+            p[6] = p6 | prio_bit; b[6] = pal[p6 as usize];
+            p[7] = p7 | prio_bit; b[7] = pal[p7 as usize];
         }
     }
 
@@ -273,7 +358,7 @@ impl Ppu {
                     (0x100i16 + (raw_idx as i8) as i16) as usize
                 };
                 let attrs = self.vram[1][tile_addr];
-                let pal_base = ((attrs & 0x07) as usize) * 8;
+                let pal = self.bg_pal_cache[(attrs & 0x07) as usize];
                 let vram_bank = ((attrs >> 3) & 0x01) as usize;
                 let h_flip = attrs & 0x20 != 0;
                 let v_flip = attrs & 0x40 != 0;
@@ -283,20 +368,27 @@ impl Ppu {
                 let taddr = ((tile_idx << 4) | (r << 1)) & 0x1FFF;
                 let lo = self.vram[vram_bank][taddr];
                 let hi = self.vram[vram_bank][taddr + 1];
-                let pal = [
-                    u16::from_le_bytes([self.bg_palette_ram[pal_base], self.bg_palette_ram[pal_base + 1]]),
-                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 2], self.bg_palette_ram[pal_base + 3]]),
-                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 4], self.bg_palette_ram[pal_base + 5]]),
-                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 6], self.bg_palette_ram[pal_base + 7]]),
-                ];
 
-                for k in 0..count {
-                    let col = start_col + k;
-                    let shift = if h_flip { col } else { 7 - col };
-                    let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
-                    let buf_idx = line_base + i + k;
-                    self.bg_pixel_buffer[buf_idx] = pixel | prio_bit;
-                    self.buffer[buf_idx] = pal[pixel as usize];
+                if count == 8 {
+                    let s = line_base + i;
+                    Self::write_tile8(
+                        &mut self.buffer[s..],
+                        &mut self.bg_pixel_buffer[s..],
+                        lo,
+                        hi,
+                        &pal,
+                        prio_bit,
+                        h_flip,
+                    );
+                } else {
+                    for k in 0..count {
+                        let col = start_col + k;
+                        let shift = if h_flip { col } else { 7 - col };
+                        let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
+                        let buf_idx = line_base + i + k;
+                        self.bg_pixel_buffer[buf_idx] = pixel | prio_bit;
+                        self.buffer[buf_idx] = pal[pixel as usize];
+                    }
                 }
                 i += count;
             }
@@ -325,12 +417,25 @@ impl Ppu {
                 let lo = self.vram[0][taddr];
                 let hi = self.vram[0][taddr + 1];
 
-                for k in 0..count {
-                    let shift = 7 - (start_col + k);
-                    let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
-                    let buf_idx = line_base + i + k;
-                    self.bg_pixel_buffer[buf_idx] = pixel;
-                    self.buffer[buf_idx] = dmg_pal[pixel as usize];
+                if count == 8 {
+                    let s = line_base + i;
+                    Self::write_tile8(
+                        &mut self.buffer[s..],
+                        &mut self.bg_pixel_buffer[s..],
+                        lo,
+                        hi,
+                        &dmg_pal,
+                        0,
+                        false,
+                    );
+                } else {
+                    for k in 0..count {
+                        let shift = 7 - (start_col + k);
+                        let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
+                        let buf_idx = line_base + i + k;
+                        self.bg_pixel_buffer[buf_idx] = pixel;
+                        self.buffer[buf_idx] = dmg_pal[pixel as usize];
+                    }
                 }
                 i += count;
             }
@@ -403,13 +508,7 @@ impl Ppu {
             }
 
             let pal = if self.cgb_mode {
-                let pb = cgb_palette_num * 8;
-                [
-                    0,
-                    u16::from_le_bytes([self.obj_palette_ram[pb + 2], self.obj_palette_ram[pb + 3]]),
-                    u16::from_le_bytes([self.obj_palette_ram[pb + 4], self.obj_palette_ram[pb + 5]]),
-                    u16::from_le_bytes([self.obj_palette_ram[pb + 6], self.obj_palette_ram[pb + 7]]),
-                ]
+                self.obj_pal_cache[cgb_palette_num]
             } else {
                 let p = if s.flags & 0x10 != 0 { self.obp1 } else { self.obp0 };
                 [
@@ -490,7 +589,7 @@ impl Ppu {
                     (0x100i16 + (raw_idx as i8) as i16) as usize
                 };
                 let attrs = self.vram[1][tile_addr];
-                let pal_base = ((attrs & 0x07) as usize) * 8;
+                let pal = self.bg_pal_cache[(attrs & 0x07) as usize];
                 let vram_bank = ((attrs >> 3) & 0x01) as usize;
                 let h_flip = attrs & 0x20 != 0;
                 let v_flip = attrs & 0x40 != 0;
@@ -500,19 +599,26 @@ impl Ppu {
                 let taddr = ((tile_idx << 4) | (r << 1)) & 0x1FFF;
                 let lo = self.vram[vram_bank][taddr];
                 let hi = self.vram[vram_bank][taddr + 1];
-                let pal = [
-                    u16::from_le_bytes([self.bg_palette_ram[pal_base], self.bg_palette_ram[pal_base + 1]]),
-                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 2], self.bg_palette_ram[pal_base + 3]]),
-                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 4], self.bg_palette_ram[pal_base + 5]]),
-                    u16::from_le_bytes([self.bg_palette_ram[pal_base + 6], self.bg_palette_ram[pal_base + 7]]),
-                ];
 
-                for k in 0..count {
-                    let shift = if h_flip { k } else { 7 - k };
-                    let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
-                    let buf_idx = line_base + i + k;
-                    self.bg_pixel_buffer[buf_idx] = pixel | prio_bit;
-                    self.buffer[buf_idx] = pal[pixel as usize];
+                if count == 8 {
+                    let s = line_base + i;
+                    Self::write_tile8(
+                        &mut self.buffer[s..],
+                        &mut self.bg_pixel_buffer[s..],
+                        lo,
+                        hi,
+                        &pal,
+                        prio_bit,
+                        h_flip,
+                    );
+                } else {
+                    for k in 0..count {
+                        let shift = if h_flip { k } else { 7 - k };
+                        let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
+                        let buf_idx = line_base + i + k;
+                        self.bg_pixel_buffer[buf_idx] = pixel | prio_bit;
+                        self.buffer[buf_idx] = pal[pixel as usize];
+                    }
                 }
                 i += count;
             }
@@ -540,12 +646,25 @@ impl Ppu {
                 let lo = self.vram[0][taddr];
                 let hi = self.vram[0][taddr + 1];
 
-                for k in 0..count {
-                    let shift = 7 - k;
-                    let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
-                    let buf_idx = line_base + i + k;
-                    self.bg_pixel_buffer[buf_idx] = pixel;
-                    self.buffer[buf_idx] = dmg_pal[pixel as usize];
+                if count == 8 {
+                    let s = line_base + i;
+                    Self::write_tile8(
+                        &mut self.buffer[s..],
+                        &mut self.bg_pixel_buffer[s..],
+                        lo,
+                        hi,
+                        &dmg_pal,
+                        0,
+                        false,
+                    );
+                } else {
+                    for k in 0..count {
+                        let shift = 7 - k;
+                        let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
+                        let buf_idx = line_base + i + k;
+                        self.bg_pixel_buffer[buf_idx] = pixel;
+                        self.buffer[buf_idx] = dmg_pal[pixel as usize];
+                    }
                 }
                 i += count;
             }

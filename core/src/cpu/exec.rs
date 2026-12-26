@@ -90,10 +90,9 @@ impl Cpu {
     pub(super) fn alu_add(&mut self, v: u8) {
         let a = self.regs.a;
         let (r, c) = a.overflowing_add(v);
-        self.regs.set_zf(r == 0);
-        self.regs.set_nf(false);
-        self.regs.set_hf((a & 0x0F) + (v & 0x0F) > 0x0F);
-        self.regs.set_cf(c);
+        self.regs.f = (((r == 0) as u8) << 7)
+            | ((((a & 0x0F) + (v & 0x0F) > 0x0F) as u8) << 5)
+            | ((c as u8) << 4);
         self.regs.a = r;
     }
     #[inline(always)]
@@ -101,20 +100,19 @@ impl Cpu {
         let a = self.regs.a;
         let c = self.regs.cf() as u8;
         let r = a.wrapping_add(v).wrapping_add(c);
-        self.regs.set_zf(r == 0);
-        self.regs.set_nf(false);
-        self.regs.set_hf((a & 0x0F) + (v & 0x0F) + c > 0x0F);
-        self.regs.set_cf((a as u16) + (v as u16) + (c as u16) > 0xFF);
+        self.regs.f = (((r == 0) as u8) << 7)
+            | ((((a & 0x0F) + (v & 0x0F) + c > 0x0F) as u8) << 5)
+            | ((((a as u16) + (v as u16) + (c as u16) > 0xFF) as u8) << 4);
         self.regs.a = r;
     }
     #[inline(always)]
     pub(super) fn alu_sub(&mut self, v: u8) {
         let a = self.regs.a;
         let (r, c) = a.overflowing_sub(v);
-        self.regs.set_zf(r == 0);
-        self.regs.set_nf(true);
-        self.regs.set_hf((a & 0x0F) < (v & 0x0F));
-        self.regs.set_cf(c);
+        self.regs.f = 0x40
+            | (((r == 0) as u8) << 7)
+            | ((((a & 0x0F) < (v & 0x0F)) as u8) << 5)
+            | ((c as u8) << 4);
         self.regs.a = r;
     }
     #[inline(always)]
@@ -122,59 +120,54 @@ impl Cpu {
         let a = self.regs.a;
         let c = self.regs.cf() as u8;
         let r = a.wrapping_sub(v).wrapping_sub(c);
-        self.regs.set_zf(r == 0);
-        self.regs.set_nf(true);
-        self.regs.set_hf((a & 0x0F) < (v & 0x0F) + c);
-        self.regs.set_cf((a as u16) < (v as u16) + (c as u16));
+        self.regs.f = 0x40
+            | (((r == 0) as u8) << 7)
+            | ((((a & 0x0F) < (v & 0x0F) + c) as u8) << 5)
+            | ((((a as u16) < (v as u16) + (c as u16)) as u8) << 4);
         self.regs.a = r;
     }
     #[inline(always)]
     pub(super) fn alu_and(&mut self, v: u8) {
-        self.regs.a &= v;
-        self.regs.set_zf(self.regs.a == 0);
-        self.regs.set_nf(false);
-        self.regs.set_hf(true);
-        self.regs.set_cf(false);
+        let r = self.regs.a & v;
+        self.regs.a = r;
+        self.regs.f = if r == 0 { 0xA0 } else { 0x20 };
     }
     #[inline(always)]
     pub(super) fn alu_or(&mut self, v: u8) {
-        self.regs.a |= v;
-        self.regs.set_zf(self.regs.a == 0);
-        self.regs.set_nf(false);
-        self.regs.set_hf(false);
-        self.regs.set_cf(false);
+        let r = self.regs.a | v;
+        self.regs.a = r;
+        self.regs.f = if r == 0 { 0x80 } else { 0x00 };
     }
     #[inline(always)]
     pub(super) fn alu_xor(&mut self, v: u8) {
-        self.regs.a ^= v;
-        self.regs.set_zf(self.regs.a == 0);
-        self.regs.set_nf(false);
-        self.regs.set_hf(false);
-        self.regs.set_cf(false);
+        let r = self.regs.a ^ v;
+        self.regs.a = r;
+        self.regs.f = if r == 0 { 0x80 } else { 0x00 };
     }
     #[inline(always)]
     pub(super) fn alu_cp(&mut self, v: u8) {
         let a = self.regs.a;
         let (r, c) = a.overflowing_sub(v);
-        self.regs.set_zf(r == 0);
-        self.regs.set_nf(true);
-        self.regs.set_hf((a & 0x0F) < (v & 0x0F));
-        self.regs.set_cf(c);
+        self.regs.f = 0x40
+            | (((r == 0) as u8) << 7)
+            | ((((a & 0x0F) < (v & 0x0F)) as u8) << 5)
+            | ((c as u8) << 4);
     }
     #[inline(always)]
     pub(super) fn inc8_val(&mut self, v: u8) -> u8 {
         let r = v.wrapping_add(1);
-        self.regs.set_zf(r == 0);
-        self.regs.set_nf(false);
-        self.regs.set_hf((v & 0x0F) == 0x0F);
+        self.regs.f = (self.regs.f & 0x10)
+            | (((r == 0) as u8) << 7)
+            | ((((v & 0x0F) == 0x0F) as u8) << 5);
         r
     }
     #[inline(always)]
     pub(super) fn dec8_val(&mut self, v: u8) -> u8 {
         let r = v.wrapping_sub(1);
-        self.regs.set_zf(r == 0);
-        self.regs.set_nf(true);
-        self.regs.set_hf((v & 0x0F) == 0);
+        self.regs.f = (self.regs.f & 0x10)
+            | 0x40
+            | (((r == 0) as u8) << 7)
+            | ((((v & 0x0F) == 0) as u8) << 5);
         r
     }
 
@@ -240,16 +233,11 @@ impl Cpu {
     /// ローテート/シフト系の共通フラグ(Z=結果0, N=0, H=0, C=carry)
     #[inline(always)]
     fn set_logic_flags(&mut self, r: u8, carry: bool) {
-        self.regs.set_zf(r == 0);
-        self.regs.set_nf(false);
-        self.regs.set_hf(false);
-        self.regs.set_cf(carry);
+        self.regs.f = (((r == 0) as u8) << 7) | ((carry as u8) << 4);
     }
     #[inline(always)]
     pub(super) fn bit_test(&mut self, v: u8, n: u8) {
-        self.regs.set_zf(v & (1 << n) == 0);
-        self.regs.set_nf(false);
-        self.regs.set_hf(true);
+        self.regs.f = (self.regs.f & 0x10) | 0x20 | ((((v & (1 << n)) == 0) as u8) << 7);
     }
 }
 

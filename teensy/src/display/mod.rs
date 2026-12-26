@@ -39,15 +39,6 @@ const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
     ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | ((b as u16) >> 3)
 }
 
-/// RGB555 (bits 0-4=R, 5-9=G, 10-14=B) → RGB565 変換
-#[inline(always)]
-const fn rgb555_to_rgb565(px: u16) -> u16 {
-    let r = px << 11;
-    let g = ((px & 0x03E0) << 1) | ((px >> 4) & 0x0020);
-    let b = (px >> 10) & 0x001F;
-    r | g | b
-}
-
 // LPSPI4 TX の DMA ソース番号 (i.MX RT1060)
 const LPSPI4_TX_DMA_SOURCE: u32 = 80;
 
@@ -389,11 +380,11 @@ where
         self.in_flight = false;
     }
 
+    /// `gb-core` の `rgb565-output` 機能により PPU が直接 RGB565 を生成しているため、
+    /// ここでは 2 ピクセルを 1 u32 にパックするだけでよい。
     fn fill_buffer(buf: &mut [u32; BUF_U32], pixels: &[u16]) {
         for (dst, pair) in buf.iter_mut().zip(pixels.chunks_exact(2)) {
-            let c0 = rgb555_to_rgb565(pair[0]);
-            let c1 = rgb555_to_rgb565(pair[1]);
-            *dst = ((c0 as u32) << 16) | (c1 as u32);
+            *dst = ((pair[0] as u32) << 16) | (pair[1] as u32);
         }
     }
 

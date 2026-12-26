@@ -13,7 +13,7 @@ bench = false
 real-cart = []
 
 [dependencies]
-gb-core         = { path = "../core" }
+gb-core         = { path = "../core", features = ["rgb565-output"] }
 cortex-m        = { version = "0.7", features = ["critical-section-single-core"] }
 # rt フィーチャで imxrt-rt ベースのランタイム (FCB/IVT/FlexRAM 設定/リンカ生成) を利用
 teensy4-bsp     = { version = "0.5", features = ["rt"] }
