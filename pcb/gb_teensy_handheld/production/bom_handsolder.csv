@@ -1,0 +1,14 @@
+Designator,Part / Value,Footprint
+U_MCU,Teensy_4.1,Custom:Teensy41_Socket
+J_CART,GBA_SP_Cart_Slot_32P_SMD,Gekkio:GameBoy_Cartridge_AGS_1x32-1MP_P1.50mm_Socket_Horizontal
+C6,100uF,Capacitor_THT:CP_Radial_D6.3mm_P2.50mm
+J_SPK,JST_PH_2P_SPK,Connector_JST:JST_PH_B2B-PH-K_1x02_P2.00mm_Vertical
+J_BAT,JST_PH_2P_BAT,Connector_JST:JST_PH_B2B-PH-K_1x02_P2.00mm_Vertical
+SW1,SW_RIGHT,Button_Switch_SMD:SW_SPST_SKQG_WithoutStem
+SW2,SW_LEFT,Button_Switch_SMD:SW_SPST_SKQG_WithoutStem
+SW3,SW_UP,Button_Switch_SMD:SW_SPST_SKQG_WithoutStem
+SW4,SW_DOWN,Button_Switch_SMD:SW_SPST_SKQG_WithoutStem
+SW5,SW_A,Button_Switch_SMD:SW_SPST_SKQG_WithoutStem
+SW6,SW_B,Button_Switch_SMD:SW_SPST_SKQG_WithoutStem
+SW7,SW_SEL,Button_Switch_SMD:SW_SPST_SKQG_WithoutStem
+SW8,SW_START,Button_Switch_SMD:SW_SPST_SKQG_WithoutStem
