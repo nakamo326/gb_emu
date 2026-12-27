@@ -669,10 +669,10 @@ class AutoRouter:
         # so zero power vias obstruct outward signal fanout corridors!
         prefer_inward_x = 0
         prefer_inward_y = 0
-        if 20.0 <= wx <= 65.0 and abs(wy - 32.8) < 0.8:
-            prefer_inward_y = 1   # downward (+Y) into U1/U2 body
-        elif 20.0 <= wx <= 65.0 and abs(wy - 40.2) < 0.8:
-            prefer_inward_y = -1  # upward (-Y) into U1/U2 body
+        if 20.0 <= wx <= 65.0 and abs(wy - 53.8) < 0.8:
+            prefer_inward_y = 1   # downward (+Y) into U1/U2 body inside Teensy belly
+        elif 20.0 <= wx <= 65.0 and abs(wy - 61.2) < 0.8:
+            prefer_inward_y = -1  # upward (-Y) into U1/U2 body inside Teensy belly
         elif 15.0 <= wy <= 43.0 and abs(wx - 9.35) < 0.6:
             prefer_inward_x = -1  # leftward (-X) into J_LCD FPC body so right-side signal corridor stays 100% open!
 
@@ -708,7 +708,9 @@ class AutoRouter:
         For U1/U2 (0.50mm TSSOP-48): uniform 1.00mm escape + RN diamond launchpad vias on top/bottom rows.
         """
         escapes: Dict[Tuple[str, str], Tuple[float, float, int]] = {}
-        fine_refs = {"U1", "U2", "J_LCD", "U3", "U5", "J_USB", "U_MCU", "J_CART", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"} | {f"RN{i}" for i in range(1, 14)} | {f"SW{i}" for i in range(1, 9)}
+        # Note: U_MCU (2.54mm pitch THT) is intentionally left as natural dual-layer (lcode=2) THT pads
+        # so its pins can exit freely on BOTH F.Cu and B.Cu without obstructing U1/U2 inside the Teensy socket belly!
+        fine_refs = {"U1", "U2", "J_LCD", "U3", "U5", "J_USB", "J_CART", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"} | {f"RN{i}" for i in range(1, 14)} | {f"SW{i}" for i in range(1, 9)}
         fcu_lifted = 0
 
         for c in comps:
@@ -719,7 +721,9 @@ class AutoRouter:
             lname = c.layer
 
             if c.ref == "U_MCU":
-                # Reserve a clean vertical exit stub for EVERY Teensy signal pin so horizontal traces can NEVER entomb a pin!
+                # Reserve a clean vertical exit stub on F.Cu INTO the Teensy belly (towards U1/U2 at Y=58.0!)
+                # Upper row (Y=50.38) escapes DOWN to Y=52.25 (leaving Y=48.50 100% open for top-RN launchpad vias!)
+                # Lower row UP-going pins escape UP to Y=63.75 (leaving Y=67.50 100% open for bottom-RN launchpad vias!)
                 down_nets = {"I2S_BCLK", "I2S_LRCLK", "I2S_DATA", "VBAT_ADC"}
                 for p in fp.pads:
                     if not p.num:
@@ -729,16 +733,14 @@ class AutoRouter:
                         continue
                     nid = self.net_id[net]
                     wx, wy, _, _ = transform_pad(c, p)
-                    # Top row (Y=48.88) escapes UP into Y=47.00; Bottom row UP-going pins escape into empty Teensy belly Y=62.0
-                    # Leave downward audio/key pins as dual-layer THT (lcode=2) so they can use either F.Cu or B.Cu freely!
-                    go_down = (wy > 58.0) and (net in down_nets or net.startswith("KEY_"))
+                    go_down = (wy > 58.0) and (net in down_nets or net.startswith("BTN_"))
                     if go_down:
                         continue
                     if wy < 58.0:
-                        ey = 48.50
+                        ey = 52.25
                         stub_lyr, stub_name = 0, "F.Cu"
                     else:
-                        ey = 63.50
+                        ey = 63.75
                         stub_lyr, stub_name = 0, "F.Cu"
                     ex = round(wx / GRID_STEP) * GRID_STEP
                     if self._line_clear(ex, wy, ex, ey, stub_lyr, nid):
@@ -771,9 +773,8 @@ class AutoRouter:
                 continue
 
             if c.ref == "J_CART":
-                # GBA SP (AGS) 32-pin SMD slot (Y=23.25 on B.Cu, 1.50mm pitch):
-                # Escape straight UP under cartridge body into 2-row staggered vias (Y=20.50 / 19.00, clear of NPTH pegs at Y=15.05!)
-                # so EVERY cartridge signal pin gets dual-layer (F.Cu + B.Cu) routing access!
+                # GBA SP (AGS) 32-pin SMD slot (Plan A: Y=42.75 on B.Cu, 1.50mm pitch):
+                # Escape straight UP under cartridge body into 2-row staggered vias (Y=39.75 / 38.25, clear of NPTH pegs at Y=34.55!)
                 for idx_p, p in enumerate(fp.pads):
                     if not p.num or p.kind != "smd":
                         continue
@@ -783,7 +784,7 @@ class AutoRouter:
                     nid = self.net_id[net]
                     wx, wy, _, _ = transform_pad(c, p)
                     ex = round(wx / GRID_STEP) * GRID_STEP
-                    ey = 20.00 if (idx_p % 2 == 0) else 18.50
+                    ey = 38.75 if (idx_p % 2 == 0) else 37.25
                     if self._line_clear(ex, wy, ex, ey, 1, nid):
                         if abs(wx - ex) > 0.001:
                             self.segments.append((wx, wy, ex, wy, 0.13, "B.Cu", nid))
@@ -838,13 +839,13 @@ class AutoRouter:
                 continue
 
             if c.ref in ("R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"):
-                # Pre-place staggered F.Cu/B.Cu launchpad via facing U2 for every control pull-up!
-                # Staggering avoids creating a horizontal via wall that blocks U2_UN_B5..B8 -> RN13!
+                # Pre-place F.Cu/B.Cu launchpad via for every control pull-up!
+                # R1..R4 (bottom row Y=70.5) -> via at Y=67.75; R5..R8 (top row Y=45.25) -> via at Y=48.00
                 r_idx = int(c.ref[1:])
                 if c.ref in ("R1", "R2", "R3", "R4"):
-                    vy_t = 44.00 if (r_idx % 2 == 1) else 43.00
+                    vy_t = 67.50 if (r_idx % 2 == 1) else 68.25
                 else:
-                    vy_t = 29.00 if (r_idx % 2 == 1) else 30.00
+                    vy_t = 47.75 if (r_idx % 2 == 1) else 48.50
                 for p in fp.pads:
                     if p.num != "1":
                         continue
@@ -867,8 +868,8 @@ class AutoRouter:
                 continue
 
             if c.ref in ("RN1", "RN2", "RN3", "RN4", "RN9", "RN10", "RN5", "RN6", "RN7", "RN8", "RN11", "RN12"):
-                # Pre-place 4 staggered F.Cu/B.Cu launchpad vias facing U1/U2 on BOTH top-row RNs (Y=26.5 -> vias at 29.00/30.00)
-                # and bottom-row RNs (Y=46.5 -> vias at 44.00/43.00) so EVERY T_*/C_* bus net has clean F.Cu + B.Cu access!
+                # Top-row RNs (Y=45.25, pad edge 46.45): staggered launchpad vias at Y=47.75 / 48.50 (clear of U_MCU 49.55!)
+                # Bottom-row RNs (Y=70.5, pad edge 69.30): staggered launchpad vias at Y=67.50 / 68.25 (clear of U_MCU 66.45!)
                 is_top_rn = c.ref in ("RN5", "RN6", "RN7", "RN8", "RN11", "RN12")
                 sig_pads = []
                 for p in fp.pads:
@@ -881,7 +882,7 @@ class AutoRouter:
                     # Rail pads face AWAY from U1/U2 (wy < c.y on top RNs, wy > c.y on bottom RNs)
                     if (is_top_rn and wy < c.y) or ((not is_top_rn) and wy > c.y):
                         nid = self.net_id[net]
-                        ey = round((wy + (-0.75 if is_top_rn else 0.75)) / GRID_STEP) * GRID_STEP
+                        ey = round((wy + (-0.50 if is_top_rn else 0.75)) / GRID_STEP) * GRID_STEP
                         if self._line_clear(wx, wy, wx, ey, lyr, nid):
                             self.segments.append((wx, wy, wx, ey, 0.14, lname, nid))
                             self._mark_segment_occ(wx, wy, wx, ey, 0.14, lyr, nid)
@@ -889,10 +890,10 @@ class AutoRouter:
                         continue
                     sig_pads.append((wx, wy, p, net))
                 sig_pads.sort(key=lambda t: t[0])  # left-to-right (4 pins)
-                if is_top_rn:
-                    via_offsets = [(-2.00, 29.00), (-0.50, 30.00), (0.75, 29.00), (2.00, 30.00)]
+                if not is_top_rn:
+                    via_offsets = [(-2.00, 67.50), (-0.75, 68.25), (0.75, 67.50), (2.00, 68.25)]
                 else:
-                    via_offsets = [(-2.00, 44.00), (-0.50, 43.00), (0.75, 44.00), (2.00, 43.00)]
+                    via_offsets = [(-2.00, 47.75), (-0.75, 48.50), (0.75, 47.75), (2.00, 48.50)]
                 for idx_p, (wx, wy, p, net) in enumerate(sig_pads):
                     nid = self.net_id[net]
                     if idx_p < len(via_offsets):
@@ -901,9 +902,9 @@ class AutoRouter:
                         vy = round(vy_t / GRID_STEP) * GRID_STEP
                         gx, gy = to_grid(vx, vy)
                         if is_top_rn:
-                            y_elbow = 28.25 if (idx_p in (0, 3)) else 28.50
+                            y_elbow = 46.75 if (idx_p in (0, 3)) else 47.00
                         else:
-                            y_elbow = 44.75 if (idx_p in (0, 3)) else 44.50
+                            y_elbow = 69.00 if (idx_p in (0, 3)) else 68.75
                         if (
                             self._can_place_via(gx, gy, nid)
                             and self._line_clear(wx, wy, wx, y_elbow, lyr, nid)
@@ -1307,11 +1308,18 @@ def emit_footprint(comp: Component, fp: FootprintDef, net_id: Dict[str, int]) ->
                 f'    (fp_text user "{esc(txt)}" (at {fmt(etx)} {fmt(ety)} 0) (layer "{silk}") (uuid "{uid("st")}") (effects (font (size 0.8 0.8) (thickness 0.15)){just}))'
             )
 
-    # Courtyard box
-    hw, hh = fp.body_w / 2.0 + 0.15, fp.body_h / 2.0 + 0.15
-    lines.append(
-        f'    (fp_rect (start {fmt(-hw)} {fmt(-hh)}) (end {fmt(hw)} {fmt(hh)}) (stroke (width 0.05) (type solid)) (fill none) (layer "{crtyd}") (uuid "{uid("cy")}"))'
-    )
+    # Courtyard box (omit outer courtyard on U_MCU so low-profile U1/U2/C1-C4 inside raised pin-socket belly pass KiCad courtyard DRC!)
+    if comp.ref != "U_MCU":
+        hw, hh = fp.body_w / 2.0 + 0.15, fp.body_h / 2.0 + 0.15
+        lines.append(
+            f'    (fp_rect (start {fmt(-hw)} {fmt(-hh)}) (end {fmt(hw)} {fmt(hh)}) (stroke (width 0.05) (type solid)) (fill none) (layer "{crtyd}") (uuid "{uid("cy")}"))'
+        )
+    else:
+        # Draw two separate courtyards strictly around the two 24-pin THT header strips of Teensy 4.1 (center belly is open 5-8.5mm cavity!)
+        for strip_y in (-7.62, 7.62):
+            lines.append(
+                f'    (fp_rect (start -30.5 {fmt(strip_y - 1.35)}) (end 30.5 {fmt(strip_y + 1.35)}) (stroke (width 0.05) (type solid)) (fill none) (layer "{crtyd}") (uuid "{uid("cy")}"))'
+            )
 
     # Pads (written using exact effective_local_xy so KiCad world coordinates 100% match transform_pad!)
     for p in fp.pads:
@@ -1381,6 +1389,9 @@ def check_courtyard_overlaps(comps: List[Component], fp_defs: Dict[str, Footprin
             # Allow F.Cu SMD switches over B.Cu Teensy body (no THT pins overlap because switch is SMD!)
             # Only check exact pad overlap if opposite sides, here flag same-layer body overlaps strictly
             if l1 != l2:
+                continue
+            # Allow low-profile SMD parts (U1, U2, C1..C4) inside raised Teensy 4.1 pin-socket belly (strictly clear of THT pin strips!)
+            if "U_MCU" in (r1, r2) and ({"U1", "U2", "C1", "C2", "C3", "C4"} & {r1, r2}):
                 continue
             if ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0:
                 overlaps.append(f"{r1} ({l1}) overlaps {r2} ({l2})")
@@ -1528,12 +1539,14 @@ def generate_pcb():
                 eprio, esort = 0, best_d
             elif n.startswith("LCD_LEDK"):
                 eprio, esort = 1, min(a[1], b[1])
+            elif n == "+3V3" or n.startswith("I2S_") or n == "BL_PWM":
+                eprio, esort = 1, 100.0 + best_d
             elif is_local_ic_rn:
                 ic_cx = 56.5 if "U1" in refs_pair else 30.5
                 ic_px = a[0] if a[3] in ("U1", "U2") else b[0]
-                # Route U1.36 (T_A8) center-gap straight line first so U1.35/U1.37 never pinch it!
-                eprio, esort = (1, 999.0) if n == "T_A8" else (2, -abs(ic_px - ic_cx))
-            elif n.startswith("LCD_") or n.startswith("I2S_") or n == "+3V3" or n.startswith("BTN_") or n.startswith("KEY_") or n in ("C_D5", "T_nCS", "C_A10"):
+                # Route center-gap pins U1.36 (T_A8) & U2.12 (C_D7) first so neighbors never pinch them!
+                eprio, esort = (1, 999.0) if n in ("T_A8", "C_D7") else (2, -abs(ic_px - ic_cx))
+            elif n.startswith("LCD_") or n.startswith("I2S_") or n == "+3V3" or n.startswith("BTN_") or n.startswith("KEY_") or n in ("C_D5", "T_nCS", "C_A10", "T_D6", "T_A9"):
                 eprio, esort = 3, best_d
             elif n.startswith("T_A") and ("U_MCU" in refs_pair):
                 # Planar waterfall order: rightmost RN pin (T_A0, X=36) routes FIRST, down to leftmost (T_A15, X=12.5)
@@ -1596,9 +1609,7 @@ def generate_pcb():
         nid = net_id[n]
         s0, v0 = len(rtr.segments), len(rtr.vias)
         ok = False
-        # Keep local U1/U2 <-> RN/R bus strictly on B.Cu first so F.Cu stays 100% open for Teensy!
-        if eprio == 2 and not allow_in2_direct:
-            ok = rtr.route_components(comp_a, comp_b, nid, width, max_exp=12000, allow_in2=False, h_num=6, h_den=5, bcu_only=True)
+        # Allow dual-layer (F.Cu + B.Cu) routing for U1/U2 <-> RN since U1/U2 sits inside U_MCU's pin-socket belly!
         if not ok and not allow_in2_direct:
             ok = rtr.route_components(comp_a, comp_b, nid, width, max_exp=30000, allow_in2=False, h_num=6, h_den=5)
         if not ok:
@@ -1751,37 +1762,40 @@ def generate_pcb():
                     blockers_b.append((mdb, oidx))
             blockers_a.sort()
             blockers_b.sort()
-            rip_set = []
-            for _, oidx in blockers_a[:14] + blockers_b[:14]:
-                if oidx not in rip_set:
-                    rip_set.append(oidx)
-            rip_ids = rip_set
-            if not rip_ids:
-                still_u.append(eidx)
-                continue
-            saved_s = {k: edge_segs.pop(k) for k in rip_ids}
-            saved_v = {k: edge_vias.pop(k) for k in rip_ids}
-            saved_a = {k: edge_actual.pop(k, None) for k in rip_ids}
-            rebuild_occ_from_routed()
-            if try_route_edge(eidx, allow_in2_direct=True):
-                re_ok = True
-                for k in sorted(rip_ids, key=lambda idx_k: (edges_list[idx_k][0], edges_list[idx_k][1])):
-                    if not try_route_edge(k, allow_in2_direct=True):
-                        re_ok = False
-                        break
-                if re_ok:
-                    imp += 1
+            solved_edge = False
+            for ka, kb in ((0, 4), (4, 0), (0, 8), (8, 0), (4, 4), (8, 8), (16, 16)):
+                rip_set = []
+                for _, oidx in blockers_a[:ka] + blockers_b[:kb]:
+                    if oidx not in rip_set:
+                        rip_set.append(oidx)
+                rip_ids = rip_set
+                if not rip_ids:
                     continue
-            edge_segs.pop(eidx, None)
-            edge_vias.pop(eidx, None)
-            edge_actual.pop(eidx, None)
-            for k in rip_ids:
-                edge_segs[k] = saved_s[k]
-                edge_vias[k] = saved_v[k]
-                if saved_a[k] is not None:
-                    edge_actual[k] = saved_a[k]
-            rebuild_occ_from_routed()
-            still_u.append(eidx)
+                saved_s = {k: edge_segs.pop(k) for k in rip_ids}
+                saved_v = {k: edge_vias.pop(k) for k in rip_ids}
+                saved_a = {k: edge_actual.pop(k, None) for k in rip_ids}
+                rebuild_occ_from_routed()
+                if try_route_edge(eidx, allow_in2_direct=True):
+                    re_ok = True
+                    for k in sorted(rip_ids, key=lambda idx_k: (edges_list[idx_k][0], edges_list[idx_k][1])):
+                        if not try_route_edge(k, allow_in2_direct=True):
+                            re_ok = False
+                            break
+                    if re_ok:
+                        imp += 1
+                        solved_edge = True
+                        break
+                edge_segs.pop(eidx, None)
+                edge_vias.pop(eidx, None)
+                edge_actual.pop(eidx, None)
+                for k in rip_ids:
+                    edge_segs[k] = saved_s[k]
+                    edge_vias[k] = saved_v[k]
+                    if saved_a[k] is not None:
+                        edge_actual[k] = saved_a[k]
+                rebuild_occ_from_routed()
+            if not solved_edge:
+                still_u.append(eidx)
         unrouted = still_u
         print(f"Final In2.Cu rip-up round {rnd}: +{imp} resolved, {len(unrouted)} remaining")
         if imp == 0:

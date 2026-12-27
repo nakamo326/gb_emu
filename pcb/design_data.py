@@ -19,7 +19,7 @@ MOUNTING_HOLES: List[Tuple[str, float, float]] = [
     ("H1", 4.5, 4.5),
     ("H2", 75.5, 4.5),
     ("H3", 4.5, 52.0),
-    ("H4", 75.5, 38.0),  # Clear of Teensy 4.1 body (Y=47.5..65.5) & Micro-USB port
+    ("H4", 75.5, 21.0),  # Clear of LCD (X<=69.73), J_CART (Y>=25.05), C6 (Y=13.0), and Teensy 4.1
     ("H5", 4.5, 95.5),
     ("H6", 75.5, 95.5),
 ]
@@ -138,7 +138,8 @@ def build_components() -> List[Component]:
 
     # ------------------------------------------------------------------
     # 2. Level Shifters U1 (A0-A15) & U2 (D0-D7 + Ctrl) - SN74LVC16T245DGGR
-    # Placed on Bottom BELOW J_CART (Y=36.5, rot=90: 5V B-side UP at Y=32.8, 3.3V A-side DOWN at Y=40.2!)
+    # Placed INSIDE Teensy 4.1 raised pin-socket belly (Y=58.0, 1.2mm tall vs 5.0-8.5mm socket clearance!)
+    # rot=90: 5V B-side UP at Y=54.3 toward J_CART (Y=42.75), 3.3V A-side DOWN at Y=61.7 toward Teensy/RNs!
     # ------------------------------------------------------------------
     u1_pins = _sn74_common_pins()
     u1_pins["1"] = "+3V3"   # 1DIR (A->B)
@@ -162,7 +163,7 @@ def build_components() -> List[Component]:
             pcba=True,
             layer="B.Cu",
             x=56.5,
-            y=36.5,
+            y=57.5,
             rot=90.0,
             pins=u1_pins,
             block="CART",
@@ -194,7 +195,7 @@ def build_components() -> List[Component]:
             pcba=True,
             layer="B.Cu",
             x=30.5,
-            y=36.5,
+            y=57.5,
             rot=90.0,
             pins=u2_pins,
             block="CART",
@@ -205,8 +206,9 @@ def build_components() -> List[Component]:
     # 3. GBA SP (AGS-001/101) 32-pin SMD Cartridge Slot (accepts GB/GBC/GBA natively!)
     # Exact verified footprint from Gekkio/gekkio-kicad-libs:
     #   GameBoy_Cartridge_AGS_1x32-1MP_P1.50mm_Socket_Horizontal
-    # Mounted at top-back (Y=12.5) so cartridge slides straight in from top edge (Y=0) with ZERO components in path!
-    # Back-view (B.Cu, rot=0): Pin 1 (VCC +5V) left .. Pin 32 (GND) right, pads at Y=22.75 facing U1/U2
+    # Plan A mid-upper placement (X=44.0, Y=32.5): ~62% of cartridge tucked inside board (~25mm overhang),
+    # ZERO components above Y=21mm in cartridge slide-in pocket, and 5.0mm clear corridor on left for J_LCD!
+    # Back-view (B.Cu, rot=0): Pin 1 (VCC +5V) left .. Pin 32 (GND) right, pads at Y=42.75
     # ------------------------------------------------------------------
     cart_pins = {
         "1": "+5V",
@@ -251,8 +253,8 @@ def build_components() -> List[Component]:
             lcsc="",
             pcba=False,
             layer="B.Cu",
-            x=42.0,
-            y=12.5,
+            x=44.0,
+            y=31.5,
             rot=0.0,
             pins=cart_pins,
             block="CART",
@@ -261,26 +263,26 @@ def build_components() -> List[Component]:
 
     # ------------------------------------------------------------------
     # 4. 47k Resistor Arrays x13 (4D03WGJ0473T5E, C12027) for Cart bus
-    # Top row (Y=26.5, rot=0): 5V Cart side C_* directly between J_CART (Y=22.75) and U1/U2 B-side (Y=32.8)
-    # Bottom row (Y=46.5, rot=180): 3.3V Teensy side T_* directly between U1/U2 A-side (Y=40.2) and U_MCU (Y=50.38)
+    # Top row (Y=45.25, rot=0): 5V Cart side C_* between J_CART (Y=41.75) and U_MCU upper THT row (Y=50.38)
+    # Bottom row (Y=70.5, rot=180): 3.3V Teensy side T_* right below U_MCU lower THT row (Y=65.62)
     # Pinout of 4x isolated array (0603x4): (1,8), (2,7), (3,6), (4,5)
     # ------------------------------------------------------------------
     rn_specs = [
-        # Bottom row (Y=46.5, rot=180: Pin 1 left .. Pin 4 right, signals face UP toward U1/U2)
-        ("RN9",  ["T_D0", "T_D1", "T_D2", "T_D3"], "+3V3", 23.0, 46.5, 180.0),
-        ("RN10", ["T_D4", "T_D5", "T_D6", "T_D7"], "+3V3", 29.0, 46.5, 180.0),
-        ("RN1",  ["T_A0", "T_A1", "T_A2", "T_A3"], "GND",  47.0, 46.5, 180.0),
-        ("RN2",  ["T_A4", "T_A5", "T_A6", "T_A7"], "GND",  53.0, 46.5, 180.0),
-        ("RN3",  ["T_A8", "T_A9", "T_A10", "T_A11"], "GND", 59.0, 46.5, 180.0),
-        ("RN4",  ["T_A12", "T_A13", "T_A14", "T_A15"], "GND", 65.0, 46.5, 180.0),
-        # Top row (Y=26.5, rot=0: Pin 4 left .. Pin 1 right, signals face DOWN toward U1/U2)
-        ("RN11", ["C_D3", "C_D2", "C_D1", "C_D0"], "+5V",  21.0, 26.5, 0.0),
-        ("RN12", ["C_D7", "C_D6", "C_D5", "C_D4"], "+5V",  26.5, 26.5, 0.0),
-        ("RN13", ["U2_UN_B8", "U2_UN_B7", "U2_UN_B6", "U2_UN_B5"], "GND", 40.5, 26.5, 0.0),
-        ("RN5",  ["C_A3", "C_A2", "C_A1", "C_A0"], "GND",  48.0, 26.5, 0.0),
-        ("RN6",  ["C_A7", "C_A6", "C_A5", "C_A4"], "GND",  54.0, 26.5, 0.0),
-        ("RN7",  ["C_A11", "C_A10", "C_A9", "C_A8"], "GND", 60.0, 26.5, 0.0),
-        ("RN8",  ["C_A15", "C_A14", "C_A13", "C_A12"], "GND", 66.0, 26.5, 0.0),
+        # Bottom row (Y=70.5, rot=180: Pin 1 left .. Pin 4 right, aligned straight below U2/U1 A-side pins!)
+        ("RN9",  ["T_D0", "T_D1", "T_D2", "T_D3"], "+3V3", 25.0, 70.5, 180.0),
+        ("RN10", ["T_D4", "T_D5", "T_D6", "T_D7"], "+3V3", 30.2, 70.5, 180.0),
+        ("RN1",  ["T_A0", "T_A1", "T_A2", "T_A3"], "GND",  47.0, 70.5, 180.0),
+        ("RN2",  ["T_A4", "T_A5", "T_A6", "T_A7"], "GND",  53.0, 70.5, 180.0),
+        ("RN3",  ["T_A8", "T_A9", "T_A10", "T_A11"], "GND", 59.0, 70.5, 180.0),
+        ("RN4",  ["T_A12", "T_A13", "T_A14", "T_A15"], "GND", 65.0, 70.5, 180.0),
+        # Top row (Y=45.25, rot=0: Pin 4 left .. Pin 1 right, signals face DOWN toward U1/U2 inside Teensy belly)
+        ("RN11", ["C_D3", "C_D2", "C_D1", "C_D0"], "+5V",  21.0, 45.25, 0.0),
+        ("RN12", ["C_D7", "C_D6", "C_D5", "C_D4"], "+5V",  26.5, 45.25, 0.0),
+        ("RN13", ["U2_UN_B8", "U2_UN_B7", "U2_UN_B6", "U2_UN_B5"], "GND", 40.5, 45.25, 0.0),
+        ("RN5",  ["C_A3", "C_A2", "C_A1", "C_A0"], "GND",  47.0, 45.25, 0.0),
+        ("RN6",  ["C_A7", "C_A6", "C_A5", "C_A4"], "GND",  53.0, 45.25, 0.0),
+        ("RN7",  ["C_A11", "C_A10", "C_A9", "C_A8"], "GND", 59.0, 45.25, 0.0),
+        ("RN8",  ["C_A15", "C_A14", "C_A13", "C_A12"], "GND", 65.0, 45.25, 0.0),
     ]
     for ref, sigs, rail, rx, ry, rot in rn_specs:
         rpins = {
@@ -306,17 +308,16 @@ def build_components() -> List[Component]:
             )
         )
 
-    # Control line 10k pull-ups (R1-R4 Teensy side +3V3 at Y=46.5, R5-R8 Cart side +5V at Y=26.5)
-    # Aligned directly with U2 control pins (nRD=30.75, nWR=31.25, nCS=32.25, nRESET=32.75)
+    # Control line 10k pull-ups (R1-R4 Teensy side +3V3 at Y=70.5, R5-R8 Cart side +5V at Y=45.25)
     ctrl_res = [
-        ("R1", "T_nRD",    "+3V3", 33.5, 46.5, 90.0),
-        ("R2", "T_nWR",    "+3V3", 35.7, 46.5, 90.0),
-        ("R3", "T_nCS",    "+3V3", 37.9, 46.5, 90.0),
-        ("R4", "T_nRESET", "+3V3", 40.1, 46.5, 90.0),
-        ("R5", "C_nRD",    "+5V",  30.5, 26.5, 270.0),
-        ("R6", "C_nWR",    "+5V",  32.5, 26.5, 270.0),
-        ("R7", "C_nCS",    "+5V",  34.5, 26.5, 270.0),
-        ("R8", "C_nRESET", "+5V",  36.5, 26.5, 270.0),
+        ("R1", "T_nRD",    "+3V3", 34.2, 70.5, 90.0),
+        ("R2", "T_nWR",    "+3V3", 36.4, 70.5, 90.0),
+        ("R3", "T_nCS",    "+3V3", 38.6, 70.5, 90.0),
+        ("R4", "T_nRESET", "+3V3", 40.8, 70.5, 90.0),
+        ("R5", "C_nRD",    "+5V",  30.5, 45.25, 270.0),
+        ("R6", "C_nWR",    "+5V",  32.5, 45.25, 270.0),
+        ("R7", "C_nCS",    "+5V",  34.5, 45.25, 270.0),
+        ("R8", "C_nRESET", "+5V",  36.5, 45.25, 270.0),
     ]
     for ref, sig, rail, rx, ry, rrot in ctrl_res:
         comps.append(
@@ -336,14 +337,14 @@ def build_components() -> List[Component]:
             )
         )
 
-    # Decoupling caps for U1, U2, J_CART (C6 THT placed at X=75.0 outside Front LCD outline X=10.27..69.73!)
+    # Decoupling caps for U1, U2 (inside Teensy belly) & J_CART (C6 THT at X=75.5, Y=13.0 outside LCD & Cart!)
     cart_caps = [
-        ("C1", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "+3V3", "GND", 65.5, 38.5),
-        ("C2", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "+5V", "GND", 65.5, 34.5),
-        ("C3", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "+3V3", "GND", 41.5, 38.5),
-        ("C4", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "+5V", "GND", 41.5, 34.5),
-        ("C5", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "+5V", "GND", 70.5, 26.5),
-        ("C6", "100uF", "Capacitor_THT:CP_Radial_D6.3mm_P2.50mm", "Custom:C_Pol", "", False, "+5V", "GND", 75.0, 31.0),
+        ("C1", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "+3V3", "GND", 66.5, 60.0),
+        ("C2", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "+5V", "GND", 66.5, 56.0),
+        ("C3", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "+3V3", "GND", 41.5, 60.0),
+        ("C4", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "+5V", "GND", 41.5, 56.0),
+        ("C5", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "+5V", "GND", 71.5, 45.25),
+        ("C6", "100uF", "Capacitor_THT:CP_Radial_D6.3mm_P2.50mm", "Custom:C_Pol", "", False, "+5V", "GND", 75.5, 13.0),
     ]
     for ref, val, fp, sym, lcsc, pcba, p1, p2, cx, cy in cart_caps:
         comps.append(
@@ -406,7 +407,7 @@ def build_components() -> List[Component]:
     )
 
     # LCD Backlight MOSFET + 4x 120R cathode ballast + gate resistors + RST RC + decoupling
-    # Grouped cleanly in the X=14..18.5 corridor immediately right of J_LCD pads (X=9.35)
+    # Neatly placed in the left corridor (X=9.5..12.8) completely outside J_CART (X>=15.0) & Teensy (X>=15.5)
     for i in range(1, 5):
         comps.append(
             Component(
@@ -417,9 +418,9 @@ def build_components() -> List[Component]:
                 lcsc="C22787",
                 pcba=True,
                 layer="B.Cu",
-                x=14.0,
-                y=36.5 + (i - 1) * 2.0,
-                rot=0.0,
+                x=12.5,
+                y=42.0 + (i - 1) * 3.0,
+                rot=90.0,
                 pins={"1": f"LCD_LEDK{i}", "2": "LCD_BL_DRAIN"},
                 block="LCD",
             )
@@ -433,30 +434,30 @@ def build_components() -> List[Component]:
             lcsc="C20917",
             pcba=True,
             layer="B.Cu",
-            x=18.5,
-            y=39.5,
+            x=9.5,
+            y=48.0,
             rot=0.0,
             pins={"1": "BL_PWM_G", "2": "GND", "3": "LCD_BL_DRAIN"},
             block="LCD",
         )
     )
     comps.append(
-        Component("R_BLG", "100R", "Resistor_SMD:R_0603_1608Metric", "Custom:R", "C22775", True, "B.Cu", 18.5, 43.5, 0.0, {"1": "BL_PWM", "2": "BL_PWM_G"}, "LCD")
+        Component("R_BLG", "100R", "Resistor_SMD:R_0603_1608Metric", "Custom:R", "C22775", True, "B.Cu", 9.5, 52.0, 0.0, {"1": "BL_PWM", "2": "BL_PWM_G"}, "LCD")
     )
     comps.append(
-        Component("R_BLPD", "100k", "Resistor_SMD:R_0603_1608Metric", "Custom:R", "C25803", True, "B.Cu", 14.0, 45.5, 0.0, {"1": "BL_PWM_G", "2": "GND"}, "LCD")
+        Component("R_BLPD", "100k", "Resistor_SMD:R_0603_1608Metric", "Custom:R", "C25803", True, "B.Cu", 10.5, 55.0, 0.0, {"1": "BL_PWM_G", "2": "GND"}, "LCD")
     )
     comps.append(
-        Component("R_LCDRST", "10k", "Resistor_SMD:R_0603_1608Metric", "Custom:R", "C25804", True, "B.Cu", 14.0, 32.0, 0.0, {"1": "+3V3", "2": "LCD_RST"}, "LCD")
+        Component("R_LCDRST", "10k", "Resistor_SMD:R_0603_1608Metric", "Custom:R", "C25804", True, "B.Cu", 12.5, 35.0, 90.0, {"1": "+3V3", "2": "LCD_RST"}, "LCD")
     )
     comps.append(
-        Component("C_LCDRST", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "B.Cu", 18.0, 32.0, 0.0, {"1": "LCD_RST", "2": "GND"}, "LCD")
+        Component("C_LCDRST", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "B.Cu", 12.5, 38.5, 90.0, {"1": "LCD_RST", "2": "GND"}, "LCD")
     )
     comps.append(
-        Component("C_LCD1", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "B.Cu", 14.0, 26.5, 0.0, {"1": "+3V3", "2": "GND"}, "LCD")
+        Component("C_LCD1", "100nF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C14663", True, "B.Cu", 12.5, 18.0, 90.0, {"1": "+3V3", "2": "GND"}, "LCD")
     )
     comps.append(
-        Component("C_LCD2", "10uF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C19702", True, "B.Cu", 14.0, 29.0, 0.0, {"1": "+3V3", "2": "GND"}, "LCD")
+        Component("C_LCD2", "10uF", "Capacitor_SMD:C_0603_1608Metric", "Custom:C", "C19702", True, "B.Cu", 12.5, 21.5, 90.0, {"1": "+3V3", "2": "GND"}, "LCD")
     )
 
     # ------------------------------------------------------------------
@@ -789,14 +790,14 @@ def build_components() -> List[Component]:
     # Diode orientation: Anode (pin 2) = IN line, Cathode (pin 1) = SW node -> SEL
     # ------------------------------------------------------------------
     btn_specs = [
-        ("SW1", "RIGHT", "BTN_SEL_DIR", "BTN_IN0", "D1", 27.5, 77.5, 16.0, 71.5),
-        ("SW2", "LEFT",  "BTN_SEL_DIR", "BTN_IN1", "D2", 12.5, 77.5, 20.5, 71.5),
-        ("SW3", "UP",    "BTN_SEL_DIR", "BTN_IN2", "D3", 20.0, 70.5, 25.0, 71.5),
-        ("SW4", "DOWN",  "BTN_SEL_DIR", "BTN_IN3", "D4", 20.0, 85.0, 29.5, 71.5),
-        ("SW5", "A",     "BTN_SEL_ACT", "BTN_IN0", "D5", 66.5, 72.5, 34.0, 71.5),
-        ("SW6", "B",     "BTN_SEL_ACT", "BTN_IN1", "D6", 54.5, 79.0, 38.5, 71.5),
-        ("SW7", "SEL",   "BTN_SEL_ACT", "BTN_IN2", "D7", 33.5, 89.5, 43.0, 71.5),
-        ("SW8", "START", "BTN_SEL_ACT", "BTN_IN3", "D8", 46.5, 89.5, 47.5, 71.5),
+        ("SW1", "RIGHT", "BTN_SEL_DIR", "BTN_IN0", "D1", 27.5, 77.5, 16.0, 74.5),
+        ("SW2", "LEFT",  "BTN_SEL_DIR", "BTN_IN1", "D2", 12.5, 77.5, 20.5, 74.5),
+        ("SW3", "UP",    "BTN_SEL_DIR", "BTN_IN2", "D3", 20.0, 70.5, 25.0, 74.5),
+        ("SW4", "DOWN",  "BTN_SEL_DIR", "BTN_IN3", "D4", 20.0, 85.0, 29.5, 74.5),
+        ("SW5", "A",     "BTN_SEL_ACT", "BTN_IN0", "D5", 66.5, 72.5, 34.0, 74.5),
+        ("SW6", "B",     "BTN_SEL_ACT", "BTN_IN1", "D6", 54.5, 79.0, 38.5, 74.5),
+        ("SW7", "SEL",   "BTN_SEL_ACT", "BTN_IN2", "D7", 33.5, 89.5, 43.0, 74.5),
+        ("SW8", "START", "BTN_SEL_ACT", "BTN_IN3", "D8", 46.5, 89.5, 47.5, 74.5),
     ]
     for sw_ref, label, sel_net, in_net, d_ref, sx, sy, dx, dy in btn_specs:
         mid_net = f"BTN_MID_{label}"
