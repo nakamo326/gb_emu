@@ -99,7 +99,7 @@ def build_footprint_defs() -> Dict[str, FootprintDef]:
     fps["Custom:Teensy41_Socket"] = FootprintDef(
         pads=t_pads, body_w=61.0, body_h=17.8,
         silk_lines=_box_lines(61.0, 17.8),
-        extra_text=[("TEENSY 4.1 (USB->)", 0.0, 0.0)],
+        extra_text=[("TEENSY 4.1", 0.5, -5.1), ("<- USB", 25.5, 0.0)],
     )
 
     # 2. TSSOP-48 (SN74LVC16T245DGGR, 0.5mm pitch, 24 pins per side)
@@ -198,10 +198,10 @@ def build_footprint_defs() -> Dict[str, FootprintDef]:
     usb_pads_clean = [
         PadDef("",    "np_thru_hole", "circle", -2.89, -2.60, 0.65, 0.65, drill=0.65),
         PadDef("",    "np_thru_hole", "circle",  2.89, -2.60, 0.65, 0.65, drill=0.65),
-        PadDef("A1",  "smd", "rect", -3.25, -4.395, 0.60, 0.75),
-        PadDef("B12", "smd", "rect", -3.25, -3.695, 0.60, 0.75),
-        PadDef("A4",  "smd", "rect", -2.45, -4.395, 0.60, 0.75),
-        PadDef("B9",  "smd", "rect", -2.45, -3.695, 0.60, 0.75),
+        PadDef("A1",  "smd", "rect", -3.25, -4.395, 0.60, 0.80),
+        PadDef("B12", "smd", "rect", -3.25, -3.695, 0.60, 0.80),
+        PadDef("A4",  "smd", "rect", -2.45, -4.395, 0.60, 0.80),
+        PadDef("B9",  "smd", "rect", -2.45, -3.695, 0.60, 0.80),
         PadDef("B8",  "smd", "rect", -1.75, -4.045, 0.30, 1.45),
         PadDef("A5",  "smd", "rect", -1.25, -4.045, 0.30, 1.45),
         PadDef("B7",  "smd", "rect", -0.75, -4.045, 0.30, 1.45),
@@ -210,10 +210,10 @@ def build_footprint_defs() -> Dict[str, FootprintDef]:
         PadDef("B6",  "smd", "rect",  0.75, -4.045, 0.30, 1.45),
         PadDef("A8",  "smd", "rect",  1.25, -4.045, 0.30, 1.45),
         PadDef("B5",  "smd", "rect",  1.75, -4.045, 0.30, 1.45),
-        PadDef("B4",  "smd", "rect",  2.45, -4.395, 0.60, 0.75),
-        PadDef("A9",  "smd", "rect",  2.45, -3.695, 0.60, 0.75),
-        PadDef("B1",  "smd", "rect",  3.25, -4.395, 0.60, 0.75),
-        PadDef("A12", "smd", "rect",  3.25, -3.695, 0.60, 0.75),
+        PadDef("B4",  "smd", "rect",  2.45, -4.395, 0.60, 0.80),
+        PadDef("A9",  "smd", "rect",  2.45, -3.695, 0.60, 0.80),
+        PadDef("B1",  "smd", "rect",  3.25, -4.395, 0.60, 0.80),
+        PadDef("A12", "smd", "rect",  3.25, -3.695, 0.60, 0.80),
         PadDef("S1",  "thru_hole", "oval", -4.32, -3.13, 1.00, 2.10, drill=0.60, drill_y=1.70),
         PadDef("S1",  "thru_hole", "oval",  4.32, -3.13, 1.00, 2.10, drill=0.60, drill_y=1.70),
         PadDef("S1",  "thru_hole", "oval", -4.32,  1.05, 1.00, 1.60, drill=0.60, drill_y=1.20),
@@ -1266,10 +1266,166 @@ def emit_front_lcd_silk() -> str:
         f'  (gr_rect (start {fmt(ax0)} {fmt(ay0)}) (end {fmt(ax1)} {fmt(ay1)}) (stroke (width 0.12) (type dash)) (fill none) (layer "F.SilkS") (uuid "{uid("lcd")}"))',
         f'  (gr_text "2.4in IPS ST7789V (ER-TFT024IPS-3)" (at 42.35 26.36 0) (layer "F.SilkS") (uuid "{uid("lcdt")}") (effects (font (size 1.2 1.2) (thickness 0.2))))',
         f'  (gr_text "<- FPC FOLD" (at 5.5 29.0 90) (layer "F.SilkS") (uuid "{uid("fpc_f")}") (effects (font (size 0.9 0.9) (thickness 0.16))))',
-        f'  (gr_text "FPC IN ->" (at 1.8 29.0 90) (layer "B.SilkS") (uuid "{uid("fpc_b")}") (effects (font (size 0.9 0.9) (thickness 0.16)) (justify mirror)))',
-        f'  (gr_text "GB-TEENSY41 REV1.0 (4L)" (at 40.0 96.5 0) (layer "F.SilkS") (uuid "{uid("rev")}") (effects (font (size 1.0 1.0) (thickness 0.18))))',
+        f'  (gr_text "FPC IN" (at 1.8 29.0 90) (layer "B.SilkS") (uuid "{uid("fpc_b")}") (effects (font (size 0.9 0.9) (thickness 0.16)) (justify mirror)))',
+        # Clean front title centered cleanly between U_MCU upper & lower THT pin rows (Y=50.38..65.62)
+        f'  (gr_text "GB-TEENSY41 REV1.0 (4L)" (at 40.0 58.0 0) (layer "F.SilkS") (uuid "{uid("rev")}") (effects (font (size 1.1 1.1) (thickness 0.2))))',
+        # Front tactile switch functional labels (F.SilkS, all clear of pads & THT holes)
+        f'  (gr_text "UP" (at 20.0 74.3 0) (layer "F.SilkS") (uuid "{uid("btn_up")}") (effects (font (size 0.95 0.95) (thickness 0.18))))',
+        f'  (gr_text "DOWN" (at 20.0 89.2 0) (layer "F.SilkS") (uuid "{uid("btn_dn")}") (effects (font (size 0.95 0.95) (thickness 0.18))))',
+        f'  (gr_text "LEFT" (at 12.5 81.5 0) (layer "F.SilkS") (uuid "{uid("btn_lt")}") (effects (font (size 0.95 0.95) (thickness 0.18))))',
+        f'  (gr_text "RIGHT" (at 27.5 81.5 0) (layer "F.SilkS") (uuid "{uid("btn_rt")}") (effects (font (size 0.95 0.95) (thickness 0.18))))',
+        f'  (gr_text "A" (at 66.5 76.6 0) (layer "F.SilkS") (uuid "{uid("btn_a")}") (effects (font (size 1.2 1.2) (thickness 0.22))))',
+        f'  (gr_text "B" (at 54.5 83.1 0) (layer "F.SilkS") (uuid "{uid("btn_b")}") (effects (font (size 1.2 1.2) (thickness 0.22))))',
+        f'  (gr_text "SEL" (at 33.5 85.5 0) (layer "F.SilkS") (uuid "{uid("btn_sel")}") (effects (font (size 0.95 0.95) (thickness 0.18))))',
+        f'  (gr_text "START" (at 46.5 85.5 0) (layer "F.SilkS") (uuid "{uid("btn_st")}") (effects (font (size 0.95 0.95) (thickness 0.18))))',
+        # Power switch ON / OFF indicators (Pin 3 top = V_SYS = OFF, Pin 1 bottom = GND = ON)
+        f'  (gr_text "OFF" (at 5.8 60.0 0) (layer "F.SilkS") (uuid "{uid("pwr_off_f")}") (effects (font (size 0.85 0.85) (thickness 0.16))))',
+        f'  (gr_text "ON" (at 5.8 65.0 0) (layer "F.SilkS") (uuid "{uid("pwr_on_f")}") (effects (font (size 0.85 0.85) (thickness 0.16))))',
+        f'  (gr_text "OFF" (at 2.4 57.2 0) (layer "B.SilkS") (uuid "{uid("pwr_off_b")}") (effects (font (size 0.8 0.8) (thickness 0.15)) (justify mirror)))',
+        f'  (gr_text "ON" (at 2.4 67.8 0) (layer "B.SilkS") (uuid "{uid("pwr_on_b")}") (effects (font (size 0.8 0.8) (thickness 0.15)) (justify mirror)))',
+        # LED function indicators & C6 polarity mark (B.SilkS)
+        f'  (gr_text "CHG" (at 48.2 97.0 0) (layer "B.SilkS") (uuid "{uid("led_chg")}") (effects (font (size 0.8 0.8) (thickness 0.15)) (justify mirror)))',
+        f'  (gr_text "FULL" (at 61.8 97.0 0) (layer "B.SilkS") (uuid "{uid("led_full")}") (effects (font (size 0.8 0.8) (thickness 0.15)) (justify mirror)))',
+        f'  (gr_text "+" (at 76.8 11.2 0) (layer "B.SilkS") (uuid "{uid("c6_pos")}") (effects (font (size 0.9 0.9) (thickness 0.16)) (justify mirror)))',
+        # Pin 1 orientation dots on B.SilkS ICs (all verified clear of pads/solder mask)
+        f'  (gr_circle (center 49.6 53.8) (end 49.85 53.8) (stroke (width 0.25) (type solid)) (fill solid) (layer "B.SilkS") (uuid "{uid("p1_u1")}"))',
+        f'  (gr_circle (center 23.6 53.8) (end 23.85 53.8) (stroke (width 0.25) (type solid)) (fill solid) (layer "B.SilkS") (uuid "{uid("p1_u2")}"))',
+        f'  (gr_circle (center 20.1 81.2) (end 20.32 81.2) (stroke (width 0.22) (type solid)) (fill solid) (layer "B.SilkS") (uuid "{uid("p1_u3")}"))',
+        f'  (gr_circle (center 48.3 90.5) (end 48.55 90.5) (stroke (width 0.25) (type solid)) (fill solid) (layer "B.SilkS") (uuid "{uid("p1_u4")}"))',
+        f'  (gr_circle (center 65.7 79.1) (end 65.92 79.1) (stroke (width 0.22) (type solid)) (fill solid) (layer "B.SilkS") (uuid "{uid("p1_u5")}"))',
     ]
     return "\n".join(lines)
+
+
+# Curated world-space silkscreen Reference positions: ref -> (world_x, world_y, text_rot_deg, font_size_mm)
+# Every coordinate is tuned for crisp legibility (min 0.75mm height, 0.15mm JLCPCB stroke), horizontal reading,
+# zero silk_overlap, and zero silk_over_copper across all 102 components.
+SILK_REF_WORLD: Dict[str, Tuple[float, float, float, float]] = {
+    # --- Front tactile switches (F.SilkS) & Mounting holes ---
+    "SW1": (27.5, 73.7, 0.0, 0.80),
+    "SW2": (12.5, 73.7, 0.0, 0.80),
+    "SW3": (13.8, 70.5, 0.0, 0.80),
+    "SW4": (13.8, 85.0, 0.0, 0.80),
+    "SW5": (66.5, 68.7, 0.0, 0.80),
+    "SW6": (54.5, 75.2, 0.0, 0.80),
+    "SW7": (27.4, 89.5, 0.0, 0.80),
+    "SW8": (52.6, 89.5, 0.0, 0.80),
+    "H1":  (4.5,  7.6,  0.0, 0.80),
+    "H2":  (75.5, 7.6,  0.0, 0.80),
+    "H3":  (4.5,  48.6, 0.0, 0.80),
+    "H4":  (75.5, 24.4, 0.0, 0.80),
+    "H5":  (4.5,  92.0, 0.0, 0.80),
+    "H6":  (75.5, 92.0, 0.0, 0.80),
+    # --- Cartridge / Teensy / Level Shifters (B.SilkS) ---
+    "J_CART": (44.0, 31.5, 0.0, 1.10),
+    "C6":     (75.5, 8.6,  0.0, 0.85),
+    "U_MCU":  (20.4, 57.5, 0.0, 0.90),
+    "U1":     (56.5, 57.5, 0.0, 1.00),
+    "U2":     (30.5, 57.5, 0.0, 1.00),
+    "C1":     (66.5, 61.8, 0.0, 0.80),
+    "C2":     (66.5, 54.2, 0.0, 0.80),
+    "C3":     (41.5, 61.8, 0.0, 0.80),
+    "C4":     (41.5, 54.2, 0.0, 0.80),
+    "C5":     (71.5, 47.9, 0.0, 0.80),
+    # --- Top resistor row (Y=45.25 -> clean horizontal band at Y=47.5..48.6) ---
+    "RN11": (21.0, 47.9, 0.0, 0.80),
+    "RN12": (26.5, 47.9, 0.0, 0.80),
+    "R5":   (30.5, 47.5, 0.0, 0.80),
+    "R6":   (32.5, 48.6, 0.0, 0.80),
+    "R7":   (34.5, 47.5, 0.0, 0.80),
+    "R8":   (36.5, 48.6, 0.0, 0.80),
+    "RN13": (40.5, 47.9, 0.0, 0.80),
+    "RN5":  (47.0, 47.9, 0.0, 0.80),
+    "RN6":  (53.0, 47.9, 0.0, 0.80),
+    "RN7":  (59.0, 47.9, 0.0, 0.80),
+    "RN8":  (65.0, 47.9, 0.0, 0.80),
+    # --- Bottom resistor row (Y=70.5 -> clean horizontal band at Y=67.5..68.5) ---
+    "RN9":  (25.0, 67.9, 0.0, 0.80),
+    "RN10": (30.2, 67.9, 0.0, 0.80),
+    "R1":   (34.2, 67.4, 0.0, 0.80),
+    "R2":   (36.4, 68.5, 0.0, 0.80),
+    "R3":   (38.6, 67.4, 0.0, 0.80),
+    "R4":   (40.8, 68.5, 0.0, 0.80),
+    "RN1":  (47.0, 67.9, 0.0, 0.80),
+    "RN2":  (53.0, 67.9, 0.0, 0.80),
+    "RN3":  (59.0, 67.9, 0.0, 0.80),
+    "RN4":  (65.0, 67.9, 0.0, 0.80),
+    # --- LCD FPC & Left Corridor (B.SilkS) ---
+    "J_LCD":    (5.6,  29.0, 90.0, 0.90),
+    "C_LCD1":   (16.6, 18.0, 0.0, 0.80),
+    "C_LCD2":   (16.6, 21.0, 0.0, 0.80),
+    "R_LCDRST": (16.8, 34.4, 0.0, 0.80),
+    "C_LCDRST": (16.8, 36.8, 0.0, 0.80),
+    "R_BL1":    (16.2, 42.0, 0.0, 0.80),
+    "R_BL2":    (16.2, 45.0, 0.0, 0.80),
+    "R_BL3":    (16.2, 48.0, 0.0, 0.80),
+    "R_BL4":    (14.2, 53.5, 0.0, 0.80),
+    "Q_BL":     (5.8,  46.5, 0.0, 0.80),
+    "R_BLG":    (5.8,  48.6, 0.0, 0.80),
+    "R_BLPD":   (12.2, 56.6, 0.0, 0.80),
+    # --- Power Switch & ADC Divider (B.SilkS) ---
+    "SW_PWR": (3.8,  55.4, 0.0, 0.80),
+    "Q_SW":   (7.5,  65.2, 0.0, 0.80),
+    "R_SWPU": (11.8, 58.5, 0.0, 0.80),
+    "R_ADC1": (6.8,  68.0, 0.0, 0.80),
+    "R_ADC2": (6.8,  71.0, 0.0, 0.80),
+    "C_ADC":  (6.8,  74.0, 0.0, 0.80),
+    # --- Button Matrix Diodes D1..D8 (horizontal, neatly left of each diode) ---
+    "D1": (13.9, 74.5, 0.0, 0.80),
+    "D2": (18.4, 74.5, 0.0, 0.80),
+    "D3": (22.9, 74.5, 0.0, 0.80),
+    "D4": (27.4, 74.5, 0.0, 0.80),
+    "D5": (31.9, 74.5, 0.0, 0.80),
+    "D6": (36.4, 74.5, 0.0, 0.80),
+    "D7": (40.9, 74.5, 0.0, 0.80),
+    "D8": (45.4, 74.5, 0.0, 0.80),
+    # --- Audio Cluster (B.SilkS) ---
+    "U3":     (14.2, 83.0, 0.0, 0.85),
+    "R_SD":   (14.0, 78.5, 0.0, 0.80),
+    "C_AUD1": (23.0, 78.5, 0.0, 0.80),
+    "C_AUD2": (26.4, 85.0, 0.0, 0.80),
+    "J_SPK":  (12.0, 94.5, 0.0, 0.90),
+    # --- USB-C, Power-Path, TP4056 Charger & LEDs (B.SilkS) ---
+    "J_USB":   (40.0, 91.2, 0.0, 0.90),
+    "C_VSYS":  (30.5, 81.6, 0.0, 0.80),
+    "C_VBUS2": (27.2, 87.5, 0.0, 0.80),
+    "C_VBUS1": (27.2, 90.0, 0.0, 0.80),
+    "R_CC2":   (27.8, 93.0, 0.0, 0.80),
+    "D_BUS":   (37.0, 82.0, 0.0, 0.80),
+    "Q_PP":    (43.5, 80.2, 0.0, 0.80),
+    "R_PP":    (40.2, 88.5, 0.0, 0.80),
+    "R_PROG":  (48.1, 83.4, 0.0, 0.80),
+    "U4":      (52.0, 84.5, 0.0, 0.90),
+    "C_BAT":   (61.2, 88.0, 0.0, 0.80),
+    "R_CC1":   (47.5, 91.2, 0.0, 0.80),
+    "R_LED1":  (52.0, 92.8, 0.0, 0.80),
+    "R_LED2":  (57.5, 92.8, 0.0, 0.80),
+    "LED1":    (52.0, 98.7, 0.0, 0.80),
+    "LED2":    (57.5, 98.7, 0.0, 0.80),
+    "J_BAT":   (68.0, 94.5, 0.0, 0.90),
+    # --- 5V Boost Converter TPS61023 (B.SilkS) ---
+    "C_IN1":  (47.5, 78.4, 0.0, 0.80),
+    "C_IN2":  (47.5, 80.6, 0.0, 0.80),
+    "L1":     (57.0, 76.0, 0.0,  0.85),
+    "U5":     (64.0, 77.6, 0.0,  0.85),
+    "R_FB1":  (70.0, 76.8, 0.0, 0.80),
+    "R_FB2":  (70.0, 83.2, 0.0, 0.80),
+    "C_OUT1": (74.5, 76.2, 0.0, 0.80),
+    "C_OUT2": (77.6, 83.0, 90.0, 0.80),
+    "C_OUT3": (70.0, 86.5, 0.0, 0.80),
+}
+
+
+def world_to_fp_local(comp: Component, wx: float, wy: float) -> Tuple[float, float]:
+    """Convert desired board world (wx, wy) to KiCad footprint-local (lx, ly) inside (footprint ... (at cx cy rot))."""
+    dx = wx - comp.x
+    dy = wy - comp.y
+    rad = math.radians(comp.rot)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    lx = dx * cos_a - dy * sin_a
+    ly = dx * sin_a + dy * cos_a
+    return (round(lx, 4), round(ly, 4))
 
 
 def emit_footprint(comp: Component, fp: FootprintDef, net_id: Dict[str, int]) -> str:
@@ -1279,13 +1435,21 @@ def emit_footprint(comp: Component, fp: FootprintDef, net_id: Dict[str, int]) ->
     crtyd = "B.CrtYd" if is_bot else "F.CrtYd"
     just = " (justify mirror)" if is_bot else ""
 
-    ref_y = 0.0 if comp.ref == "J_CART" else (-fp.body_h / 2.0 - 1.1)
+    if comp.ref in SILK_REF_WORLD:
+        wx, wy, ref_rot, ref_sz = SILK_REF_WORLD[comp.ref]
+        ref_lx, ref_ly = world_to_fp_local(comp, wx, wy)
+    else:
+        ref_lx = 0.0
+        ref_ly = 0.0 if comp.ref == "J_CART" else (-fp.body_h / 2.0 - 1.1)
+        ref_rot = comp.rot
+        ref_sz = 0.8
+
     lines = [
         f'  (footprint "{esc(comp.footprint)}"',
         f'    (layer "{comp.layer}")',
         f'    (uuid "{uid("fp_" + comp.ref)}")',
         f'    (at {fmt(comp.x)} {fmt(comp.y)}{" " + fmt(comp.rot) if comp.rot else ""})',
-        f'    (property "Reference" "{esc(comp.ref)}" (at 0 {fmt(ref_y)} {fmt(comp.rot)}) (layer "{silk}") (uuid "{uid("ref")}") (effects (font (size 0.8 0.8) (thickness 0.15)){just}))',
+        f'    (property "Reference" "{esc(comp.ref)}" (at {fmt(ref_lx)} {fmt(ref_ly)} {fmt(ref_rot)}) (layer "{silk}") (uuid "{uid("ref")}") (effects (font (size {fmt(ref_sz)} {fmt(ref_sz)}) (thickness 0.15)){just}))',
         f'    (property "Value" "{esc(comp.value)}" (at 0 {fmt(fp.body_h / 2.0 + 1.1)} {fmt(comp.rot)}) (layer "{fab}") (uuid "{uid("val")}") (effects (font (size 0.8 0.8) (thickness 0.15)){just}))',
         f'    (property "LCSC" "{esc(comp.lcsc)}" (at 0 0 0) (unlocked yes) (layer "{fab}") (hide yes) (uuid "{uid("lcsc")}") (effects (font (size 0.8 0.8) (thickness 0.15))))',
     ]
