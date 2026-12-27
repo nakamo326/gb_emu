@@ -1582,7 +1582,20 @@ def export_jlcpcb_bom_cpl(comps: List[Component]):
         w = csv.writer(f)
         w.writerow(["Comment", "Designator", "Footprint", "LCSC Part #"])
         for (val, fp, lcsc), refs in sorted(groups.items(), key=lambda kv: kv[1][0]):
-            w.writerow([val, ",".join(sorted(refs)), fp.split(":")[-1], lcsc])
+            # JLCPCB flags a safety warning ("There may be multiple types of parts...") when a
+            # single BOM row mixes different designator prefixes (e.g. C1 + C_AUD1 or R1 + R_FB2)
+            # or non-numeric suffixes. Group strictly by prefix so every row auto-selects cleanly
+            # with zero warnings (JLCPCB merges identical LCSC Part #s automatically with no extra fee).
+            by_prefix: Dict[str, List[str]] = {}
+            for r in sorted(refs):
+                if r[-1].isdigit():
+                    pfx = r.rstrip("0123456789")
+                else:
+                    pfx = f"__single_{r}"
+                by_prefix.setdefault(pfx, []).append(r)
+            fp_short = fp.split(":")[-1]
+            for _, sub_refs in sorted(by_prefix.items(), key=lambda kv: kv[1][0]):
+                w.writerow([val, ",".join(sub_refs), fp_short, lcsc])
 
     # 2. JLCPCB CPL (Pick & Place) — Mid Y uses KiCad Gerber/POS coordinate sign (-c.y) to match Gerbers 1:1!
     with open(prod_dir / "cpl_jlcpcb.csv", "w", newline="", encoding="utf-8") as f:

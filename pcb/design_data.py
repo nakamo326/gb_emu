@@ -610,7 +610,7 @@ def build_components() -> List[Component]:
         Component("LED1", "RED_CHG", "LED_SMD:LED_0603_1608Metric", "Custom:LED", "C2286", True, "B.Cu", 52.0, 97.0, 0.0, {"1": "LED_CHG_K", "2": "LED_CHG_A"}, "POWER")
     )
     comps.append(
-        Component("LED2", "GRN_FULL", "LED_SMD:LED_0603_1608Metric", "Custom:LED", "C72043", True, "B.Cu", 57.5, 97.0, 0.0, {"1": "LED_FULL_K", "2": "LED_FULL_A"}, "POWER")
+        Component("LED2", "GRN_FULL", "LED_SMD:LED_0603_1608Metric", "Custom:LED", "C12624", True, "B.Cu", 57.5, 97.0, 0.0, {"1": "LED_FULL_K", "2": "LED_FULL_A"}, "POWER")
     )
 
     # Battery Connector (JST-PH 2pin, Pin 1 = VBAT +, Pin 2 = GND -)
@@ -657,7 +657,7 @@ def build_components() -> List[Component]:
             value="SS34",
             footprint="Diode_SMD:D_SMA",
             symbol="Custom:D_Schottky",
-            lcsc="C142458",
+            lcsc="C8678",
             pcba=True,
             layer="B.Cu",
             x=37.0,
@@ -762,7 +762,7 @@ def build_components() -> List[Component]:
         )
     )
     comps.append(
-        Component("R_FB1", "75k", "Resistor_SMD:R_0603_1608Metric", "Custom:R", "C23244", True, "B.Cu", 70.0, 78.5, 0.0, {"1": "+5V", "2": "TPS_FB"}, "POWER")
+        Component("R_FB1", "75k", "Resistor_SMD:R_0603_1608Metric", "Custom:R", "C23242", True, "B.Cu", 70.0, 78.5, 0.0, {"1": "+5V", "2": "TPS_FB"}, "POWER")
     )
     comps.append(
         Component("R_FB2", "10k", "Resistor_SMD:R_0603_1608Metric", "Custom:R", "C25804", True, "B.Cu", 70.0, 81.5, 0.0, {"1": "TPS_FB", "2": "GND"}, "POWER")
