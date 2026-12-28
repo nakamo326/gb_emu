@@ -66,6 +66,11 @@ pub trait CartridgeBus {
     fn read_rom(&self, addr: u16) -> u8 {
         self.read(addr)
     }
+    /// 先行アドレス発行（プリフェッチ）中であれば `/RD` を解除してアイドル状態へ戻す。
+    /// フレーム完了（VSync）・HALT 待機・APU フラッシュ（WFI 発生箇所）前に呼ばれ、
+    /// 実カートのアイドル時消費電力削減と DWT カウンタのラップ防止を保証する。
+    #[inline(always)]
+    fn cancel_prefetch(&self) {}
     fn write(&mut self, addr: u16, val: u8);
 }
 

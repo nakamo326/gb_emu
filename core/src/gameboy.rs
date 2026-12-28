@@ -164,6 +164,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             }
         }
         if *pending_apu >= 1024 {
+            // AudioSink::push が WFI スリープに入りうるため、実カートの先行 /RD=L を解除する。
+            self.mmu.cancel_cart_prefetch();
             self.mmu.apu.advance(*pending_apu, &mut self.audio);
             *pending_apu = 0;
         }
@@ -175,6 +177,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     #[cold]
     #[inline(never)]
     fn finish_vsync(&mut self, pending_apu: &mut u32) -> bool {
+        self.mmu.cancel_cart_prefetch();
         if *pending_apu > 0 {
             self.mmu.apu.advance(*pending_apu, &mut self.audio);
             *pending_apu = 0;
@@ -287,6 +290,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
 
             // 1. HALT 中かつ割り込み未発生: 次の PPU/Timer イベントまで丸ごとスキップ
             if self.cpu.is_halted() && self.cpu.is_done() && pending == 0 {
+                self.mmu.cancel_cart_prefetch();
                 let skip = self.cycles_to_next_event(ds).min(2048).max(1);
                 let (frame_ready, quit) = self.advance_timer_ppu(skip, ds, &mut pending_apu);
                 if frame_ready || quit {
@@ -886,5 +890,198 @@ mod tests {
                 assert_eq!(gb_fast.audio.samples, gb_ref.audio.samples);
             }
         }
+    }
+
+    #[test]
+    fn pipelined_prefetch_cart_matches_step_and_handles_bank_switch() {
+        use core::cell::Cell;
+
+        struct BankCart {
+            rom: Vec<u8>,
+            ram: Vec<u8>,
+            bank: u8,
+        }
+        impl BankCart {
+            fn raw_rom(&self, addr: u16) -> u8 {
+                if addr < 0x4000 {
+                    self.rom[addr as usize]
+                } else {
+                    let off = (self.bank as usize) * 0x4000 + (addr as usize - 0x4000);
+                    self.rom[off % self.rom.len()]
+                }
+            }
+        }
+        impl CartridgeBus for BankCart {
+            fn read(&self, addr: u16) -> u8 {
+                if addr < 0x8000 {
+                    self.raw_rom(addr)
+                } else if (0xA000..=0xBFFF).contains(&addr) {
+                    self.ram[(addr - 0xA000) as usize]
+                } else {
+                    0xFF
+                }
+            }
+            fn write(&mut self, addr: u16, val: u8) {
+                if (0x2000..=0x3FFF).contains(&addr) {
+                    let b = val & 0x1F;
+                    self.bank = if b == 0 { 1 } else { b };
+                } else if (0xA000..=0xBFFF).contains(&addr) {
+                    self.ram[(addr - 0xA000) as usize] = val;
+                }
+            }
+        }
+
+        /// Teensy `GpioCart` の 1 バイト先行アドレス発行パイプラインを忠実に模擬するモック。
+        /// バンク切替や SRAM 書込前に `/RD=L` を解除しなければ旧バンクのラッチ値が返って失敗する。
+        struct PipelinedBankCart {
+            inner: BankCart,
+            prefetch_addr: Cell<Option<u16>>,
+            latched_val: Cell<u8>,
+            rd_low: Cell<bool>,
+            hits: Cell<u32>,
+            misses: Cell<u32>,
+            cancels: Cell<u32>,
+        }
+        impl PipelinedBankCart {
+            fn new(rom: Vec<u8>) -> Self {
+                Self {
+                    inner: BankCart {
+                        rom,
+                        ram: vec![0xA5; 0x2000],
+                        bank: 1,
+                    },
+                    prefetch_addr: Cell::new(None),
+                    latched_val: Cell::new(0),
+                    rd_low: Cell::new(false),
+                    hits: Cell::new(0),
+                    misses: Cell::new(0),
+                    cancels: Cell::new(0),
+                }
+            }
+            fn disarm(&self) {
+                self.prefetch_addr.set(None);
+                self.rd_low.set(false);
+            }
+            fn issue(&self, addr: u16) {
+                assert!(addr < 0x8000, "must never prefetch outside ROM: {addr:#06x}");
+                self.prefetch_addr.set(Some(addr));
+                self.latched_val.set(self.inner.raw_rom(addr));
+                self.rd_low.set(true);
+            }
+        }
+        impl CartridgeBus for PipelinedBankCart {
+            fn read_rom(&self, addr: u16) -> u8 {
+                let val = if self.prefetch_addr.get() == Some(addr) {
+                    self.hits.set(self.hits.get() + 1);
+                    self.latched_val.get()
+                } else {
+                    self.misses.set(self.misses.get() + 1);
+                    self.disarm();
+                    self.inner.raw_rom(addr)
+                };
+                let next = addr.wrapping_add(1);
+                if next < 0x8000 {
+                    self.issue(next);
+                } else {
+                    self.disarm();
+                }
+                val
+            }
+            fn read(&self, addr: u16) -> u8 {
+                if addr < 0x8000 {
+                    return self.read_rom(addr);
+                }
+                self.disarm();
+                self.inner.read(addr)
+            }
+            fn cancel_prefetch(&self) {
+                self.cancels.set(self.cancels.get() + 1);
+                self.disarm();
+            }
+            fn write(&mut self, addr: u16, val: u8) {
+                // 書き込み時は必ず /RD=H へ戻し先行発行を無効化してから実行
+                self.disarm();
+                assert!(!self.rd_low.get());
+                self.inner.write(addr, val);
+            }
+        }
+
+        let mut rom = vec![0x00u8; 0x1_0000]; // 64KB = 4 バンク
+        // Bank 1 / Bank 2 / Bank 3 に異なるテストデータと 0x7FFF 境界データ
+        rom[0x4000] = 0x11;
+        rom[0x4001] = 0x22;
+        rom[0x7FFF] = 0x71;
+        rom[0x8000] = 0x33; // Bank 2 @ 0x4000
+        rom[0x8001] = 0x44; // Bank 2 @ 0x4001
+        rom[0xBFFF] = 0x72; // Bank 2 @ 0x7FFF
+
+        // VBlank ISR: HRAM[0x80]++
+        rom[0x0040..0x0048].copy_from_slice(&[0xF5, 0xF0, 0x80, 0x3C, 0xE0, 0x80, 0xF1, 0xD9]);
+        rom[0x0100..0x0103].copy_from_slice(&[0xC3, 0x50, 0x01]);
+
+        let mut p = 0x0150usize;
+        fn emit(rom: &mut [u8], p: &mut usize, bytes: &[u8]) {
+            rom[*p..*p + bytes.len()].copy_from_slice(bytes);
+            *p += bytes.len();
+        }
+        emit(&mut rom, &mut p, &[0x31, 0x00, 0xD0]); // LD SP, $D000
+        emit(&mut rom, &mut p, &[0x3E, 0x01, 0xE0, 0xFF, 0xFB]); // IE=VBlank, EI
+        let loop_addr = p;
+        // 1. Bank 1 選択 -> 0x4000 読出（直後に 0x4001 が Bank 1 でプリフェッチされる）
+        emit(&mut rom, &mut p, &[0x3E, 0x01, 0xEA, 0x00, 0x20]); // LD ($2000), 1
+        emit(&mut rom, &mut p, &[0x21, 0x00, 0x40, 0x2A]);       // LD HL,$4000; LD A,(HL+)
+        emit(&mut rom, &mut p, &[0xE0, 0x82]);                   // LDH ($82), A (=0x11)
+        // 2. 直後に Bank 2 へ切替 -> 0x4001 読出（プリフェッチ無効化されていれば 0x44 が返る）
+        emit(&mut rom, &mut p, &[0x3E, 0x02, 0xEA, 0x00, 0x20]); // LD ($2000), 2
+        emit(&mut rom, &mut p, &[0x7E, 0xE0, 0x83]);             // LD A,(HL); LDH ($83), A (=0x44)
+        // 3. 0x7FFF 境界読出（0x8000 をプリフェッチしないこと）
+        emit(&mut rom, &mut p, &[0xFA, 0xFF, 0x7F, 0xE0, 0x84]); // LD A,($7FFF); LDH ($84), A (=0x72)
+        // 4. 外部 RAM (0xA000) 書込・読出
+        emit(&mut rom, &mut p, &[0x3E, 0x5C, 0xEA, 0x00, 0xA0]); // LD ($A000), 0x5C
+        emit(&mut rom, &mut p, &[0xFA, 0x00, 0xA0, 0xE0, 0x85]); // LD A,($A000); LDH ($85), A
+        // 5. HALT で VBlank 待ち
+        emit(&mut rom, &mut p, &[0x76]);
+        let rel = (loop_addr as isize - (p as isize + 2)) as u8;
+        emit(&mut rom, &mut p, &[0x18, rel]);
+
+        let mut gb_ref = GameBoy::new(
+            Mmu::new(
+                Bootrom::disabled(),
+                BankCart {
+                    rom: rom.clone(),
+                    ram: vec![0xA5; 0x2000],
+                    bank: 1,
+                },
+            ),
+            CaptureDisplay { frames: Vec::new() },
+            CaptureAudio { samples: Vec::new() },
+            NullInput,
+        );
+        let mut gb_pipe = GameBoy::new(
+            Mmu::new(Bootrom::disabled(), PipelinedBankCart::new(rom)),
+            CaptureDisplay { frames: Vec::new() },
+            CaptureAudio { samples: Vec::new() },
+            NullInput,
+        );
+
+        for _ in 0..3 {
+            while !gb_ref.step().frame_ready {}
+            assert!(gb_pipe.run_frame().frame_ready);
+            // フレーム完了後は /RD=H（アイドル）に戻っていること
+            assert!(!gb_pipe.mmu().cart.rd_low.get());
+            assert_eq!(gb_pipe.debug_cpu(), gb_ref.debug_cpu());
+            assert_eq!(gb_pipe.debug_regs(), gb_ref.debug_regs());
+            for addr in 0xFF80..=0xFF85 {
+                assert_eq!(gb_pipe.mmu().read(addr), gb_ref.mmu().read(addr));
+            }
+        }
+        assert_eq!(gb_pipe.mmu().read(0xFF82), 0x11);
+        assert_eq!(gb_pipe.mmu().read(0xFF83), 0x44);
+        assert_eq!(gb_pipe.mmu().read(0xFF84), 0x72);
+        assert_eq!(gb_pipe.mmu().read(0xFF85), 0x5C);
+        assert!(gb_pipe.mmu().cart.hits.get() > gb_pipe.mmu().cart.misses.get());
+        assert!(gb_pipe.mmu().cart.cancels.get() > 0);
+        assert_eq!(gb_pipe.display.frames, gb_ref.display.frames);
+        assert_eq!(gb_pipe.audio.samples, gb_ref.audio.samples);
     }
 }
