@@ -18,12 +18,12 @@
 
 | # | 項目 | 対象 | 期待効果 | 検証方法 | 状態 |
 |---|---|---|---|---|---|
-| 1 | PPU `bg_pixel_buffer` のスキャンライン化（23KB → 160B） | `core/src/ppu.rs` | `GameBoy` 構造体・DTCM スタック消費を約 22.9KB 削減、描画時の D-cache 局所性向上 | DMG/CGB BG・Window・Sprite 描画テスト、`size_of` / ELF 確認 | ⬜ 未着手 |
-| 2 | PPU 単色無地タイル（`lo \| hi == 0`）高速塗りつぶし | `core/src/ppu.rs` | `write_tile8` で無地背景タイルの LUT 引き・8px 個別展開をスキップ | 全 256×256 `(lo, hi)` × `h_flip` のビット一致網羅テスト | ⬜ 未着手 |
-| 3 | CPU `run_fast` の読み取り専用 I/O ポーリング高速化 ＋ `#[cold]` ヒント | `core/src/cpu/fast.rs`, `core/src/mmu.rs` | `LY (0xFF44)` ポーリング待ちでの厳密パス転落を解消、ホットパス局所性向上 | `step()` と `run_frame()` の全状態・画面・音声一致クロスチェックテスト | ⬜ 未着手 |
-| 4 | APU 整数固定小数点パイプライン（`AudioSink::push_raw`） | `core/src/platform.rs`, `core/src/apu.rs`, `teensy/src/audio.rs` | 44.1kHz サンプルごとの `f32` 乗算・クランプ・型変換を排除（`host` 互換維持） | 全入力範囲での `f32` 経路との誤差（±1 LSB 以内）網羅テスト | ⬜ 未着手 |
-| 5 | Teensy ビルドの Cortex-M7 専用最適化（`-C target-cpu=cortex-m7`） | `teensy/.cargo/config.toml` | Cortex-M7 デュアルイシュー向けスケジューリング・FPv5 命令活用 | クロスビルド成功、`readelf -A` / `objdump` で属性・`delay_exact` アライン確認 | ⬜ 未着手 |
-| 6 | `real-cart` ビルドの `.rodata`（LUT 群）を OCRAM → DTCM 配置 | `teensy/build.rs` | `G1/G2_LUT`・`EXPAND_2BPP`・`DECODE_TABLE` 等（約 12KB）を 0 ウェイト・非キャッシュ DTCM 化 | クロスビルド成功、`readelf -S` で DTCM 収まりとセクションアドレス確認 | ⬜ 未着手 |
+| 1 | PPU `bg_pixel_buffer` のスキャンライン化（23KB → 160B） | `core/src/ppu.rs` | `GameBoy` 構造体・DTCM スタック消費を約 22.9KB 削減、描画時の D-cache 局所性向上 | DMG/CGB BG・Window・Sprite 描画テスト、`size_of::<Ppu>()` < 68KB 確認 | ✅ 完了 |
+| 2 | PPU 単色無地タイル（`lo \| hi == 0`）高速塗りつぶし | `core/src/ppu.rs` | `write_tile8` で無地背景タイルの LUT 引き・8px 個別展開をスキップ | 全 256×256 `(lo, hi)` × `h_flip` × `prio_bit` のビット一致網羅テスト | ✅ 完了 |
+| 3 | CPU `run_fast` の読み取り専用 I/O ポーリング高速化 ＋ `#[cold]` ヒント | `core/src/cpu/fast.rs`, `core/src/mmu.rs` | `LY (0xFF44)`/`STAT (0xFF41)` 等の読み取り専用 PPU ポーリングを厳密パス転落なしで実行、ホットパス局所性向上 | DMG / CGB 倍速での `step()` vs `run_frame()` 全状態・画面・音声完全一致テスト | ✅ 完了 |
+| 4 | APU 整数固定小数点パイプライン（`AudioSink::push_raw`） | `core/src/platform.rs`, `core/src/apu.rs`, `teensy/src/audio.rs` | 44.1kHz サンプルごとの `f32` 乗算・クランプ・型変換を排除（`host` 互換維持） | 全入力範囲（`acc_n=1..=25`, `acc=0..=420*acc_n`）で `f32` 経路との誤差 ±1 LSB 以内を網羅検証 | ✅ 完了 |
+| 5 | Teensy ビルドの Cortex-M7 専用最適化（`-C target-cpu=cortex-m7`） | `teensy/.cargo/config.toml` | Cortex-M7 デュアルイシュー向けスケジューリング・FPv5-D16 命令活用 | `real-cart` ビルド成功、`readelf -A` で `cortex-m7` / `FPv5/FP-D16` 確認 | ✅ 完了 |
+| 6 | `real-cart` ビルドの `.rodata`（LUT 群）を OCRAM → DTCM 配置 | `teensy/build.rs` | `G1/G2_LUT`・`EXPAND_2BPP`・`DECODE_TABLE` 等（約 11.8KB）を 0 ウェイト・非キャッシュ DTCM 化 | `readelf -S`/`-sW` で `.rodata` (`0x200402b8`, 11.8KB) の DTCM 収まり（残 6.4KB）確認 | ✅ 完了 |
 
 ### 各項目の詳細設計
 
