@@ -13,24 +13,24 @@ use crate::mmu::MemoryBus;
 impl Cpu {
     fn read_reg8(&self, r: Reg8) -> u8 {
         match r {
-            Reg8::A => self.regs.a,
-            Reg8::B => self.regs.b,
-            Reg8::C => self.regs.c,
-            Reg8::D => self.regs.d,
-            Reg8::E => self.regs.e,
-            Reg8::H => self.regs.h,
-            Reg8::L => self.regs.l,
+            Reg8::A => self.regs.a(),
+            Reg8::B => self.regs.b(),
+            Reg8::C => self.regs.c(),
+            Reg8::D => self.regs.d(),
+            Reg8::E => self.regs.e(),
+            Reg8::H => self.regs.h(),
+            Reg8::L => self.regs.l(),
         }
     }
     fn write_reg8(&mut self, r: Reg8, v: u8) {
         match r {
-            Reg8::A => self.regs.a = v,
-            Reg8::B => self.regs.b = v,
-            Reg8::C => self.regs.c = v,
-            Reg8::D => self.regs.d = v,
-            Reg8::E => self.regs.e = v,
-            Reg8::H => self.regs.h = v,
-            Reg8::L => self.regs.l = v,
+            Reg8::A => self.regs.set_a(v),
+            Reg8::B => self.regs.set_b(v),
+            Reg8::C => self.regs.set_c(v),
+            Reg8::D => self.regs.set_d(v),
+            Reg8::E => self.regs.set_e(v),
+            Reg8::H => self.regs.set_h(v),
+            Reg8::L => self.regs.set_l(v),
         }
     }
     fn read_reg16(&self, r: Reg16) -> u16 {
@@ -67,7 +67,7 @@ impl Cpu {
                 self.regs.write_hl(a.wrapping_sub(1));
                 a
             }
-            Indirect::CFF => 0xFF00 | self.regs.c as u16,
+            Indirect::CFF => 0xFF00 | self.regs.c() as u16,
         }
     }
     fn cond(&self, c: Cond) -> bool {
@@ -88,86 +88,100 @@ impl Cpu {
     // ── 8bit ALU(A レジスタ対象) ──
     #[inline(always)]
     pub(super) fn alu_add(&mut self, v: u8) {
-        let a = self.regs.a;
+        let a = self.regs.a();
         let (r, c) = a.overflowing_add(v);
-        self.regs.f = (((r == 0) as u8) << 7)
-            | ((((a & 0x0F) + (v & 0x0F) > 0x0F) as u8) << 5)
-            | ((c as u8) << 4);
-        self.regs.a = r;
+        self.regs.set_f(
+            (((r == 0) as u8) << 7)
+                | ((((a & 0x0F) + (v & 0x0F) > 0x0F) as u8) << 5)
+                | ((c as u8) << 4),
+        );
+        self.regs.set_a(r);
     }
     #[inline(always)]
     pub(super) fn alu_adc(&mut self, v: u8) {
-        let a = self.regs.a;
+        let a = self.regs.a();
         let c = self.regs.cf() as u8;
         let r = a.wrapping_add(v).wrapping_add(c);
-        self.regs.f = (((r == 0) as u8) << 7)
-            | ((((a & 0x0F) + (v & 0x0F) + c > 0x0F) as u8) << 5)
-            | ((((a as u16) + (v as u16) + (c as u16) > 0xFF) as u8) << 4);
-        self.regs.a = r;
+        self.regs.set_f(
+            (((r == 0) as u8) << 7)
+                | ((((a & 0x0F) + (v & 0x0F) + c > 0x0F) as u8) << 5)
+                | ((((a as u16) + (v as u16) + (c as u16) > 0xFF) as u8) << 4),
+        );
+        self.regs.set_a(r);
     }
     #[inline(always)]
     pub(super) fn alu_sub(&mut self, v: u8) {
-        let a = self.regs.a;
+        let a = self.regs.a();
         let (r, c) = a.overflowing_sub(v);
-        self.regs.f = 0x40
-            | (((r == 0) as u8) << 7)
-            | ((((a & 0x0F) < (v & 0x0F)) as u8) << 5)
-            | ((c as u8) << 4);
-        self.regs.a = r;
+        self.regs.set_f(
+            0x40
+                | (((r == 0) as u8) << 7)
+                | ((((a & 0x0F) < (v & 0x0F)) as u8) << 5)
+                | ((c as u8) << 4),
+        );
+        self.regs.set_a(r);
     }
     #[inline(always)]
     pub(super) fn alu_sbc(&mut self, v: u8) {
-        let a = self.regs.a;
+        let a = self.regs.a();
         let c = self.regs.cf() as u8;
         let r = a.wrapping_sub(v).wrapping_sub(c);
-        self.regs.f = 0x40
-            | (((r == 0) as u8) << 7)
-            | ((((a & 0x0F) < (v & 0x0F) + c) as u8) << 5)
-            | ((((a as u16) < (v as u16) + (c as u16)) as u8) << 4);
-        self.regs.a = r;
+        self.regs.set_f(
+            0x40
+                | (((r == 0) as u8) << 7)
+                | ((((a & 0x0F) < (v & 0x0F) + c) as u8) << 5)
+                | ((((a as u16) < (v as u16) + (c as u16)) as u8) << 4),
+        );
+        self.regs.set_a(r);
     }
     #[inline(always)]
     pub(super) fn alu_and(&mut self, v: u8) {
-        let r = self.regs.a & v;
-        self.regs.a = r;
-        self.regs.f = if r == 0 { 0xA0 } else { 0x20 };
+        let r = self.regs.a() & v;
+        self.regs.set_a(r);
+        self.regs.set_f(if r == 0 { 0xA0 } else { 0x20 });
     }
     #[inline(always)]
     pub(super) fn alu_or(&mut self, v: u8) {
-        let r = self.regs.a | v;
-        self.regs.a = r;
-        self.regs.f = if r == 0 { 0x80 } else { 0x00 };
+        let r = self.regs.a() | v;
+        self.regs.set_a(r);
+        self.regs.set_f(if r == 0 { 0x80 } else { 0x00 });
     }
     #[inline(always)]
     pub(super) fn alu_xor(&mut self, v: u8) {
-        let r = self.regs.a ^ v;
-        self.regs.a = r;
-        self.regs.f = if r == 0 { 0x80 } else { 0x00 };
+        let r = self.regs.a() ^ v;
+        self.regs.set_a(r);
+        self.regs.set_f(if r == 0 { 0x80 } else { 0x00 });
     }
     #[inline(always)]
     pub(super) fn alu_cp(&mut self, v: u8) {
-        let a = self.regs.a;
+        let a = self.regs.a();
         let (r, c) = a.overflowing_sub(v);
-        self.regs.f = 0x40
-            | (((r == 0) as u8) << 7)
-            | ((((a & 0x0F) < (v & 0x0F)) as u8) << 5)
-            | ((c as u8) << 4);
+        self.regs.set_f(
+            0x40
+                | (((r == 0) as u8) << 7)
+                | ((((a & 0x0F) < (v & 0x0F)) as u8) << 5)
+                | ((c as u8) << 4),
+        );
     }
     #[inline(always)]
     pub(super) fn inc8_val(&mut self, v: u8) -> u8 {
         let r = v.wrapping_add(1);
-        self.regs.f = (self.regs.f & 0x10)
-            | (((r == 0) as u8) << 7)
-            | ((((v & 0x0F) == 0x0F) as u8) << 5);
+        self.regs.set_f(
+            (self.regs.f() & 0x10)
+                | (((r == 0) as u8) << 7)
+                | ((((v & 0x0F) == 0x0F) as u8) << 5),
+        );
         r
     }
     #[inline(always)]
     pub(super) fn dec8_val(&mut self, v: u8) -> u8 {
         let r = v.wrapping_sub(1);
-        self.regs.f = (self.regs.f & 0x10)
-            | 0x40
-            | (((r == 0) as u8) << 7)
-            | ((((v & 0x0F) == 0) as u8) << 5);
+        self.regs.set_f(
+            (self.regs.f() & 0x10)
+                | 0x40
+                | (((r == 0) as u8) << 7)
+                | ((((v & 0x0F) == 0) as u8) << 5),
+        );
         r
     }
 
@@ -217,10 +231,7 @@ impl Cpu {
     #[inline(always)]
     pub(super) fn swap_t(&mut self, v: u8) -> u8 {
         let r = v.rotate_left(4); // 上位/下位ニブル入れ替え
-        self.regs.set_zf(r == 0);
-        self.regs.set_nf(false);
-        self.regs.set_hf(false);
-        self.regs.set_cf(false);
+        self.regs.set_f(if r == 0 { 0x80 } else { 0x00 });
         r
     }
     #[inline(always)]
@@ -233,11 +244,13 @@ impl Cpu {
     /// ローテート/シフト系の共通フラグ(Z=結果0, N=0, H=0, C=carry)
     #[inline(always)]
     fn set_logic_flags(&mut self, r: u8, carry: bool) {
-        self.regs.f = (((r == 0) as u8) << 7) | ((carry as u8) << 4);
+        self.regs
+            .set_f((((r == 0) as u8) << 7) | ((carry as u8) << 4));
     }
     #[inline(always)]
     pub(super) fn bit_test(&mut self, v: u8, n: u8) {
-        self.regs.f = (self.regs.f & 0x10) | 0x20 | ((((v & (1 << n)) == 0) as u8) << 7);
+        self.regs
+            .set_f((self.regs.f() & 0x10) | 0x20 | ((((v & (1 << n)) == 0) as u8) << 7));
     }
 }
 
@@ -324,7 +337,7 @@ pub(crate) fn exec_ld_a_abs<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
             false
         }
         2 => {
-            cpu.regs.a = bus.read(cpu.wz);
+            cpu.regs.set_a(bus.read(cpu.wz));
             cpu.instr.step = 3;
             false
         }
@@ -347,7 +360,7 @@ pub(crate) fn exec_ld_abs_a<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
             false
         }
         2 => {
-            bus.write(cpu.wz, cpu.regs.a);
+            bus.write(cpu.wz, cpu.regs.a());
             cpu.instr.step = 3;
             false
         }
@@ -365,7 +378,7 @@ pub(crate) fn exec_ldh_a_n<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
             false
         }
         1 => {
-            cpu.regs.a = bus.read(cpu.wz);
+            cpu.regs.set_a(bus.read(cpu.wz));
             cpu.instr.step = 2;
             false
         }
@@ -383,7 +396,7 @@ pub(crate) fn exec_ldh_n_a<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
             false
         }
         1 => {
-            bus.write(cpu.wz, cpu.regs.a);
+            bus.write(cpu.wz, cpu.regs.a());
             cpu.instr.step = 2;
             false
         }
@@ -651,7 +664,7 @@ pub(crate) fn exec_add_sp<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
 // フラグ操作・A ローテート(各1 M-cycle)
 // ──────────────────────────────────────────────
 pub(crate) fn exec_daa<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
-    let mut a = cpu.regs.a;
+    let mut a = cpu.regs.a();
     if !cpu.regs.nf() {
         if cpu.regs.cf() || a > 0x99 {
             a = a.wrapping_add(0x60);
@@ -670,12 +683,12 @@ pub(crate) fn exec_daa<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
     }
     cpu.regs.set_zf(a == 0);
     cpu.regs.set_hf(false);
-    cpu.regs.a = a;
+    cpu.regs.set_a(a);
     true
 }
 
 pub(crate) fn exec_cpl<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
-    cpu.regs.a = !cpu.regs.a;
+    cpu.regs.set_a(!cpu.regs.a());
     cpu.regs.set_nf(true);
     cpu.regs.set_hf(true);
     true
@@ -697,9 +710,9 @@ pub(crate) fn exec_ccf<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
 }
 
 pub(crate) fn exec_rlca<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
-    let a = cpu.regs.a;
+    let a = cpu.regs.a();
     let c = a & 0x80 != 0;
-    cpu.regs.a = (a << 1) | c as u8;
+    cpu.regs.set_a((a << 1) | c as u8);
     cpu.regs.set_zf(false);
     cpu.regs.set_nf(false);
     cpu.regs.set_hf(false);
@@ -708,9 +721,9 @@ pub(crate) fn exec_rlca<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
 }
 
 pub(crate) fn exec_rrca<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
-    let a = cpu.regs.a;
+    let a = cpu.regs.a();
     let c = a & 0x01 != 0;
-    cpu.regs.a = (a >> 1) | ((c as u8) << 7);
+    cpu.regs.set_a((a >> 1) | ((c as u8) << 7));
     cpu.regs.set_zf(false);
     cpu.regs.set_nf(false);
     cpu.regs.set_hf(false);
@@ -719,10 +732,10 @@ pub(crate) fn exec_rrca<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
 }
 
 pub(crate) fn exec_rla<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
-    let a = cpu.regs.a;
+    let a = cpu.regs.a();
     let oc = cpu.regs.cf() as u8;
     let nc = a & 0x80 != 0;
-    cpu.regs.a = (a << 1) | oc;
+    cpu.regs.set_a((a << 1) | oc);
     cpu.regs.set_zf(false);
     cpu.regs.set_nf(false);
     cpu.regs.set_hf(false);
@@ -731,10 +744,10 @@ pub(crate) fn exec_rla<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
 }
 
 pub(crate) fn exec_rra<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
-    let a = cpu.regs.a;
+    let a = cpu.regs.a();
     let oc = cpu.regs.cf() as u8;
     let nc = a & 0x01 != 0;
-    cpu.regs.a = (a >> 1) | (oc << 7);
+    cpu.regs.set_a((a >> 1) | (oc << 7));
     cpu.regs.set_zf(false);
     cpu.regs.set_nf(false);
     cpu.regs.set_hf(false);

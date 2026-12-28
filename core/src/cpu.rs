@@ -46,28 +46,28 @@ impl Cpu {
 
     /// BootROM をスキップして DMG の初期レジスタ値をセットする
     pub fn apply_dmg_init(&mut self) {
-        self.regs.a = 0x01;
-        self.regs.f = 0xB0;
-        self.regs.b = 0x00;
-        self.regs.c = 0x13;
-        self.regs.d = 0x00;
-        self.regs.e = 0xD8;
-        self.regs.h = 0x01;
-        self.regs.l = 0x4D;
+        self.regs.set_a(0x01);
+        self.regs.set_f(0xB0);
+        self.regs.set_b(0x00);
+        self.regs.set_c(0x13);
+        self.regs.set_d(0x00);
+        self.regs.set_e(0xD8);
+        self.regs.set_h(0x01);
+        self.regs.set_l(0x4D);
         self.regs.sp = 0xFFFE;
         self.regs.pc = 0x0100;
     }
 
     /// BootROM をスキップして CGB の初期レジスタ値をセットする
     pub fn apply_cgb_init(&mut self) {
-        self.regs.a = 0x11; // CGB 識別値（A=0x11 で CGB と判定するソフトが多い）
-        self.regs.f = 0x80;
-        self.regs.b = 0x00;
-        self.regs.c = 0x00;
-        self.regs.d = 0xFF;
-        self.regs.e = 0x56;
-        self.regs.h = 0x00;
-        self.regs.l = 0x0D;
+        self.regs.set_a(0x11); // CGB 識別値（A=0x11 で CGB と判定するソフトが多い）
+        self.regs.set_f(0x80);
+        self.regs.set_b(0x00);
+        self.regs.set_c(0x00);
+        self.regs.set_d(0xFF);
+        self.regs.set_e(0x56);
+        self.regs.set_h(0x00);
+        self.regs.set_l(0x0D);
         self.regs.sp = 0xFFFE;
         self.regs.pc = 0x0100;
     }
@@ -101,7 +101,7 @@ impl Cpu {
 
     /// デバッグ用: (A, HL, SP)。
     pub fn debug_regs(&self) -> (u8, u16, u16) {
-        (self.regs.a, self.regs.hl(), self.regs.sp)
+        (self.regs.a(), self.regs.hl(), self.regs.sp)
     }
 
     /// 次のオペコードを先読みする（実機同様のオーバーラップ fetch）
@@ -193,16 +193,16 @@ mod tests {
     #[test]
     fn ld_b_c_1cycle() {
         let (mut c, mut m) = setup(&[0x41]); // LD B,C
-        c.regs.c = 0x55;
+        c.regs.set_c(0x55);
         run(&mut c, &mut m, 1);
-        assert_eq!(c.regs.b, 0x55);
+        assert_eq!(c.regs.b(), 0x55);
     }
 
     #[test]
     fn ld_a_d8_2cycle() {
         let (mut c, mut m) = setup(&[0x3E, 0x42]); // LD A,d8
         run(&mut c, &mut m, 2);
-        assert_eq!(c.regs.a, 0x42);
+        assert_eq!(c.regs.a(), 0x42);
     }
 
     #[test]
@@ -211,7 +211,7 @@ mod tests {
         c.regs.write_hl(0xC050);
         m.write(0xC050, 0x99);
         run(&mut c, &mut m, 2);
-        assert_eq!(c.regs.a, 0x99);
+        assert_eq!(c.regs.a(), 0x99);
     }
 
     #[test]
@@ -312,11 +312,11 @@ mod tests {
     #[test]
     fn add_a_hl_2cycle() {
         let (mut c, mut m) = setup(&[0x86]); // ADD A,(HL)
-        c.regs.a = 0x01;
+        c.regs.set_a(0x01);
         c.regs.write_hl(0xC050);
         m.write(0xC050, 0x02);
         run(&mut c, &mut m, 2);
-        assert_eq!(c.regs.a, 0x03);
+        assert_eq!(c.regs.a(), 0x03);
     }
 
     #[test]
@@ -334,15 +334,15 @@ mod tests {
     #[test]
     fn cb_swap_b_2cycle() {
         let (mut c, mut m) = setup(&[0xCB, 0x30]); // SWAP B
-        c.regs.b = 0x12;
+        c.regs.set_b(0x12);
         run(&mut c, &mut m, 2);
-        assert_eq!(c.regs.b, 0x21);
+        assert_eq!(c.regs.b(), 0x21);
     }
 
     #[test]
     fn cb_bit0_b_2cycle() {
         let (mut c, mut m) = setup(&[0xCB, 0x40]); // BIT 0,B
-        c.regs.b = 0x01;
+        c.regs.set_b(0x01);
         run(&mut c, &mut m, 2);
         assert!(!c.regs.zf()); // bit0=1 → Z=0
     }

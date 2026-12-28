@@ -36,28 +36,12 @@ fn is_safe_pc(pc: u16) -> bool {
 impl Cpu {
     #[inline(always)]
     fn fast_get_r8(&self, idx: u8) -> u8 {
-        match idx {
-            0 => self.regs.b,
-            1 => self.regs.c,
-            2 => self.regs.d,
-            3 => self.regs.e,
-            4 => self.regs.h,
-            5 => self.regs.l,
-            _ => self.regs.a,
-        }
+        self.regs.r8(idx)
     }
 
     #[inline(always)]
     fn fast_set_r8(&mut self, idx: u8, v: u8) {
-        match idx {
-            0 => self.regs.b = v,
-            1 => self.regs.c = v,
-            2 => self.regs.d = v,
-            3 => self.regs.e = v,
-            4 => self.regs.h = v,
-            5 => self.regs.l = v,
-            _ => self.regs.a = v,
-        }
+        self.regs.set_r8(idx, v);
     }
 
     #[inline(always)]
@@ -90,14 +74,14 @@ impl Cpu {
     /// 前提: `self.can_run_fast(pending)` が true であること。
     pub fn run_fast<B: MemoryBus>(&mut self, bus: &mut B, max_cycles: u32) -> u32 {
         let mut spent: u32 = 0;
+        let mut pc = self.regs.pc;
+        let mut op = self.opcode;
 
         while spent < max_cycles {
             let rem = max_cycles - spent;
-            let pc = self.regs.pc;
             if !is_safe_pc(pc) {
                 break;
             }
-            let op = self.opcode;
 
             let cyc: u32 = match op {
                 // NOP
@@ -164,7 +148,7 @@ impl Cpu {
                         break;
                     }
                     let v = bus.read(pc);
-                    self.regs.pc = pc.wrapping_add(1);
+                    pc = pc.wrapping_add(1);
                     self.fast_alu((op >> 3) & 7, v);
                     2
                 }
@@ -181,7 +165,7 @@ impl Cpu {
                             break;
                         }
                         let v = bus.read(pc);
-                        self.regs.pc = pc.wrapping_add(1);
+                        pc = pc.wrapping_add(1);
                         bus.write(hl, v);
                         3
                     } else {
@@ -189,7 +173,7 @@ impl Cpu {
                             break;
                         }
                         let v = bus.read(pc);
-                        self.regs.pc = pc.wrapping_add(1);
+                        pc = pc.wrapping_add(1);
                         self.fast_set_r8(dst, v);
                         2
                     }
@@ -248,7 +232,7 @@ impl Cpu {
                     }
                     let lo = bus.read(pc) as u16;
                     let hi = bus.read(pc.wrapping_add(1)) as u16;
-                    self.regs.pc = pc.wrapping_add(2);
+                    pc = pc.wrapping_add(2);
                     let val = lo | (hi << 8);
                     match (op >> 4) & 3 {
                         0 => self.regs.write_bc(val),
@@ -323,7 +307,7 @@ impl Cpu {
                     } else if op == 0x32 {
                         self.regs.write_hl(addr.wrapping_sub(1));
                     }
-                    bus.write(addr, self.regs.a);
+                    bus.write(addr, self.regs.a());
                     2
                 }
 
@@ -345,7 +329,7 @@ impl Cpu {
                     } else if op == 0x3A {
                         self.regs.write_hl(addr.wrapping_sub(1));
                     }
-                    self.regs.a = bus.read(addr);
+                    self.regs.set_a(bus.read(addr));
                     2
                 }
 
@@ -358,8 +342,8 @@ impl Cpu {
                     if a8 < 0x80 || a8 == 0xFF {
                         break;
                     }
-                    self.regs.pc = pc.wrapping_add(1);
-                    bus.write_hram(a8, self.regs.a);
+                    pc = pc.wrapping_add(1);
+                    bus.write_hram(a8, self.regs.a());
                     3
                 }
                 0xF0 => {
@@ -374,8 +358,8 @@ impl Cpu {
                     } else {
                         break;
                     };
-                    self.regs.pc = pc.wrapping_add(1);
-                    self.regs.a = v;
+                    pc = pc.wrapping_add(1);
+                    self.regs.set_a(v);
                     3
                 }
 
@@ -390,8 +374,8 @@ impl Cpu {
                     if !is_non_io(addr) {
                         break;
                     }
-                    self.regs.pc = pc.wrapping_add(2);
-                    bus.write(addr, self.regs.a);
+                    pc = pc.wrapping_add(2);
+                    bus.write(addr, self.regs.a());
                     4
                 }
                 0xFA => {
@@ -404,8 +388,8 @@ impl Cpu {
                     if !is_safe_read(addr) {
                         break;
                     }
-                    self.regs.pc = pc.wrapping_add(2);
-                    self.regs.a = bus.read(addr);
+                    pc = pc.wrapping_add(2);
+                    self.regs.set_a(bus.read(addr));
                     4
                 }
 
@@ -414,18 +398,18 @@ impl Cpu {
                     if rem < 2 {
                         break;
                     }
-                    let c = self.regs.c;
+                    let c = self.regs.c();
                     if c < 0x80 || c == 0xFF {
                         break;
                     }
-                    bus.write_hram(c, self.regs.a);
+                    bus.write_hram(c, self.regs.a());
                     2
                 }
                 0xF2 => {
                     if rem < 2 {
                         break;
                     }
-                    let c = self.regs.c;
+                    let c = self.regs.c();
                     let v = if c >= 0x80 && c != 0xFF {
                         bus.read_hram(c)
                     } else if (0x40..=0x4B).contains(&c) {
@@ -433,7 +417,7 @@ impl Cpu {
                     } else {
                         break;
                     };
-                    self.regs.a = v;
+                    self.regs.set_a(v);
                     2
                 }
 
@@ -449,7 +433,7 @@ impl Cpu {
                     if !is_non_io(addr) || !is_non_io(addr1) {
                         break;
                     }
-                    self.regs.pc = pc.wrapping_add(2);
+                    pc = pc.wrapping_add(2);
                     bus.write(addr, self.regs.sp as u8);
                     bus.write(addr1, (self.regs.sp >> 8) as u8);
                     5
@@ -462,9 +446,11 @@ impl Cpu {
                     }
                     let e = bus.read(pc) as i8 as i16 as u16;
                     let sp = self.regs.sp;
-                    self.regs.pc = pc.wrapping_add(1);
-                    self.regs.f = ((((sp & 0x000F) + (e & 0x000F) > 0x000F) as u8) << 5)
-                        | ((((sp & 0x00FF) + (e & 0x00FF) > 0x00FF) as u8) << 4);
+                    pc = pc.wrapping_add(1);
+                    self.regs.set_f(
+                        ((((sp & 0x000F) + (e & 0x000F) > 0x000F) as u8) << 5)
+                            | ((((sp & 0x00FF) + (e & 0x00FF) > 0x00FF) as u8) << 4),
+                    );
                     self.regs.sp = sp.wrapping_add(e);
                     4
                 }
@@ -474,16 +460,18 @@ impl Cpu {
                     }
                     let e = bus.read(pc) as i8 as i16 as u16;
                     let sp = self.regs.sp;
-                    self.regs.pc = pc.wrapping_add(1);
-                    self.regs.f = ((((sp & 0x000F) + (e & 0x000F) > 0x000F) as u8) << 5)
-                        | ((((sp & 0x00FF) + (e & 0x00FF) > 0x00FF) as u8) << 4);
+                    pc = pc.wrapping_add(1);
+                    self.regs.set_f(
+                        ((((sp & 0x000F) + (e & 0x000F) > 0x000F) as u8) << 5)
+                            | ((((sp & 0x00FF) + (e & 0x00FF) > 0x00FF) as u8) << 4),
+                    );
                     self.regs.write_hl(sp.wrapping_add(e));
                     3
                 }
 
                 // DAA
                 0x27 => {
-                    let mut a = self.regs.a;
+                    let mut a = self.regs.a();
                     let mut cf = self.regs.cf();
                     if !self.regs.nf() {
                         if cf || a > 0x99 {
@@ -501,10 +489,10 @@ impl Cpu {
                             a = a.wrapping_sub(0x06);
                         }
                     }
-                    self.regs.a = a;
-                    self.regs.f = (self.regs.f & 0x40)
-                        | (((a == 0) as u8) << 7)
-                        | ((cf as u8) << 4);
+                    self.regs.set_a(a);
+                    self.regs.set_f(
+                        (self.regs.f() & 0x40) | (((a == 0) as u8) << 7) | ((cf as u8) << 4),
+                    );
                     1
                 }
 
@@ -519,37 +507,37 @@ impl Cpu {
 
                 // ローテート・フラグ操作・DI
                 0x07 => {
-                    let a = self.regs.a;
+                    let a = self.regs.a();
                     let c = a & 0x80 != 0;
-                    self.regs.a = (a << 1) | c as u8;
-                    self.regs.f = if c { 0x10 } else { 0x00 };
+                    self.regs.set_a((a << 1) | c as u8);
+                    self.regs.set_f(if c { 0x10 } else { 0x00 });
                     1
                 }
                 0x0F => {
-                    let a = self.regs.a;
+                    let a = self.regs.a();
                     let c = a & 0x01 != 0;
-                    self.regs.a = (a >> 1) | ((c as u8) << 7);
-                    self.regs.f = if c { 0x10 } else { 0x00 };
+                    self.regs.set_a((a >> 1) | ((c as u8) << 7));
+                    self.regs.set_f(if c { 0x10 } else { 0x00 });
                     1
                 }
                 0x17 => {
-                    let a = self.regs.a;
+                    let a = self.regs.a();
                     let oc = self.regs.cf() as u8;
                     let nc = a & 0x80 != 0;
-                    self.regs.a = (a << 1) | oc;
-                    self.regs.f = if nc { 0x10 } else { 0x00 };
+                    self.regs.set_a((a << 1) | oc);
+                    self.regs.set_f(if nc { 0x10 } else { 0x00 });
                     1
                 }
                 0x1F => {
-                    let a = self.regs.a;
+                    let a = self.regs.a();
                     let oc = self.regs.cf() as u8;
                     let nc = a & 0x01 != 0;
-                    self.regs.a = (a >> 1) | (oc << 7);
-                    self.regs.f = if nc { 0x10 } else { 0x00 };
+                    self.regs.set_a((a >> 1) | (oc << 7));
+                    self.regs.set_f(if nc { 0x10 } else { 0x00 });
                     1
                 }
                 0x2F => {
-                    self.regs.a = !self.regs.a;
+                    self.regs.set_a(!self.regs.a());
                     self.regs.set_nf(true);
                     self.regs.set_hf(true);
                     1
@@ -583,7 +571,7 @@ impl Cpu {
                     if !is_non_io(target) {
                         break;
                     }
-                    self.regs.pc = target;
+                    pc = target;
                     3
                 }
                 0x20 | 0x28 | 0x30 | 0x38 => {
@@ -597,13 +585,13 @@ impl Cpu {
                         if !is_non_io(target) {
                             break;
                         }
-                        self.regs.pc = target;
+                        pc = target;
                         3
                     } else {
                         if rem < 2 {
                             break;
                         }
-                        self.regs.pc = pc.wrapping_add(1);
+                        pc = pc.wrapping_add(1);
                         2
                     }
                 }
@@ -619,7 +607,7 @@ impl Cpu {
                     if !is_non_io(target) {
                         break;
                     }
-                    self.regs.pc = target;
+                    pc = target;
                     4
                 }
                 0xC2 | 0xCA | 0xD2 | 0xDA => {
@@ -634,13 +622,13 @@ impl Cpu {
                         if !is_non_io(target) {
                             break;
                         }
-                        self.regs.pc = target;
+                        pc = target;
                         4
                     } else {
                         if rem < 3 {
                             break;
                         }
-                        self.regs.pc = pc.wrapping_add(2);
+                        pc = pc.wrapping_add(2);
                         3
                     }
                 }
@@ -649,7 +637,7 @@ impl Cpu {
                     if !is_non_io(target) {
                         break;
                     }
-                    self.regs.pc = target;
+                    pc = target;
                     1
                 }
 
@@ -673,7 +661,7 @@ impl Cpu {
                     bus.write(sp1, (ret >> 8) as u8);
                     bus.write(sp2, ret as u8);
                     self.regs.sp = sp2;
-                    self.regs.pc = target;
+                    pc = target;
                     6
                 }
                 0xC4 | 0xCC | 0xD4 | 0xDC => {
@@ -697,13 +685,13 @@ impl Cpu {
                         bus.write(sp1, (ret >> 8) as u8);
                         bus.write(sp2, ret as u8);
                         self.regs.sp = sp2;
-                        self.regs.pc = target;
+                        pc = target;
                         6
                     } else {
                         if rem < 3 {
                             break;
                         }
-                        self.regs.pc = pc.wrapping_add(2);
+                        pc = pc.wrapping_add(2);
                         3
                     }
                 }
@@ -725,7 +713,7 @@ impl Cpu {
                         break;
                     }
                     self.regs.sp = sp0.wrapping_add(2);
-                    self.regs.pc = target;
+                    pc = target;
                     4
                 }
                 0xD9 => {
@@ -744,11 +732,10 @@ impl Cpu {
                         break;
                     }
                     self.regs.sp = sp0.wrapping_add(2);
-                    self.regs.pc = target;
                     self.ime = true;
                     // 次命令のオーバーラップ fetch 後、ペンディング割り込みがあれば即座に厳密パスへ渡す
-                    self.opcode = bus.read(target);
-                    self.regs.pc = target.wrapping_add(1);
+                    op = bus.read(target);
+                    pc = target.wrapping_add(1);
                     spent += 4;
                     if (bus.ie() & bus.if_() & 0x1F) != 0 {
                         break;
@@ -773,7 +760,7 @@ impl Cpu {
                             break;
                         }
                         self.regs.sp = sp0.wrapping_add(2);
-                        self.regs.pc = target;
+                        pc = target;
                         5
                     } else {
                         if rem < 2 {
@@ -796,7 +783,7 @@ impl Cpu {
                     bus.write(sp1, (pc >> 8) as u8);
                     bus.write(sp2, pc as u8);
                     self.regs.sp = sp2;
-                    self.regs.pc = (op & 0x38) as u16;
+                    pc = (op & 0x38) as u16;
                     4
                 }
 
@@ -855,7 +842,7 @@ impl Cpu {
                         if rem < 2 {
                             break;
                         }
-                        self.regs.pc = pc.wrapping_add(1);
+                        pc = pc.wrapping_add(1);
                         let v = self.fast_get_r8(r);
                         match kind {
                             0 => {
@@ -882,7 +869,7 @@ impl Cpu {
                             if rem < 3 || !is_safe_read(hl) {
                                 break;
                             }
-                            self.regs.pc = pc.wrapping_add(1);
+                            pc = pc.wrapping_add(1);
                             let v = bus.read(hl);
                             self.bit_test(v, bit);
                             3
@@ -890,7 +877,7 @@ impl Cpu {
                             if rem < 4 || !is_non_io(hl) {
                                 break;
                             }
-                            self.regs.pc = pc.wrapping_add(1);
+                            pc = pc.wrapping_add(1);
                             let v = bus.read(hl);
                             let nv = match kind {
                                 0 => match bit {
@@ -912,17 +899,18 @@ impl Cpu {
                     }
                 }
 
-                // HALT / STOP / EI / RETI / DAA / LD (C),A / LD A,(C) / LD (a16),SP / ADD SP,e8 / LD HL,SP+e8 等は厳密パスへ
+                // HALT / STOP / EI 等は厳密パスへ
                 _ => break,
             };
 
             // 次命令のオーバーラップ fetch (halt_bug == false は前提)
-            let next_pc = self.regs.pc;
-            self.opcode = bus.read(next_pc);
-            self.regs.pc = next_pc.wrapping_add(1);
+            op = bus.read(pc);
+            pc = pc.wrapping_add(1);
             spent += cyc;
         }
 
+        self.regs.pc = pc;
+        self.opcode = op;
         spent
     }
 }
