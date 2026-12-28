@@ -29,12 +29,12 @@
 | 9 | PPU スプライト走査早期スキップ＆挿入ソート化 ＋ OAM DMA 高速化 | `core/src/ppu.rs`, `core/src/mmu.rs`, `core/src/wram.rs` | `SPRITE_ENABLE==0` OAM 走査省略、pdqsort 排除（ITCM -5KB）、OAM DMA 一括転送 | スプライト優先順・OAM DMA テスト ＋ Teensy ELF `.text` サイズ確認 | ✅ 完了 |
 | 10 | CPU `run_fast` の `RETI`/`LD A,(rr)` 拡充 ＋ HRAM 直通パス ＋ HALT 上限緩和 | `core/src/cpu/fast.rs`, `core/src/mmu.rs`, `core/src/gameboy.rs` | 割込復帰 `RETI` 一括化、`LDH` HRAM 3 段判定省略、長 HALT 待機ループ削減 | DMG / CGB 倍速 `step()` vs `run_frame()` 完全一致テスト | ✅ 完了 |
 | 11 | `Timer` シフト LUT 統一 ＋ `WRam` バンク参照簡素化 | `core/src/timer.rs`, `core/src/wram.rs` | `Timer::advance` の `tac & 3` 二重 `match` 解消、`WRam` バンクオフセット事前計算化 | 全 4 `TAC` モードでの `Timer::emulate_cycle()` vs `advance()` 網羅一致テスト | ✅ 完了 |
-| 12 | `Registers` 8bit 配列化 ＋ `run_fast` の `pc` ローカルレジスタ化 | `core/src/cpu/registers.rs`, `core/src/cpu/fast.rs` | `fast_get_r8`/`fast_set_r8` の 7 方向 `match` 排除、`pc` のメモリ読み書き削減とコードサイズ縮小 | 全 CPU テスト ＋ DMG/CGB 倍速 `step()` vs `run_frame()` 完全一致テスト | ⏳ 未着手 |
-| 13 | `run_fast` ポーリング待機ループのサイクルワープ | `core/src/cpu/fast.rs`, `core/src/gameboy.rs` | 予算内不変な `LY`/`STAT` ビジーウェイト反復を一括加算し、実カート冗長リード＆CPU 負荷を大幅削減 | DMG / CGB 倍速の `LY`/`STAT` 各種ポーリングで `step()` vs `run_frame()` 完全一致テスト | ⏳ 未着手 |
-| 14 | `run_fast` の ROM 直接フェッチ／即値読出パス | `core/src/mmu.rs`, `core/src/cpu/fast.rs` | `bootrom` 無効かつ `pc < 0x7FFD` 時に `Mmu::read` 4 段分岐をバイパスして `cart.read_rom` へ直通 | BootROM 有効/無効・バンク境界 `0x7FFD..=0x7FFF` 含む `step()` vs `run_frame()` 一致テスト | ⏳ 未着手 |
-| 15 | APU チャンネル出力キャッシュ ＋ `NR50`/`NR51` 事前計算ゲイン ＋ `DUTY_MASKS` | `core/src/apu.rs` | 毎サイクル 4ch×2 の `output()`・`NR51` ビット分岐・`NR50` 乗算を事前計算値加算へ簡素化 | `emulate_cycle()` vs `advance()` 全出力・無音遷移・レジスタ書換一致テスト | ⏳ 未着手 |
-| 16 | PPU `write_tile8` 32bit 書込 ＋ スプライト画面外早期スキップ・`[u32; 5]` 化 ＋ `render_window` 高速化 | `core/src/ppu.rs` | 32bit ARM 向けストア回数削減、`[u64; 3]` 64bit シフト排除、`render_window` 端数/8px 分離 | `write_tile8` 網羅テスト、`render_window`・画面外スプライト・優先順テスト | ⏳ 未着手 |
-| 17 | `GameBoy` の in-place 初期化（`MaybeUninit`） | `core/src/gameboy.rs`, `core/src/mmu.rs`, `teensy/src/main.rs`, `teensy/build.rs` | 起動時スタック上の 97KB×2 コピーを排除し、Teensy DTCM スタックと RP2350B SRAM 余裕を大幅確保 | `GameBoy::init_in_place` 等価テスト ＋ Teensy `real-cart` ビルド・ELF DTCM 空き確認 | ⏳ 未着手 |
+| 12 | `Registers` 8bit 配列化 ＋ `run_fast` の `pc` ローカルレジスタ化 | `core/src/cpu/registers.rs`, `core/src/cpu/fast.rs` | `fast_get_r8`/`fast_set_r8` の 7 方向 `match` 排除、`pc` のメモリ読み書き削減とコードサイズ縮小 | 全 CPU テスト ＋ DMG/CGB 倍速 `step()` vs `run_frame()` 完全一致テスト | ✅ 完了 |
+| 13 | `run_fast` ポーリング待機ループのサイクルワープ | `core/src/cpu/fast.rs`, `core/src/gameboy.rs` | 予算内不変な `LY`/`STAT` ビジーウェイト反復を一括加算し、実カート冗長リード＆CPU 負荷を大幅削減 | DMG / CGB 倍速の `LY`/`STAT` 各種ポーリングで `step()` vs `run_frame()` 完全一致テスト ＋ ROM リード削減テスト | ✅ 完了 |
+| 14 | `run_fast` の ROM 直接フェッチ／即値読出パス | `core/src/mmu.rs`, `core/src/cpu/fast.rs` | `bootrom` 無効かつ `pc < 0x7FFE` 時に `Mmu::read` 4 段分岐をバイパスして `cart.read_rom` へ直通 | BootROM 有効/無効・バンク境界 `0x7FFD..=0x7FFF` 含む `step()` vs `run_frame()` 一致テスト | ✅ 完了 |
+| 15 | APU チャンネル出力キャッシュ ＋ `NR50`/`NR51` 事前計算ゲイン ＋ `DUTY_MASKS` | `core/src/apu.rs` | 毎サイクル 4ch×2 の `output()`・`NR51` ビット分岐・`NR50` 乗算を事前計算値加算へ簡素化 | `emulate_cycle()` vs `advance()` 全出力・無音遷移・レジスタ書換一致テスト ＋ `DUTY_MASKS` 網羅テスト | ✅ 完了 |
+| 16 | PPU `write_tile8` 32bit 書込 ＋ スプライト画面外早期スキップ・`[u32; 5]` 化 ＋ `render_window` 高速化 | `core/src/ppu.rs` | 32bit ARM 向けストア回数削減、`[u64; 3]` 64bit シフト排除、`render_window` 端数/8px 分離 | `write_tile8` 網羅テスト、`render_window`・画面外スプライト・優先順テスト | ✅ 完了 |
+| 17 | `GameBoy` の in-place 初期化（`MaybeUninit`） | `core/src/gameboy.rs`, `core/src/mmu.rs`, `core/src/ppu.rs`, `core/src/wram.rs`, `teensy/src/main.rs`, `teensy/build.rs` | 起動時スタック上の 97KB×2 コピーを排除し、Teensy DTCM スタック 96KB 削減（空き 102.4KB）＆ RP2350B SRAM 余裕確保 | `init_in_place` ゴミ埋め一致テスト ＋ Teensy ELF `main` スタック 95.5KB・DTCM 空き確認 | ✅ 完了 |
 
 ### 各項目の詳細設計
 
