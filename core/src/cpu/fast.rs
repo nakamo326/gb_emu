@@ -15,7 +15,7 @@ use crate::mmu::MemoryBus;
 /// - `0xFF00..=0xFF7F` (I/O) と `0xFFFF` (IE): 周辺回路同期が必要なため除外
 #[inline(always)]
 fn is_non_io(addr: u16) -> bool {
-    addr < 0xFF00 || (addr >= 0xFF80 && addr != 0xFFFF)
+    addr < 0xFF00 || addr.wrapping_sub(0xFF80) < 0x7F
 }
 
 /// 予算内で不変かつ読み出し副作用のない安全な読み出しアドレスか。
@@ -24,7 +24,19 @@ fn is_non_io(addr: u16) -> bool {
 /// `run_fast` の予算内では値が不変であり、LY/STAT ポーリングループを厳密パスへ落とさず高速実行できる。
 #[inline(always)]
 fn is_safe_read(addr: u16) -> bool {
-    is_non_io(addr) || (0xFF40..=0xFF4B).contains(&addr)
+    is_non_io(addr) || addr.wrapping_sub(0xFF40) <= 0x0B
+}
+
+/// PPU モード遷移・LY/STAT 更新・Timer 割り込みに一切影響されない読み出し/フェッチ先か (ROM / WRAM / HRAM)。
+#[inline(always)]
+fn is_ppu_independent_read(addr: u16) -> bool {
+    addr < 0x8000 || addr.wrapping_sub(0xC000) < 0x3E00 || addr.wrapping_sub(0xFF80) < 0x7F
+}
+
+/// PPU モード遷移・Cartridge MBC に一切影響しない書き込み先か (WRAM / Echo RAM / HRAM)。
+#[inline(always)]
+fn is_ppu_independent_write(addr: u16) -> bool {
+    addr.wrapping_sub(0xC000) < 0x3E00 || addr.wrapping_sub(0xFF80) < 0x7F
 }
 
 /// 予算内のイベントタイミングに影響しない描画パラメータ系 PPU レジスタ下位バイトか。
@@ -32,13 +44,13 @@ fn is_safe_read(addr: u16) -> bool {
 /// Mode::Drawing 終了時の描画で参照されるだけで、モード遷移・割り込み・DMA を変えない。
 #[inline(always)]
 fn is_safe_ppu_write_lo(lo: u8) -> bool {
-    lo == 0x42 || lo == 0x43 || (0x47..=0x4B).contains(&lo)
+    lo == 0x42 || lo == 0x43 || lo.wrapping_sub(0x47) <= 0x04
 }
 
 /// 命令オペランド読出 (最大 +2 バイト) と次 fetch がすべて非 I/O 域に収まる PC か。
 #[inline(always)]
 fn is_safe_pc(pc: u16) -> bool {
-    pc < 0xFEFD || (pc >= 0xFF80 && pc <= 0xFFFB)
+    pc < 0xFEFD || pc.wrapping_sub(0xFF80) <= 0x7B
 }
 
 /// 1 バイト即値読み出し（`in_rom` 時は `Mmu::read` の 4 段分岐をバイパスし ROM 直通）。
@@ -61,6 +73,9 @@ fn read_imm16<B: MemoryBus>(bus: &B, pc: u16, in_rom: bool) -> u16 {
     }
 }
 
+/// 条件コード `cc` (0=NZ, 1=Z, 2=NC, 3=C) に対応するフラグマスク。
+const COND_FLAG_MASK: [u8; 4] = [0x80, 0x80, 0x10, 0x10];
+
 impl Cpu {
     #[inline(always)]
     fn fast_get_r8(&self, idx: u8) -> u8 {
@@ -74,12 +89,7 @@ impl Cpu {
 
     #[inline(always)]
     fn fast_cond(&self, cc: u8) -> bool {
-        match cc {
-            0 => !self.regs.zf(),
-            1 => self.regs.zf(),
-            2 => !self.regs.cf(),
-            _ => self.regs.cf(),
-        }
+        ((self.regs.f() & COND_FLAG_MASK[cc as usize]) != 0) == ((cc & 1) != 0)
     }
 
     #[inline(always)]
@@ -99,8 +109,17 @@ impl Cpu {
     /// 次の Timer/PPU イベントまで最大 `max_cycles` M-cycle 分だけ高頻度命令を一括実行し、
     /// 実際に消費した M-cycle 数を返す。
     ///
+    /// `allow_overshoot` が true の場合、VSync・HBlank DMA・Timer 二重オーバーフローの恐れがない
+    /// 境界に限り、PPU/Timer 非依存命令が最後の 1 命令だけ `max_cycles` を安全にまたぐことを許可し、
+    /// 厳密 1 サイクルフォールバックの呼び出し回数を大幅に削減する。
+    ///
     /// 前提: `self.can_run_fast(pending)` が true であること。
-    pub fn run_fast<B: MemoryBus>(&mut self, bus: &mut B, max_cycles: u32) -> u32 {
+    pub fn run_fast<B: MemoryBus>(
+        &mut self,
+        bus: &mut B,
+        max_cycles: u32,
+        allow_overshoot: bool,
+    ) -> u32 {
         let mut spent: u32 = 0;
         let mut pc = self.regs.pc;
         let mut op = self.opcode;
@@ -115,11 +134,12 @@ impl Cpu {
 
         while spent < max_cycles {
             let rem = max_cycles - spent;
-            // BootROM 無効かつ pc < 0x7FFE なら pc / pc+1 ともに ROM 域 (< 0x8000) かつ安全 PC。
+            // BootROM 無効かつ pc < 0x7FFE なら pc / pc+1 / 次 opcode すべて ROM 域 (< 0x8000) かつ安全 PC。
             let in_rom = no_bootrom && pc < 0x7FFE;
             if !in_rom && !is_safe_pc(pc) {
                 break;
             }
+            let can_cross = allow_overshoot && in_rom;
             let prev_poll_cyc = poll_cyc;
             poll_cyc = 0;
 
@@ -137,7 +157,7 @@ impl Cpu {
                     let dst = (op >> 3) & 7;
                     let src = op & 7;
                     if src == 6 {
-                        if rem < 2 {
+                        if rem < 2 && !can_cross {
                             break;
                         }
                         let hl = self.regs.hl();
@@ -152,11 +172,12 @@ impl Cpu {
                         }
                         2
                     } else if dst == 6 {
-                        if rem < 2 {
-                            break;
-                        }
                         let hl = self.regs.hl();
-                        if !is_non_io(hl) {
+                        if rem < 2 {
+                            if !can_cross || !is_ppu_independent_write(hl) {
+                                break;
+                            }
+                        } else if !is_non_io(hl) {
                             break;
                         }
                         let v = self.fast_get_r8(src);
@@ -174,7 +195,7 @@ impl Cpu {
                     let alu_op = (op >> 3) & 7;
                     let src = op & 7;
                     if src == 6 {
-                        if rem < 2 {
+                        if rem < 2 && !can_cross {
                             break;
                         }
                         let hl = self.regs.hl();
@@ -196,7 +217,7 @@ impl Cpu {
 
                 // 8bit ALU imm8: ADD/ADC/SUB/SBC/AND/XOR/OR/CP d8
                 0xC6 | 0xCE | 0xD6 | 0xDE | 0xE6 | 0xEE | 0xF6 | 0xFE => {
-                    if rem < 2 {
+                    if rem < 2 && !can_cross {
                         break;
                     }
                     let v = read_imm(bus, pc, in_rom);
@@ -213,11 +234,12 @@ impl Cpu {
                 0x06 | 0x0E | 0x16 | 0x1E | 0x26 | 0x2E | 0x36 | 0x3E => {
                     let dst = (op >> 3) & 7;
                     if dst == 6 {
-                        if rem < 3 {
-                            break;
-                        }
                         let hl = self.regs.hl();
-                        if !is_non_io(hl) {
+                        if rem < 3 {
+                            if !can_cross || !is_ppu_independent_write(hl) {
+                                break;
+                            }
+                        } else if !is_non_io(hl) {
                             break;
                         }
                         let v = read_imm(bus, pc, in_rom);
@@ -225,7 +247,7 @@ impl Cpu {
                         bus.write(hl, v);
                         3
                     } else {
-                        if rem < 2 {
+                        if rem < 2 && !can_cross {
                             break;
                         }
                         let v = read_imm(bus, pc, in_rom);
@@ -239,11 +261,12 @@ impl Cpu {
                 0x04 | 0x0C | 0x14 | 0x1C | 0x24 | 0x2C | 0x34 | 0x3C => {
                     let dst = (op >> 3) & 7;
                     if dst == 6 {
-                        if rem < 3 {
-                            break;
-                        }
                         let hl = self.regs.hl();
-                        if !is_non_io(hl) {
+                        if rem < 3 {
+                            if !can_cross || !is_ppu_independent_write(hl) {
+                                break;
+                            }
+                        } else if !is_non_io(hl) {
                             break;
                         }
                         let v = bus.read(hl);
@@ -262,11 +285,12 @@ impl Cpu {
                 0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D => {
                     let dst = (op >> 3) & 7;
                     if dst == 6 {
-                        if rem < 3 {
-                            break;
-                        }
                         let hl = self.regs.hl();
-                        if !is_non_io(hl) {
+                        if rem < 3 {
+                            if !can_cross || !is_ppu_independent_write(hl) {
+                                break;
+                            }
+                        } else if !is_non_io(hl) {
                             break;
                         }
                         let v = bus.read(hl);
@@ -283,7 +307,7 @@ impl Cpu {
 
                 // LD rr, d16
                 0x01 | 0x11 | 0x21 | 0x31 => {
-                    if rem < 3 {
+                    if rem < 3 && !can_cross {
                         break;
                     }
                     let val = read_imm16(bus, pc, in_rom);
@@ -299,7 +323,7 @@ impl Cpu {
 
                 // INC rr / DEC rr
                 0x03 | 0x13 | 0x23 | 0x33 => {
-                    if rem < 2 {
+                    if rem < 2 && !can_cross {
                         break;
                     }
                     match (op >> 4) & 3 {
@@ -311,7 +335,7 @@ impl Cpu {
                     2
                 }
                 0x0B | 0x1B | 0x2B | 0x3B => {
-                    if rem < 2 {
+                    if rem < 2 && !can_cross {
                         break;
                     }
                     match (op >> 4) & 3 {
@@ -325,7 +349,7 @@ impl Cpu {
 
                 // ADD HL, rr
                 0x09 | 0x19 | 0x29 | 0x39 => {
-                    if rem < 2 {
+                    if rem < 2 && !can_cross {
                         break;
                     }
                     let v = match (op >> 4) & 3 {
@@ -345,15 +369,16 @@ impl Cpu {
 
                 // LD (BC/DE/HL+/HL-), A
                 0x02 | 0x12 | 0x22 | 0x32 => {
-                    if rem < 2 {
-                        break;
-                    }
                     let addr = match op {
                         0x02 => self.regs.bc(),
                         0x12 => self.regs.de(),
                         _ => self.regs.hl(),
                     };
-                    if !is_non_io(addr) {
+                    if rem < 2 {
+                        if !can_cross || !is_ppu_independent_write(addr) {
+                            break;
+                        }
+                    } else if !is_non_io(addr) {
                         break;
                     }
                     if op == 0x22 {
@@ -367,7 +392,7 @@ impl Cpu {
 
                 // LD A, (BC/DE/HL+/HL-)
                 0x0A | 0x1A | 0x2A | 0x3A => {
-                    if rem < 2 {
+                    if rem < 2 && !can_cross {
                         break;
                     }
                     let addr = match op {
@@ -389,14 +414,14 @@ impl Cpu {
 
                 // LDH (a8), A / LDH A, (a8) — 書込は HRAM 直通 + タイミング非依存 PPU レジスタ、読出は HRAM + PPU 直通
                 0xE0 => {
-                    if rem < 3 {
+                    if rem < 3 && !can_cross {
                         break;
                     }
                     let a8 = read_imm(bus, pc, in_rom);
-                    if a8 >= 0x80 && a8 != 0xFF {
+                    if a8.wrapping_sub(0x80) < 0x7F {
                         pc = pc.wrapping_add(1);
                         bus.write_hram(a8, self.regs.a());
-                    } else if is_safe_ppu_write_lo(a8) {
+                    } else if rem >= 3 && is_safe_ppu_write_lo(a8) {
                         pc = pc.wrapping_add(1);
                         bus.write_ppu_reg(a8, self.regs.a());
                     } else {
@@ -405,13 +430,14 @@ impl Cpu {
                     3
                 }
                 0xF0 => {
-                    if rem < 3 {
+                    if rem < 3 && !can_cross {
                         break;
                     }
                     let a8 = read_imm(bus, pc, in_rom);
-                    let v = if a8 >= 0x80 && a8 != 0xFF {
+                    let v = if a8.wrapping_sub(0x80) < 0x7F {
                         bus.read_hram(a8)
-                    } else if (0x40..=0x4B).contains(&a8) {
+                    } else if a8.wrapping_sub(0x40) <= 0x0B && rem >= 2 {
+                        // PPU 読出は 2 サイクル目に完了し 3 サイクル目は ROM フェッチのみのため rem==2 でも安全
                         bus.read_ppu_reg(a8)
                     } else {
                         break;
@@ -425,11 +451,15 @@ impl Cpu {
 
                 // LD (a16), A / LD A, (a16)
                 0xEA => {
-                    if rem < 4 {
+                    if rem < 4 && !can_cross {
                         break;
                     }
                     let addr = read_imm16(bus, pc, in_rom);
-                    if !is_non_io(addr) {
+                    if rem < 4 {
+                        if !is_ppu_independent_write(addr) {
+                            break;
+                        }
+                    } else if !is_non_io(addr) {
                         break;
                     }
                     pc = pc.wrapping_add(2);
@@ -437,11 +467,15 @@ impl Cpu {
                     4
                 }
                 0xFA => {
-                    if rem < 4 {
+                    if rem < 4 && !can_cross {
                         break;
                     }
                     let addr = read_imm16(bus, pc, in_rom);
-                    if !is_safe_read(addr) {
+                    if rem < 4 {
+                        if !is_ppu_independent_read(addr) {
+                            break;
+                        }
+                    } else if !is_safe_read(addr) {
                         break;
                     }
                     poll_start = pc.wrapping_sub(1);
@@ -453,13 +487,13 @@ impl Cpu {
 
                 // LD ($FF00+C), A / LD A, ($FF00+C) — 書込は HRAM + 安全 PPU 直通、読出は HRAM + PPU 直通
                 0xE2 => {
-                    if rem < 2 {
+                    if rem < 2 && !can_cross {
                         break;
                     }
                     let c = self.regs.c();
-                    if c >= 0x80 && c != 0xFF {
+                    if c.wrapping_sub(0x80) < 0x7F {
                         bus.write_hram(c, self.regs.a());
-                    } else if is_safe_ppu_write_lo(c) {
+                    } else if rem >= 2 && is_safe_ppu_write_lo(c) {
                         bus.write_ppu_reg(c, self.regs.a());
                     } else {
                         break;
@@ -467,13 +501,13 @@ impl Cpu {
                     2
                 }
                 0xF2 => {
-                    if rem < 2 {
+                    if rem < 2 && !can_cross {
                         break;
                     }
                     let c = self.regs.c();
-                    let v = if c >= 0x80 && c != 0xFF {
+                    let v = if c.wrapping_sub(0x80) < 0x7F {
                         bus.read_hram(c)
-                    } else if (0x40..=0x4B).contains(&c) {
+                    } else if c.wrapping_sub(0x40) <= 0x0B {
                         bus.read_ppu_reg(c)
                     } else {
                         break;
@@ -502,7 +536,7 @@ impl Cpu {
 
                 // ADD SP, e8 / LD HL, SP+e8
                 0xE8 => {
-                    if rem < 4 {
+                    if rem < 4 && !can_cross {
                         break;
                     }
                     let e = read_imm(bus, pc, in_rom) as i8 as i16 as u16;
@@ -516,7 +550,7 @@ impl Cpu {
                     4
                 }
                 0xF8 => {
-                    if rem < 3 {
+                    if rem < 3 && !can_cross {
                         break;
                     }
                     let e = read_imm(bus, pc, in_rom) as i8 as i16 as u16;
@@ -559,7 +593,7 @@ impl Cpu {
 
                 // LD SP, HL
                 0xF9 => {
-                    if rem < 2 {
+                    if rem < 2 && !can_cross {
                         break;
                     }
                     self.regs.sp = self.regs.hl();
@@ -624,12 +658,16 @@ impl Cpu {
 
                 // JR e8 / JR cc, e8
                 0x18 => {
-                    if rem < 3 {
+                    if rem < 3 && !can_cross {
                         break;
                     }
                     let off = read_imm(bus, pc, in_rom) as i8 as u16;
                     let target = pc.wrapping_add(1).wrapping_add(off);
-                    if !is_non_io(target) {
+                    if rem < 3 {
+                        if !is_ppu_independent_read(target) {
+                            break;
+                        }
+                    } else if !is_non_io(target) {
                         break;
                     }
                     pc = target;
@@ -638,24 +676,35 @@ impl Cpu {
                 0x20 | 0x28 | 0x30 | 0x38 => {
                     let take = self.fast_cond((op >> 3) & 3);
                     if take {
-                        if rem < 3 {
+                        if rem < 3 && !can_cross {
                             break;
                         }
                         let off = read_imm(bus, pc, in_rom) as i8 as u16;
                         let target = pc.wrapping_add(1).wrapping_add(off);
-                        if !is_non_io(target) {
+                        if rem < 3 {
+                            if !is_ppu_independent_read(target) {
+                                break;
+                            }
+                        } else if !is_non_io(target) {
                             break;
                         }
                         pc = target;
-                        if prev_poll_cyc != 0 && target == poll_start {
+                        if rem >= 3 && prev_poll_cyc != 0 && target == poll_start {
                             let loop_cyc = (prev_poll_cyc & 0xFF) + 3;
-                            let extra = (rem - 3) / loop_cyc;
+                            let avail = rem - 3;
+                            let extra = if avail < loop_cyc {
+                                0
+                            } else if loop_cyc == 8 {
+                                avail >> 3
+                            } else {
+                                avail / loop_cyc
+                            };
                             3 + extra * loop_cyc
                         } else {
                             3
                         }
                     } else {
-                        if rem < 2 {
+                        if rem < 2 && !can_cross {
                             break;
                         }
                         pc = pc.wrapping_add(1);
@@ -665,11 +714,15 @@ impl Cpu {
 
                 // JP nn / JP cc, nn / JP HL
                 0xC3 => {
-                    if rem < 4 {
+                    if rem < 4 && !can_cross {
                         break;
                     }
                     let target = read_imm16(bus, pc, in_rom);
-                    if !is_non_io(target) {
+                    if rem < 4 {
+                        if !is_ppu_independent_read(target) {
+                            break;
+                        }
+                    } else if !is_non_io(target) {
                         break;
                     }
                     pc = target;
@@ -678,23 +731,34 @@ impl Cpu {
                 0xC2 | 0xCA | 0xD2 | 0xDA => {
                     let take = self.fast_cond((op >> 3) & 3);
                     if take {
-                        if rem < 4 {
+                        if rem < 4 && !can_cross {
                             break;
                         }
                         let target = read_imm16(bus, pc, in_rom);
-                        if !is_non_io(target) {
+                        if rem < 4 {
+                            if !is_ppu_independent_read(target) {
+                                break;
+                            }
+                        } else if !is_non_io(target) {
                             break;
                         }
                         pc = target;
-                        if prev_poll_cyc != 0 && target == poll_start {
+                        if rem >= 4 && prev_poll_cyc != 0 && target == poll_start {
                             let loop_cyc = (prev_poll_cyc & 0xFF) + 4;
-                            let extra = (rem - 4) / loop_cyc;
+                            let avail = rem - 4;
+                            let extra = if avail < loop_cyc {
+                                0
+                            } else if loop_cyc == 8 {
+                                avail >> 3
+                            } else {
+                                avail / loop_cyc
+                            };
                             4 + extra * loop_cyc
                         } else {
                             4
                         }
                     } else {
-                        if rem < 3 {
+                        if rem < 3 && !can_cross {
                             break;
                         }
                         pc = pc.wrapping_add(2);
@@ -712,16 +776,20 @@ impl Cpu {
 
                 // CALL nn / CALL cc, nn
                 0xCD => {
-                    if rem < 6 {
+                    if rem < 6 && !can_cross {
                         break;
                     }
                     let sp1 = self.regs.sp.wrapping_sub(1);
                     let sp2 = self.regs.sp.wrapping_sub(2);
-                    if !is_non_io(sp1) || !is_non_io(sp2) {
-                        break;
-                    }
                     let target = read_imm16(bus, pc, in_rom);
-                    if !is_non_io(target) {
+                    if rem < 6 {
+                        if !is_ppu_independent_write(sp1)
+                            || !is_ppu_independent_write(sp2)
+                            || !is_ppu_independent_read(target)
+                        {
+                            break;
+                        }
+                    } else if !is_non_io(sp1) || !is_non_io(sp2) || !is_non_io(target) {
                         break;
                     }
                     let ret = pc.wrapping_add(2);
@@ -734,16 +802,20 @@ impl Cpu {
                 0xC4 | 0xCC | 0xD4 | 0xDC => {
                     let take = self.fast_cond((op >> 3) & 3);
                     if take {
-                        if rem < 6 {
+                        if rem < 6 && !can_cross {
                             break;
                         }
                         let sp1 = self.regs.sp.wrapping_sub(1);
                         let sp2 = self.regs.sp.wrapping_sub(2);
-                        if !is_non_io(sp1) || !is_non_io(sp2) {
-                            break;
-                        }
                         let target = read_imm16(bus, pc, in_rom);
-                        if !is_non_io(target) {
+                        if rem < 6 {
+                            if !is_ppu_independent_write(sp1)
+                                || !is_ppu_independent_write(sp2)
+                                || !is_ppu_independent_read(target)
+                            {
+                                break;
+                            }
+                        } else if !is_non_io(sp1) || !is_non_io(sp2) || !is_non_io(target) {
                             break;
                         }
                         let ret = pc.wrapping_add(2);
@@ -753,7 +825,7 @@ impl Cpu {
                         pc = target;
                         6
                     } else {
-                        if rem < 3 {
+                        if rem < 3 && !can_cross {
                             break;
                         }
                         pc = pc.wrapping_add(2);
@@ -763,18 +835,26 @@ impl Cpu {
 
                 // RET / RETI / RET cc
                 0xC9 => {
-                    if rem < 4 {
+                    if rem < 4 && !can_cross {
                         break;
                     }
                     let sp0 = self.regs.sp;
                     let sp1 = sp0.wrapping_add(1);
-                    if !is_non_io(sp0) || !is_non_io(sp1) {
+                    if rem < 4 {
+                        if !is_ppu_independent_read(sp0) || !is_ppu_independent_read(sp1) {
+                            break;
+                        }
+                    } else if !is_non_io(sp0) || !is_non_io(sp1) {
                         break;
                     }
                     let lo = bus.read(sp0) as u16;
                     let hi = bus.read(sp1) as u16;
                     let target = lo | (hi << 8);
-                    if !is_non_io(target) {
+                    if rem < 4 {
+                        if !is_ppu_independent_read(target) {
+                            break;
+                        }
+                    } else if !is_non_io(target) {
                         break;
                     }
                     self.regs.sp = sp0.wrapping_add(2);
@@ -782,18 +862,26 @@ impl Cpu {
                     4
                 }
                 0xD9 => {
-                    if rem < 4 {
+                    if rem < 4 && !can_cross {
                         break;
                     }
                     let sp0 = self.regs.sp;
                     let sp1 = sp0.wrapping_add(1);
-                    if !is_non_io(sp0) || !is_non_io(sp1) {
+                    if rem < 4 {
+                        if !is_ppu_independent_read(sp0) || !is_ppu_independent_read(sp1) {
+                            break;
+                        }
+                    } else if !is_non_io(sp0) || !is_non_io(sp1) {
                         break;
                     }
                     let lo = bus.read(sp0) as u16;
                     let hi = bus.read(sp1) as u16;
                     let target = lo | (hi << 8);
-                    if !is_non_io(target) {
+                    if rem < 4 {
+                        if !is_ppu_independent_read(target) {
+                            break;
+                        }
+                    } else if !is_non_io(target) {
                         break;
                     }
                     self.regs.sp = sp0.wrapping_add(2);
@@ -814,25 +902,33 @@ impl Cpu {
                 0xC0 | 0xC8 | 0xD0 | 0xD8 => {
                     let take = self.fast_cond((op >> 3) & 3);
                     if take {
-                        if rem < 5 {
+                        if rem < 5 && !can_cross {
                             break;
                         }
                         let sp0 = self.regs.sp;
                         let sp1 = sp0.wrapping_add(1);
-                        if !is_non_io(sp0) || !is_non_io(sp1) {
+                        if rem < 5 {
+                            if !is_ppu_independent_read(sp0) || !is_ppu_independent_read(sp1) {
+                                break;
+                            }
+                        } else if !is_non_io(sp0) || !is_non_io(sp1) {
                             break;
                         }
                         let lo = bus.read(sp0) as u16;
                         let hi = bus.read(sp1) as u16;
                         let target = lo | (hi << 8);
-                        if !is_non_io(target) {
+                        if rem < 5 {
+                            if !is_ppu_independent_read(target) {
+                                break;
+                            }
+                        } else if !is_non_io(target) {
                             break;
                         }
                         self.regs.sp = sp0.wrapping_add(2);
                         pc = target;
                         5
                     } else {
-                        if rem < 2 {
+                        if rem < 2 && !can_cross {
                             break;
                         }
                         2
@@ -841,12 +937,16 @@ impl Cpu {
 
                 // RST n
                 0xC7 | 0xCF | 0xD7 | 0xDF | 0xE7 | 0xEF | 0xF7 | 0xFF => {
-                    if rem < 4 {
+                    if rem < 4 && !can_cross {
                         break;
                     }
                     let sp1 = self.regs.sp.wrapping_sub(1);
                     let sp2 = self.regs.sp.wrapping_sub(2);
-                    if !is_non_io(sp1) || !is_non_io(sp2) {
+                    if rem < 4 {
+                        if !is_ppu_independent_write(sp1) || !is_ppu_independent_write(sp2) {
+                            break;
+                        }
+                    } else if !is_non_io(sp1) || !is_non_io(sp2) {
                         break;
                     }
                     bus.write(sp1, (pc >> 8) as u8);
@@ -858,12 +958,16 @@ impl Cpu {
 
                 // PUSH rr
                 0xC5 | 0xD5 | 0xE5 | 0xF5 => {
-                    if rem < 4 {
+                    if rem < 4 && !can_cross {
                         break;
                     }
                     let sp1 = self.regs.sp.wrapping_sub(1);
                     let sp2 = self.regs.sp.wrapping_sub(2);
-                    if !is_non_io(sp1) || !is_non_io(sp2) {
+                    if rem < 4 {
+                        if !is_ppu_independent_write(sp1) || !is_ppu_independent_write(sp2) {
+                            break;
+                        }
+                    } else if !is_non_io(sp1) || !is_non_io(sp2) {
                         break;
                     }
                     let val = match (op >> 4) & 3 {
@@ -880,12 +984,16 @@ impl Cpu {
 
                 // POP rr
                 0xC1 | 0xD1 | 0xE1 | 0xF1 => {
-                    if rem < 3 {
+                    if rem < 3 && !can_cross {
                         break;
                     }
                     let sp0 = self.regs.sp;
                     let sp1 = sp0.wrapping_add(1);
-                    if !is_non_io(sp0) || !is_non_io(sp1) {
+                    if rem < 3 {
+                        if !is_ppu_independent_read(sp0) || !is_ppu_independent_read(sp1) {
+                            break;
+                        }
+                    } else if !is_non_io(sp0) || !is_non_io(sp1) {
                         break;
                     }
                     let lo = bus.read(sp0) as u16;
@@ -908,7 +1016,7 @@ impl Cpu {
                     let kind = cb >> 6;
                     let bit = (cb >> 3) & 7;
                     if r != 6 {
-                        if rem < 2 {
+                        if rem < 2 && !can_cross {
                             break;
                         }
                         pc = pc.wrapping_add(1);
@@ -940,7 +1048,15 @@ impl Cpu {
                     } else {
                         let hl = self.regs.hl();
                         if kind == 1 {
-                            if rem < 3 || !is_safe_read(hl) {
+                            if rem < 3 {
+                                // BIT b,(HL) は 2 サイクル目に読出完了・3 サイクル目は ROM フェッチのみ
+                                if !can_cross
+                                    || !(is_ppu_independent_read(hl)
+                                        || (rem >= 2 && is_safe_read(hl)))
+                                {
+                                    break;
+                                }
+                            } else if !is_safe_read(hl) {
                                 break;
                             }
                             poll_start = pc.wrapping_sub(1);
@@ -950,7 +1066,11 @@ impl Cpu {
                             self.bit_test(v, bit);
                             3
                         } else {
-                            if rem < 4 || !is_non_io(hl) {
+                            if rem < 4 {
+                                if !can_cross || !is_ppu_independent_write(hl) {
+                                    break;
+                                }
+                            } else if !is_non_io(hl) {
                                 break;
                             }
                             pc = pc.wrapping_add(1);

@@ -141,34 +141,38 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
 
         *pending_apu += av_cycles;
 
-        self.mmu.ppu.hblank_trigger = false;
         let mut frame_ready = false;
         let mut quit = false;
-        if self.mmu.ppu.advance(av_cycles) {
-            if *pending_apu > 0 {
-                self.mmu.apu.advance(*pending_apu, &mut self.audio);
-                *pending_apu = 0;
+        if av_cycles < self.mmu.ppu.cycles_to_next_event() {
+            self.mmu.ppu.advance(av_cycles);
+        } else {
+            self.mmu.ppu.hblank_trigger = false;
+            if self.mmu.ppu.advance(av_cycles) {
+                if *pending_apu > 0 {
+                    self.mmu.apu.advance(*pending_apu, &mut self.audio);
+                    *pending_apu = 0;
+                }
+                self.display.draw(self.mmu.ppu.pixel_buffer());
+                let btn = self.input.poll();
+                if btn.quit {
+                    quit = true;
+                }
+                self.mmu.update_joypad(&btn);
+                frame_ready = true;
             }
-            self.display.draw(self.mmu.ppu.pixel_buffer());
-            let btn = self.input.poll();
-            if btn.quit {
-                quit = true;
+            if self.mmu.ppu.vblank_irq {
+                self.mmu.ppu.vblank_irq = false;
+                self.mmu.if_ |= 0x01;
             }
-            self.mmu.update_joypad(&btn);
-            frame_ready = true;
+            if self.mmu.ppu.stat_irq {
+                self.mmu.ppu.stat_irq = false;
+                self.mmu.if_ |= 0x02;
+            }
+            if self.mmu.ppu.hblank_trigger {
+                self.mmu.step_hblank_dma();
+            }
         }
-        if self.mmu.ppu.vblank_irq {
-            self.mmu.ppu.vblank_irq = false;
-            self.mmu.if_ |= 0x01;
-        }
-        if self.mmu.ppu.stat_irq {
-            self.mmu.ppu.stat_irq = false;
-            self.mmu.if_ |= 0x02;
-        }
-        if self.mmu.ppu.hblank_trigger {
-            self.mmu.step_hblank_dma();
-        }
-        if *pending_apu >= 256 {
+        if *pending_apu >= 1024 {
             self.mmu.apu.advance(*pending_apu, &mut self.audio);
             *pending_apu = 0;
         }
@@ -240,7 +244,10 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             if self.cpu.can_run_fast(pending) {
                 let budget = self.cycles_to_next_event(ds).min(1024);
                 if budget > 0 {
-                    let spent = self.cpu.run_fast(&mut self.mmu, budget);
+                    let allow_overshoot = !self.mmu.ppu.is_vsync_next()
+                        && !self.mmu.has_pending_hblank_dma()
+                        && self.mmu.timer.tma != 0xFF;
+                    let spent = self.cpu.run_fast(&mut self.mmu, budget, allow_overshoot);
                     if spent > 0 {
                         let (frame_ready, quit) =
                             self.advance_timer_ppu(spent, ds, &mut pending_apu);
@@ -252,7 +259,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                             };
                         }
                         let new_pending = self.mmu.ie & self.mmu.if_ & 0x1F;
-                        if spent == budget || (self.cpu.ime && new_pending != 0) {
+                        if spent >= budget || (self.cpu.ime && new_pending != 0) {
                             continue;
                         }
                     }
@@ -313,7 +320,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                     if self.mmu.ppu.hblank_trigger {
                         self.mmu.step_hblank_dma();
                     }
-                    if pending_apu >= 256 {
+                    if pending_apu >= 1024 {
                         self.mmu.apu.advance(pending_apu, &mut self.audio);
                         pending_apu = 0;
                     }
@@ -767,6 +774,102 @@ mod tests {
 
             unsafe {
                 slot.assume_init_drop();
+            }
+        }
+    }
+
+    /// `run_fast` の安全な境界またぎ（`allow_overshoot`）が、CALL/PUSH/POP/RET/LDH/BIT の
+    /// 連続実行や高速 Timer (`TMA=0xFE` またぎ有効 / `TMA=0xFF` またぎ抑止)・VSync 境界を
+    /// 含む DMG / CGB 2x 両方で `GameBoy::step()` と 100% ビット完全一致することを検証する。
+    #[test]
+    fn boundary_overshoot_and_tma_ff_match_step_exactly() {
+        for cgb in [false, true] {
+            for tma in [0xFEu8, 0xFFu8] {
+                let mut rom = vec![0x00u8; 0x8000];
+                if cgb {
+                    rom[0x0143] = 0x80;
+                }
+                // Timer ISR (0x0050): PUSH AF; LDH A,($81); INC A; LDH ($81),A; POP AF; RETI
+                let timer_isr: &[u8] = &[0xF5, 0xF0, 0x81, 0x3C, 0xE0, 0x81, 0xF1, 0xD9];
+                rom[0x0050..0x0050 + timer_isr.len()].copy_from_slice(timer_isr);
+                // Subroutine (0x0200): PUSH BC; INC BC; POP BC; RET
+                let sub: &[u8] = &[0xC5, 0x03, 0xC1, 0xC9];
+                rom[0x0200..0x0200 + sub.len()].copy_from_slice(sub);
+
+                rom[0x0100..0x0103].copy_from_slice(&[0xC3, 0x50, 0x01]);
+                let mut p = 0x0150usize;
+                fn emit(rom: &mut [u8], p: &mut usize, bytes: &[u8]) {
+                    rom[*p..*p + bytes.len()].copy_from_slice(bytes);
+                    *p += bytes.len();
+                }
+                emit(&mut rom, &mut p, &[0x31, 0x00, 0xD0]); // LD SP, $D000
+                if cgb {
+                    emit(&mut rom, &mut p, &[0x3E, 0x01, 0xE0, 0x4D, 0x10, 0x00]); // KEY1=1; STOP (2x)
+                }
+                // Timer (262144Hz, TMA=0xFE or 0xFF) + Timer IRQ 有効
+                emit(&mut rom, &mut p, &[0x3E, tma, 0xE0, 0x06, 0x3E, 0x05, 0xE0, 0x07]);
+                emit(&mut rom, &mut p, &[0x3E, 0x04, 0xE0, 0xFF, 0xFB]);
+                emit(&mut rom, &mut p, &[0x21, 0x41, 0xFF]); // HL = STAT
+
+                // ループ: 6M CALL + 3M LDH A,(LY) + 3M BIT 1,(HL) + 2M CP + 3M JR で全オフセットをまたぐ
+                let loop_addr = p;
+                emit(&mut rom, &mut p, &[0xCD, 0x00, 0x02]); // CALL $0200 (6M)
+                emit(&mut rom, &mut p, &[0xF0, 0x44]);       // LDH A, ($44) (3M)
+                emit(&mut rom, &mut p, &[0xCB, 0x4E]);       // BIT 1, (HL) (3M)
+                emit(&mut rom, &mut p, &[0xFE, 0x90]);       // CP $90 (2M)
+                emit(&mut rom, &mut p, &[0xE0, 0x80]);       // LDH ($80), A (3M HRAM)
+                let rel = (loop_addr as isize - (p as isize + 2)) as u8;
+                emit(&mut rom, &mut p, &[0x18, rel]);        // JR loop_addr (3M)
+
+                let mut gb_ref = GameBoy::new(
+                    Mmu::new(Bootrom::disabled(), VecCart(rom.clone())),
+                    CaptureDisplay { frames: Vec::new() },
+                    CaptureAudio { samples: Vec::new() },
+                    NullInput,
+                );
+                let mut gb_fast = GameBoy::new(
+                    Mmu::new(Bootrom::disabled(), VecCart(rom)),
+                    CaptureDisplay { frames: Vec::new() },
+                    CaptureAudio { samples: Vec::new() },
+                    NullInput,
+                );
+
+                for frame in 0..2 {
+                    while !gb_ref.step().frame_ready {}
+                    assert!(gb_fast.run_frame().frame_ready);
+                    assert_eq!(
+                        gb_fast.debug_cpu(),
+                        gb_ref.debug_cpu(),
+                        "cpu mismatch cgb={cgb} tma={tma:#04x} frame={frame}"
+                    );
+                    assert_eq!(
+                        gb_fast.debug_regs(),
+                        gb_ref.debug_regs(),
+                        "regs mismatch cgb={cgb} tma={tma:#04x} frame={frame}"
+                    );
+                    assert_eq!(
+                        gb_fast.mmu().read(0xFF80),
+                        gb_ref.mmu().read(0xFF80),
+                        "hram80 mismatch cgb={cgb} tma={tma:#04x} frame={frame}"
+                    );
+                    assert_eq!(
+                        gb_fast.mmu().read(0xFF81),
+                        gb_ref.mmu().read(0xFF81),
+                        "hram81 mismatch cgb={cgb} tma={tma:#04x} frame={frame}"
+                    );
+                    assert_eq!(
+                        gb_fast.mmu().read(0xFF04),
+                        gb_ref.mmu().read(0xFF04),
+                        "DIV mismatch cgb={cgb} tma={tma:#04x} frame={frame}"
+                    );
+                    assert_eq!(
+                        gb_fast.mmu().read(0xFF05),
+                        gb_ref.mmu().read(0xFF05),
+                        "TIMA mismatch cgb={cgb} tma={tma:#04x} frame={frame}"
+                    );
+                }
+                assert_eq!(gb_fast.display.frames, gb_ref.display.frames);
+                assert_eq!(gb_fast.audio.samples, gb_ref.audio.samples);
             }
         }
     }

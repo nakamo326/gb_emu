@@ -160,6 +160,12 @@ impl<C: CartridgeBus> Mmu<C> {
         }
     }
 
+    /// HBlank DMA が進行中か（境界またぎの可否判定に使用）。
+    #[inline(always)]
+    pub fn has_pending_hblank_dma(&self) -> bool {
+        self.hdma_hblank_mode && self.hdma_remaining > 0
+    }
+
     /// HBlank タイミングで 16 バイトブロックを VRAM に転送する（HBlank DMA）。
     /// PPU の hblank_trigger が立っているタイミングで GameBoy::step から呼ぶ。
     pub fn step_hblank_dma(&mut self) {
@@ -269,10 +275,10 @@ impl<C: CartridgeBus> Mmu<C> {
             }
             return self.bootrom.read(addr);
         }
-        if addr >= 0xC000 && addr < 0xFE00 {
+        if addr.wrapping_sub(0xC000) < 0x3E00 {
             return self.wram.read(addr);
         }
-        if addr >= 0xFF80 && addr < 0xFFFF {
+        if addr.wrapping_sub(0xFF80) < 0x7F {
             return self.hram.read(addr);
         }
         self.read_slow(addr)
@@ -311,11 +317,11 @@ impl<C: CartridgeBus> Mmu<C> {
 
     #[inline(always)]
     pub fn write(&mut self, addr: u16, val: u8) {
-        if addr >= 0xC000 && addr < 0xFE00 {
+        if addr.wrapping_sub(0xC000) < 0x3E00 {
             self.wram.write(addr, val);
             return;
         }
-        if addr >= 0xFF80 && addr < 0xFFFF {
+        if addr.wrapping_sub(0xFF80) < 0x7F {
             self.hram.write(addr, val);
             return;
         }

@@ -957,19 +957,31 @@ impl Ppu {
         }
     }
 
-    /// `n` 通常 M-cycle 進める（呼び出し側は `n <= cycles_to_next_event()` を保証すること）。
+    /// 次のモード遷移がフレーム完成 (VSync: VBlank 最終ライン ly=153→0) か。
+    #[inline(always)]
+    pub fn is_vsync_next(&self) -> bool {
+        self.mode == Mode::VBlank && self.ly == 153
+    }
+
+    /// `n` 通常 M-cycle 進める（最大 1 回のモード遷移まで超過可: 次モードの cycle >= 20 のため安全）。
     /// フレーム完成 (VSync) で true を返す。
     #[inline(always)]
     pub fn advance(&mut self, n: u32) -> bool {
         if n == 0 || self.lcdc & PPU_ENABLE == 0 {
             return false;
         }
-        if n < self.cycle as u32 {
-            self.cycle -= n as u8;
+        let c = self.cycle as u32;
+        if n < c {
+            self.cycle = (c - n) as u8;
             return false;
         }
+        let overshoot = n - c;
         self.cycle = 1;
-        self.emulate_cycle()
+        let vsync = self.emulate_cycle();
+        if overshoot > 0 {
+            self.cycle -= overshoot as u8;
+        }
+        vsync
     }
 
     #[inline(always)]
