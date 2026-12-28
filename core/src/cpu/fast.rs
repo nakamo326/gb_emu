@@ -27,12 +27,6 @@ fn is_safe_read(addr: u16) -> bool {
     is_non_io(addr) || (0xFF40..=0xFF4B).contains(&addr)
 }
 
-/// `$FF00 + offset` 形式 (`LDH A, (a8)` / `LD A, ($FF00+C)`) の安全な読み出しオフセットか。
-#[inline(always)]
-fn is_safe_high_read(offset: u8) -> bool {
-    (offset >= 0x80 && offset != 0xFF) || (0x40..=0x4B).contains(&offset)
-}
-
 /// 命令オペランド読出 (最大 +2 バイト) と次 fetch がすべて非 I/O 域に収まる PC か。
 #[inline(always)]
 fn is_safe_pc(pc: u16) -> bool {
@@ -343,7 +337,7 @@ impl Cpu {
                         0x1A => self.regs.de(),
                         _ => self.regs.hl(),
                     };
-                    if !is_non_io(addr) {
+                    if !is_safe_read(addr) {
                         break;
                     }
                     if op == 0x2A {
@@ -355,7 +349,7 @@ impl Cpu {
                     2
                 }
 
-                // LDH (a8), A / LDH A, (a8) — 書込は HRAM のみ、読出は HRAM + 予算内不変 PPU レジスタを高速実行
+                // LDH (a8), A / LDH A, (a8) — 書込は HRAM 直通、読出は HRAM 直通 + 予算内不変 PPU レジスタ
                 0xE0 => {
                     if rem < 3 {
                         break;
@@ -365,7 +359,7 @@ impl Cpu {
                         break;
                     }
                     self.regs.pc = pc.wrapping_add(1);
-                    bus.write(0xFF00 | a8 as u16, self.regs.a);
+                    bus.write_hram(a8, self.regs.a);
                     3
                 }
                 0xF0 => {
@@ -373,11 +367,15 @@ impl Cpu {
                         break;
                     }
                     let a8 = bus.read(pc);
-                    if !is_safe_high_read(a8) {
+                    let v = if a8 >= 0x80 && a8 != 0xFF {
+                        bus.read_hram(a8)
+                    } else if (0x40..=0x4B).contains(&a8) {
+                        bus.read(0xFF00 | a8 as u16)
+                    } else {
                         break;
-                    }
+                    };
                     self.regs.pc = pc.wrapping_add(1);
-                    self.regs.a = bus.read(0xFF00 | a8 as u16);
+                    self.regs.a = v;
                     3
                 }
 
@@ -411,7 +409,7 @@ impl Cpu {
                     4
                 }
 
-                // LD ($FF00+C), A / LD A, ($FF00+C) — 書込は HRAM のみ、読出は HRAM + 予算内不変 PPU レジスタ
+                // LD ($FF00+C), A / LD A, ($FF00+C) — 書込は HRAM 直通、読出は HRAM 直通 + 予算内不変 PPU レジスタ
                 0xE2 => {
                     if rem < 2 {
                         break;
@@ -420,7 +418,7 @@ impl Cpu {
                     if c < 0x80 || c == 0xFF {
                         break;
                     }
-                    bus.write(0xFF00 | c as u16, self.regs.a);
+                    bus.write_hram(c, self.regs.a);
                     2
                 }
                 0xF2 => {
@@ -428,10 +426,14 @@ impl Cpu {
                         break;
                     }
                     let c = self.regs.c;
-                    if !is_safe_high_read(c) {
+                    let v = if c >= 0x80 && c != 0xFF {
+                        bus.read_hram(c)
+                    } else if (0x40..=0x4B).contains(&c) {
+                        bus.read(0xFF00 | c as u16)
+                    } else {
                         break;
-                    }
-                    self.regs.a = bus.read(0xFF00 | c as u16);
+                    };
+                    self.regs.a = v;
                     2
                 }
 
@@ -706,7 +708,7 @@ impl Cpu {
                     }
                 }
 
-                // RET / RET cc
+                // RET / RETI / RET cc
                 0xC9 => {
                     if rem < 4 {
                         break;
@@ -725,6 +727,33 @@ impl Cpu {
                     self.regs.sp = sp0.wrapping_add(2);
                     self.regs.pc = target;
                     4
+                }
+                0xD9 => {
+                    if rem < 4 {
+                        break;
+                    }
+                    let sp0 = self.regs.sp;
+                    let sp1 = sp0.wrapping_add(1);
+                    if !is_non_io(sp0) || !is_non_io(sp1) {
+                        break;
+                    }
+                    let lo = bus.read(sp0) as u16;
+                    let hi = bus.read(sp1) as u16;
+                    let target = lo | (hi << 8);
+                    if !is_non_io(target) {
+                        break;
+                    }
+                    self.regs.sp = sp0.wrapping_add(2);
+                    self.regs.pc = target;
+                    self.ime = true;
+                    // 次命令のオーバーラップ fetch 後、ペンディング割り込みがあれば即座に厳密パスへ渡す
+                    self.opcode = bus.read(target);
+                    self.regs.pc = target.wrapping_add(1);
+                    spent += 4;
+                    if (bus.ie() & bus.if_() & 0x1F) != 0 {
+                        break;
+                    }
+                    continue;
                 }
                 0xC0 | 0xC8 | 0xD0 | 0xD8 => {
                     let take = self.fast_cond((op >> 3) & 3);

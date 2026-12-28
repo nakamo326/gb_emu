@@ -13,6 +13,16 @@ use crate::wram::WRam;
 pub trait MemoryBus {
     fn read(&self, addr: u16) -> u8;
     fn write(&mut self, addr: u16, val: u8);
+    /// HRAM (`0xFF80..=0xFFFE`) 直通読み出し（`offset` は `0x80..=0xFE`）。
+    #[inline(always)]
+    fn read_hram(&self, offset: u8) -> u8 {
+        self.read(0xFF00 | offset as u16)
+    }
+    /// HRAM (`0xFF80..=0xFFFE`) 直通書き込み（`offset` は `0x80..=0xFE`）。
+    #[inline(always)]
+    fn write_hram(&mut self, offset: u8, val: u8) {
+        self.write(0xFF00 | offset as u16, val);
+    }
     fn if_(&self) -> u8;
     fn set_if(&mut self, val: u8);
     fn ie(&self) -> u8;
@@ -419,6 +429,14 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     #[inline(always)]
     fn write(&mut self, addr: u16, val: u8) {
         Mmu::write(self, addr, val)
+    }
+    #[inline(always)]
+    fn read_hram(&self, offset: u8) -> u8 {
+        self.hram.read(offset as u16)
+    }
+    #[inline(always)]
+    fn write_hram(&mut self, offset: u8, val: u8) {
+        self.hram.write(offset as u16, val);
     }
     #[inline(always)]
     fn if_(&self) -> u8 {

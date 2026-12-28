@@ -174,7 +174,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
 
             // 1. HALT 中かつ割り込み未発生: 次の PPU/Timer イベントまで丸ごとスキップ
             if self.cpu.is_halted() && self.cpu.is_done() && pending == 0 {
-                let skip = self.cycles_to_next_event(ds).min(256).max(1);
+                let skip = self.cycles_to_next_event(ds).min(2048).max(1);
                 let (frame_ready, quit) = self.advance_timer_ppu(skip, ds, &mut pending_apu);
                 if frame_ready || quit {
                     return StepResult {
@@ -495,11 +495,13 @@ mod tests {
         let rel = (wait_vblank as isize - (p as isize + 2)) as u8;
         emit(&mut rom, &mut p, &[0x38, rel]);        // JR C, wait_vblank
 
-        // 4) LD A, ($FF44) + LD A, ($FF00+C) の読み出し・WRAM/SCX 更新 + HALT
+        // 4) LD A, ($FF44) + LD A, ($FF00+C) + LD A, (BC) の読み出し・WRAM/SCX 更新 + HALT
         emit(&mut rom, &mut p, &[0xFA, 0x44, 0xFF]); // LD A, ($FF44)
         emit(&mut rom, &mut p, &[0xEA, 0x01, 0xC0]); // LD ($C001), A
         emit(&mut rom, &mut p, &[0x0E, 0x44]);       // LD C, $44
         emit(&mut rom, &mut p, &[0xF2]);             // LD A, ($FF00+C)
+        emit(&mut rom, &mut p, &[0x01, 0x44, 0xFF]); // LD BC, $FF44
+        emit(&mut rom, &mut p, &[0x0A]);             // LD A, (BC)
         emit(&mut rom, &mut p, &[0xEA, 0x02, 0xC0]); // LD ($C002), A
         emit(&mut rom, &mut p, &[0xFA, 0x00, 0xC0]); // LD A, ($C000)
         emit(&mut rom, &mut p, &[0x3C]);             // INC A
