@@ -76,16 +76,29 @@ impl Cpu {
         let mut spent: u32 = 0;
         let mut pc = self.regs.pc;
         let mut op = self.opcode;
+        // 予算内不変ポーリングループ（LY/STAT/HRAM フラグ待ち等）の検出状態。
+        // - 0: 未追跡
+        // - 1..=31: A ロード命令で開始（純粋テスト ALU/BIT 命令をチェイン可能）
+        // - 0x100 | cyc: BIT b,(HL) で開始（直後の条件分岐のみ許可）
+        let mut poll_start: u16 = 0;
+        let mut poll_cyc: u32 = 0;
 
         while spent < max_cycles {
             let rem = max_cycles - spent;
             if !is_safe_pc(pc) {
                 break;
             }
+            let prev_poll_cyc = poll_cyc;
+            poll_cyc = 0;
 
             let cyc: u32 = match op {
                 // NOP
-                0x00 => 1,
+                0x00 => {
+                    if prev_poll_cyc != 0 && prev_poll_cyc < 32 {
+                        poll_cyc = prev_poll_cyc + 1;
+                    }
+                    1
+                }
 
                 // LD r, r' / LD r, (HL) / LD (HL), r (0x76 = HALT は除外)
                 0x40..=0x75 | 0x77..=0x7F => {
@@ -101,6 +114,10 @@ impl Cpu {
                         }
                         let v = bus.read(hl);
                         self.fast_set_r8(dst, v);
+                        if dst == 7 {
+                            poll_start = pc.wrapping_sub(1);
+                            poll_cyc = 2;
+                        }
                         2
                     } else if dst == 6 {
                         if rem < 2 {
@@ -138,6 +155,9 @@ impl Cpu {
                     } else {
                         let v = self.fast_get_r8(src);
                         self.fast_alu(alu_op, v);
+                        if prev_poll_cyc != 0 && prev_poll_cyc < 32 && alu_op != 1 && alu_op != 3 {
+                            poll_cyc = prev_poll_cyc + 1;
+                        }
                         1
                     }
                 }
@@ -149,7 +169,11 @@ impl Cpu {
                     }
                     let v = bus.read(pc);
                     pc = pc.wrapping_add(1);
-                    self.fast_alu((op >> 3) & 7, v);
+                    let alu_op = (op >> 3) & 7;
+                    self.fast_alu(alu_op, v);
+                    if prev_poll_cyc != 0 && prev_poll_cyc < 32 && alu_op != 1 && alu_op != 3 {
+                        poll_cyc = prev_poll_cyc + 2;
+                    }
                     2
                 }
 
@@ -358,6 +382,8 @@ impl Cpu {
                     } else {
                         break;
                     };
+                    poll_start = pc.wrapping_sub(1);
+                    poll_cyc = 3;
                     pc = pc.wrapping_add(1);
                     self.regs.set_a(v);
                     3
@@ -388,6 +414,8 @@ impl Cpu {
                     if !is_safe_read(addr) {
                         break;
                     }
+                    poll_start = pc.wrapping_sub(1);
+                    poll_cyc = 4;
                     pc = pc.wrapping_add(2);
                     self.regs.set_a(bus.read(addr));
                     4
@@ -417,6 +445,8 @@ impl Cpu {
                     } else {
                         break;
                     };
+                    poll_start = pc.wrapping_sub(1);
+                    poll_cyc = 2;
                     self.regs.set_a(v);
                     2
                 }
@@ -586,7 +616,13 @@ impl Cpu {
                             break;
                         }
                         pc = target;
-                        3
+                        if prev_poll_cyc != 0 && target == poll_start {
+                            let loop_cyc = (prev_poll_cyc & 0xFF) + 3;
+                            let extra = (rem - 3) / loop_cyc;
+                            3 + extra * loop_cyc
+                        } else {
+                            3
+                        }
                     } else {
                         if rem < 2 {
                             break;
@@ -623,7 +659,13 @@ impl Cpu {
                             break;
                         }
                         pc = target;
-                        4
+                        if prev_poll_cyc != 0 && target == poll_start {
+                            let loop_cyc = (prev_poll_cyc & 0xFF) + 4;
+                            let extra = (rem - 4) / loop_cyc;
+                            4 + extra * loop_cyc
+                        } else {
+                            4
+                        }
                     } else {
                         if rem < 3 {
                             break;
@@ -858,7 +900,12 @@ impl Cpu {
                                 };
                                 self.fast_set_r8(r, nv);
                             }
-                            1 => self.bit_test(v, bit),
+                            1 => {
+                                self.bit_test(v, bit);
+                                if r == 7 && prev_poll_cyc != 0 && prev_poll_cyc < 32 {
+                                    poll_cyc = prev_poll_cyc + 2;
+                                }
+                            }
                             2 => self.fast_set_r8(r, v & !(1 << bit)),
                             _ => self.fast_set_r8(r, v | (1 << bit)),
                         }
@@ -869,6 +916,8 @@ impl Cpu {
                             if rem < 3 || !is_safe_read(hl) {
                                 break;
                             }
+                            poll_start = pc.wrapping_sub(1);
+                            poll_cyc = 0x100 | 3;
                             pc = pc.wrapping_add(1);
                             let v = bus.read(hl);
                             self.bit_test(v, bit);

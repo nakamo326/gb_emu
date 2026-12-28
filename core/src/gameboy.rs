@@ -188,7 +188,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
 
             // 2. 命令単位の高速一括実行: 次の Timer/PPU イベントまで I/O 外の命令を一気に進める
             if self.cpu.can_run_fast(pending) {
-                let budget = self.cycles_to_next_event(ds).min(256);
+                let budget = self.cycles_to_next_event(ds).min(1024);
                 if budget > 0 {
                     let spent = self.cpu.run_fast(&mut self.mmu, budget);
                     if spent > 0 {
@@ -488,14 +488,34 @@ mod tests {
         let rel = (wait_stat_bit as isize - (p as isize + 2)) as u8;
         emit(&mut rom, &mut p, &[0x20, rel]);        // JR NZ, wait_stat_bit
 
-        // 3) LDH A, ($44) で LY >= 144 (VBlank) をポーリング
+        // 3) LDH A, ($41); AND $03; CP $02; JP NZ, wait_mode2 (2段チェイン + JP cc ポーリング)
+        let wait_mode2 = p;
+        emit(&mut rom, &mut p, &[0xF0, 0x41]);       // LDH A, ($41) (STAT)
+        emit(&mut rom, &mut p, &[0xE6, 0x03]);       // AND $03
+        emit(&mut rom, &mut p, &[0xFE, 0x02]);       // CP $02
+        emit(
+            &mut rom,
+            &mut p,
+            &[0xC2, (wait_mode2 & 0xFF) as u8, (wait_mode2 >> 8) as u8],
+        ); // JP NZ, wait_mode2
+
+        // 4) LDH A, ($44) で LY >= 144 (VBlank) をポーリング
         let wait_vblank = p;
         emit(&mut rom, &mut p, &[0xF0, 0x44]);       // LDH A, ($44) (LY)
         emit(&mut rom, &mut p, &[0xFE, 0x90]);       // CP $90
         let rel = (wait_vblank as isize - (p as isize + 2)) as u8;
         emit(&mut rom, &mut p, &[0x38, rel]);        // JR C, wait_vblank
 
-        // 4) LD A, ($FF44) + LD A, ($FF00+C) + LD A, (BC) の読み出し・WRAM/SCX 更新 + HALT
+        // 5) HRAM フラグ待ち (VBlank ISR が HRAM[$80] を進めるまでスピン待機)
+        emit(&mut rom, &mut p, &[0xF0, 0x80]);       // LDH A, ($80)
+        emit(&mut rom, &mut p, &[0x47]);             // LD B, A
+        let wait_hram = p;
+        emit(&mut rom, &mut p, &[0xF0, 0x80]);       // LDH A, ($80)
+        emit(&mut rom, &mut p, &[0xB8]);             // CP B
+        let rel = (wait_hram as isize - (p as isize + 2)) as u8;
+        emit(&mut rom, &mut p, &[0x28, rel]);        // JR Z, wait_hram
+
+        // 6) LD A, ($FF44) + LD A, ($FF00+C) + LD A, (BC) の読み出し・WRAM/SCX 更新 + HALT
         emit(&mut rom, &mut p, &[0xFA, 0x44, 0xFF]); // LD A, ($FF44)
         emit(&mut rom, &mut p, &[0xEA, 0x01, 0xC0]); // LD ($C001), A
         emit(&mut rom, &mut p, &[0x0E, 0x44]);       // LD C, $44
@@ -524,5 +544,58 @@ mod tests {
     fn run_frame_matches_step_exactly_cgb_double_speed() {
         let rom = build_polling_rom(true);
         assert_step_and_run_frame_identical(&rom, 3, true);
+    }
+
+    #[test]
+    fn polling_warp_reduces_rom_reads_while_matching_step() {
+        use core::cell::Cell;
+        struct CountingCart {
+            rom: Vec<u8>,
+            reads: Cell<usize>,
+        }
+        impl CartridgeBus for CountingCart {
+            fn read(&self, addr: u16) -> u8 {
+                self.reads.set(self.reads.get() + 1);
+                self.rom.get(addr as usize).copied().unwrap_or(0xFF)
+            }
+            fn write(&mut self, _addr: u16, _val: u8) {}
+        }
+
+        let rom = build_polling_rom(false);
+        let mut gb_ref = GameBoy::new(
+            Mmu::new(
+                Bootrom::disabled(),
+                CountingCart { rom: rom.clone(), reads: Cell::new(0) },
+            ),
+            CaptureDisplay { frames: Vec::new() },
+            CaptureAudio { samples: Vec::new() },
+            NullInput,
+        );
+        let mut gb_fast = GameBoy::new(
+            Mmu::new(
+                Bootrom::disabled(),
+                CountingCart { rom, reads: Cell::new(0) },
+            ),
+            CaptureDisplay { frames: Vec::new() },
+            CaptureAudio { samples: Vec::new() },
+            NullInput,
+        );
+
+        for _ in 0..2 {
+            while !gb_ref.step().frame_ready {}
+            assert!(gb_fast.run_frame().frame_ready);
+        }
+
+        let ref_reads = gb_ref.mmu().cart.reads.get();
+        let fast_reads = gb_fast.mmu().cart.reads.get();
+        assert_eq!(gb_fast.debug_cpu(), gb_ref.debug_cpu());
+        assert_eq!(gb_fast.debug_regs(), gb_ref.debug_regs());
+        assert_eq!(gb_fast.display.frames, gb_ref.display.frames);
+        assert_eq!(gb_fast.audio.samples, gb_ref.audio.samples);
+        // ポーリング待機ループのワープにより冗長な ROM フェッチが大幅に削減されていること
+        assert!(
+            fast_reads * 2 < ref_reads,
+            "expected polling warp to cut ROM reads by >50%, ref={ref_reads} fast={fast_reads}"
+        );
     }
 }
