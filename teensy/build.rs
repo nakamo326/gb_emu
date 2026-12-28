@@ -40,27 +40,28 @@ fn build_runtime() {
     // 7936 KiB (= 8,126,464 byte) を確保する (末尾は EEPROM エミュレーション等に使われる)。
     RuntimeBuilder::from_flexspi(Family::Imxrt1060, 7936 * 1024)
         // FlexRAM 512 KB = 16 バンク(各32KB)を ITCM/DTCM に配分 (OCRAM は専用 OCRAM2 を使用)
-        // CGB 対応で GameBoy 構造体が増大 (PPU VRAM 16KB + buffer 46KB + bg_pixel_buffer 23KB
-        // + WRAM 32KB = ~118KB) したため、ITCM を 128KB に縮小し DTCM を 384KB に拡張した。
+        // CGB 対応で GameBoy 構造体が増大 (PPU VRAM 16KB + buffer 46KB + WRAM 32KB = ~95KB;
+        // bg_pixel_buffer はスキャンライン化により 23KB → 160B へ削減済み) したため、
+        // ITCM を 128KB、DTCM を 384KB に配分している。
         // CART_RAM (32KB) は OCRAM (.uninit セクション) に移動済みのため DTCM には不要。
-        // DTCM 使用量: スタック 256KB + FB 90KB + misc 10KB = 356KB < 384KB
+        // DTCM 使用量 (real-cart): スタック 256KB + FB/BSS ~102KB + .rodata ~12KB + .data ~4KB ≈ 374KB < 384KB
         .flexram_banks(FlexRamBanks {
             ocram: 0,
             itcm: 4,  // 128 KB: コード(.text)
-            dtcm: 12, // 384 KB: ベクタ・スタック・静的変数・フレームバッファ
+            dtcm: 12, // 384 KB: ベクタ・スタック・静的変数・フレームバッファ・(real-cart 時) LUT(.rodata)
         })
         .stack(Memory::Dtcm)
-        // GameBoy 構造体 (~118KB) + LLVM が生成する初期化時の一時コピー (~120KB) を
-        // 収めるためスタックを 256KB に設定する。DTCM 384KB - FB(90KB) - misc(10KB) = 284KB 確保可。
+        // GameBoy 構造体 (~95KB) + LLVM が生成する初期化時の一時コピーを
+        // 収めるためスタックを 256KB に設定する。
         .stack_size(256 * 1024)
         .stack_size_env_override("TEENSY4_STACK_SIZE")
         .vectors(Memory::Dtcm)
         .text(Memory::Itcm)
         // ROM 埋め込みビルドでは .rodata に数 MB の ROM が入るため Flash (XIP) に置く。
-        // real-cart では ROM を埋め込まず .rodata は十数 KB の定数・LUT のみなので、
-        // OCRAM に配置して高速に読めるようにする。
+        // real-cart では ROM を埋め込まず .rodata は約 12KB の定数・LUT (G1/G2_LUT, EXPAND_2BPP,
+        // DECODE_TABLE 等) のみなので、0 ウェイト・D-cache 非消費の DTCM へ配置する。
         .rodata(if std::env::var_os("CARGO_FEATURE_REAL_CART").is_some() {
-            Memory::Ocram
+            Memory::Dtcm
         } else {
             Memory::Flash
         })

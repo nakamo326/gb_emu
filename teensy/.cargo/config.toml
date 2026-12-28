@@ -3,6 +3,8 @@ target = "thumbv7em-none-eabihf"
 
 [target.thumbv7em-none-eabihf]
 rustflags = [
+    # Teensy 4.1 (i.MX RT1062) の Cortex-M7 デュアルイシュー・FPv5-D16 向けコード生成を有効化。
+    "-C", "target-cpu=cortex-m7",
     # build.rs の RuntimeBuilder が生成するリンカスクリプト (FCB/IVT/FlexRAM 配置を含む)。
     # teensy4-bsp(rt) が生成する t4link.x との名前衝突を避けるため独自名を使う。
     "-C", "link-arg=-Tgb-teensy-link.x",
