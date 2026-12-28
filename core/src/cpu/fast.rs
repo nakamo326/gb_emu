@@ -33,6 +33,26 @@ fn is_safe_pc(pc: u16) -> bool {
     pc < 0xFEFD || (pc >= 0xFF80 && pc <= 0xFFFB)
 }
 
+/// 1 バイト即値読み出し（`in_rom` 時は `Mmu::read` の 4 段分岐をバイパスし ROM 直通）。
+#[inline(always)]
+fn read_imm<B: MemoryBus>(bus: &B, addr: u16, in_rom: bool) -> u8 {
+    if in_rom {
+        bus.read_rom(addr)
+    } else {
+        bus.read(addr)
+    }
+}
+
+/// 2 バイト即値（リトルエンディアン）読み出し（`in_rom` 時は ROM 直通）。
+#[inline(always)]
+fn read_imm16<B: MemoryBus>(bus: &B, pc: u16, in_rom: bool) -> u16 {
+    if in_rom {
+        (bus.read_rom(pc) as u16) | ((bus.read_rom(pc.wrapping_add(1)) as u16) << 8)
+    } else {
+        (bus.read(pc) as u16) | ((bus.read(pc.wrapping_add(1)) as u16) << 8)
+    }
+}
+
 impl Cpu {
     #[inline(always)]
     fn fast_get_r8(&self, idx: u8) -> u8 {
@@ -76,6 +96,8 @@ impl Cpu {
         let mut spent: u32 = 0;
         let mut pc = self.regs.pc;
         let mut op = self.opcode;
+        // run_fast 中は I/O 書込 (0xFF50) が起きないため BootROM 状態はループ不変。
+        let no_bootrom = !bus.bootrom_active();
         // 予算内不変ポーリングループ（LY/STAT/HRAM フラグ待ち等）の検出状態。
         // - 0: 未追跡
         // - 1..=31: A ロード命令で開始（純粋テスト ALU/BIT 命令をチェイン可能）
@@ -85,7 +107,9 @@ impl Cpu {
 
         while spent < max_cycles {
             let rem = max_cycles - spent;
-            if !is_safe_pc(pc) {
+            // BootROM 無効かつ pc < 0x7FFE なら pc / pc+1 ともに ROM 域 (< 0x8000) かつ安全 PC。
+            let in_rom = no_bootrom && pc < 0x7FFE;
+            if !in_rom && !is_safe_pc(pc) {
                 break;
             }
             let prev_poll_cyc = poll_cyc;
@@ -167,7 +191,7 @@ impl Cpu {
                     if rem < 2 {
                         break;
                     }
-                    let v = bus.read(pc);
+                    let v = read_imm(bus, pc, in_rom);
                     pc = pc.wrapping_add(1);
                     let alu_op = (op >> 3) & 7;
                     self.fast_alu(alu_op, v);
@@ -188,7 +212,7 @@ impl Cpu {
                         if !is_non_io(hl) {
                             break;
                         }
-                        let v = bus.read(pc);
+                        let v = read_imm(bus, pc, in_rom);
                         pc = pc.wrapping_add(1);
                         bus.write(hl, v);
                         3
@@ -196,7 +220,7 @@ impl Cpu {
                         if rem < 2 {
                             break;
                         }
-                        let v = bus.read(pc);
+                        let v = read_imm(bus, pc, in_rom);
                         pc = pc.wrapping_add(1);
                         self.fast_set_r8(dst, v);
                         2
@@ -254,10 +278,8 @@ impl Cpu {
                     if rem < 3 {
                         break;
                     }
-                    let lo = bus.read(pc) as u16;
-                    let hi = bus.read(pc.wrapping_add(1)) as u16;
+                    let val = read_imm16(bus, pc, in_rom);
                     pc = pc.wrapping_add(2);
-                    let val = lo | (hi << 8);
                     match (op >> 4) & 3 {
                         0 => self.regs.write_bc(val),
                         1 => self.regs.write_de(val),
@@ -362,7 +384,7 @@ impl Cpu {
                     if rem < 3 {
                         break;
                     }
-                    let a8 = bus.read(pc);
+                    let a8 = read_imm(bus, pc, in_rom);
                     if a8 < 0x80 || a8 == 0xFF {
                         break;
                     }
@@ -374,7 +396,7 @@ impl Cpu {
                     if rem < 3 {
                         break;
                     }
-                    let a8 = bus.read(pc);
+                    let a8 = read_imm(bus, pc, in_rom);
                     let v = if a8 >= 0x80 && a8 != 0xFF {
                         bus.read_hram(a8)
                     } else if (0x40..=0x4B).contains(&a8) {
@@ -394,9 +416,7 @@ impl Cpu {
                     if rem < 4 {
                         break;
                     }
-                    let lo = bus.read(pc) as u16;
-                    let hi = bus.read(pc.wrapping_add(1)) as u16;
-                    let addr = lo | (hi << 8);
+                    let addr = read_imm16(bus, pc, in_rom);
                     if !is_non_io(addr) {
                         break;
                     }
@@ -408,9 +428,7 @@ impl Cpu {
                     if rem < 4 {
                         break;
                     }
-                    let lo = bus.read(pc) as u16;
-                    let hi = bus.read(pc.wrapping_add(1)) as u16;
-                    let addr = lo | (hi << 8);
+                    let addr = read_imm16(bus, pc, in_rom);
                     if !is_safe_read(addr) {
                         break;
                     }
@@ -456,9 +474,7 @@ impl Cpu {
                     if rem < 5 {
                         break;
                     }
-                    let lo = bus.read(pc) as u16;
-                    let hi = bus.read(pc.wrapping_add(1)) as u16;
-                    let addr = lo | (hi << 8);
+                    let addr = read_imm16(bus, pc, in_rom);
                     let addr1 = addr.wrapping_add(1);
                     if !is_non_io(addr) || !is_non_io(addr1) {
                         break;
@@ -474,7 +490,7 @@ impl Cpu {
                     if rem < 4 {
                         break;
                     }
-                    let e = bus.read(pc) as i8 as i16 as u16;
+                    let e = read_imm(bus, pc, in_rom) as i8 as i16 as u16;
                     let sp = self.regs.sp;
                     pc = pc.wrapping_add(1);
                     self.regs.set_f(
@@ -488,7 +504,7 @@ impl Cpu {
                     if rem < 3 {
                         break;
                     }
-                    let e = bus.read(pc) as i8 as i16 as u16;
+                    let e = read_imm(bus, pc, in_rom) as i8 as i16 as u16;
                     let sp = self.regs.sp;
                     pc = pc.wrapping_add(1);
                     self.regs.set_f(
@@ -596,7 +612,7 @@ impl Cpu {
                     if rem < 3 {
                         break;
                     }
-                    let off = bus.read(pc) as i8 as u16;
+                    let off = read_imm(bus, pc, in_rom) as i8 as u16;
                     let target = pc.wrapping_add(1).wrapping_add(off);
                     if !is_non_io(target) {
                         break;
@@ -610,7 +626,7 @@ impl Cpu {
                         if rem < 3 {
                             break;
                         }
-                        let off = bus.read(pc) as i8 as u16;
+                        let off = read_imm(bus, pc, in_rom) as i8 as u16;
                         let target = pc.wrapping_add(1).wrapping_add(off);
                         if !is_non_io(target) {
                             break;
@@ -637,9 +653,7 @@ impl Cpu {
                     if rem < 4 {
                         break;
                     }
-                    let lo = bus.read(pc) as u16;
-                    let hi = bus.read(pc.wrapping_add(1)) as u16;
-                    let target = lo | (hi << 8);
+                    let target = read_imm16(bus, pc, in_rom);
                     if !is_non_io(target) {
                         break;
                     }
@@ -652,9 +666,7 @@ impl Cpu {
                         if rem < 4 {
                             break;
                         }
-                        let lo = bus.read(pc) as u16;
-                        let hi = bus.read(pc.wrapping_add(1)) as u16;
-                        let target = lo | (hi << 8);
+                        let target = read_imm16(bus, pc, in_rom);
                         if !is_non_io(target) {
                             break;
                         }
@@ -693,9 +705,7 @@ impl Cpu {
                     if !is_non_io(sp1) || !is_non_io(sp2) {
                         break;
                     }
-                    let lo = bus.read(pc) as u16;
-                    let hi = bus.read(pc.wrapping_add(1)) as u16;
-                    let target = lo | (hi << 8);
+                    let target = read_imm16(bus, pc, in_rom);
                     if !is_non_io(target) {
                         break;
                     }
@@ -717,9 +727,7 @@ impl Cpu {
                         if !is_non_io(sp1) || !is_non_io(sp2) {
                             break;
                         }
-                        let lo = bus.read(pc) as u16;
-                        let hi = bus.read(pc.wrapping_add(1)) as u16;
-                        let target = lo | (hi << 8);
+                        let target = read_imm16(bus, pc, in_rom);
                         if !is_non_io(target) {
                             break;
                         }
@@ -776,7 +784,11 @@ impl Cpu {
                     self.regs.sp = sp0.wrapping_add(2);
                     self.ime = true;
                     // 次命令のオーバーラップ fetch 後、ペンディング割り込みがあれば即座に厳密パスへ渡す
-                    op = bus.read(target);
+                    op = if no_bootrom && target < 0x8000 {
+                        bus.read_rom(target)
+                    } else {
+                        bus.read(target)
+                    };
                     pc = target.wrapping_add(1);
                     spent += 4;
                     if (bus.ie() & bus.if_() & 0x1F) != 0 {
@@ -876,7 +888,7 @@ impl Cpu {
 
                 // CB プリフィックス（レジスタ対象 2 サイクル、および (HL) の BIT 3 / RMW 4 サイクル）
                 0xCB => {
-                    let cb = bus.read(pc);
+                    let cb = read_imm(bus, pc, in_rom);
                     let r = cb & 7;
                     let kind = cb >> 6;
                     let bit = (cb >> 3) & 7;
@@ -953,7 +965,11 @@ impl Cpu {
             };
 
             // 次命令のオーバーラップ fetch (halt_bug == false は前提)
-            op = bus.read(pc);
+            op = if no_bootrom && pc < 0x8000 {
+                bus.read_rom(pc)
+            } else {
+                bus.read(pc)
+            };
             pc = pc.wrapping_add(1);
             spent += cyc;
         }

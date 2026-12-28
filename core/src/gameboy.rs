@@ -598,4 +598,69 @@ mod tests {
             "expected polling warp to cut ROM reads by >50%, ref={ref_reads} fast={fast_reads}"
         );
     }
+
+    #[test]
+    fn bootrom_and_rom_boundary_match_step() {
+        // BootROM 有効時の 0x0000..=0x00FF 実行 → 0xFF50 解除 → 0x7FFD..=0x7FFF 境界実行が
+        // step() と run_frame() で完全一致することを検証する。
+        let mut boot = [0x00u8; 0x100];
+        // BootROM: 0x0000 で初期設定し、実機同様に 0x00FE の LDH ($50), A で自身を解除して 0x0100 へ抜ける
+        let boot_code: &[u8] = &[
+            0x31, 0x00, 0xD0, // LD SP, $D000
+            0x3E, 0x91,       // LD A, $91
+            0xE0, 0x40,       // LDH (LCDC), A
+            0x3E, 0x42,       // LD A, $42
+            0xE0, 0x80,       // LDH ($80), A
+            0xC3, 0xFC, 0x00, // JP $00FC
+        ];
+        boot[0..boot_code.len()].copy_from_slice(boot_code);
+        boot[0xFC..0x100].copy_from_slice(&[
+            0x3E, 0x01, // LD A, $01
+            0xE0, 0x50, // LDH ($50), A (BootROM 無効化 → 次命令は 0x0100)
+        ]);
+
+        // カート ROM: 0x0000 側は BootROM と異なるバイトで埋めて誤読を即検出可能にする
+        let mut rom = vec![0xFFu8; 0x8000];
+        rom[0x0100..0x0103].copy_from_slice(&[0xC3, 0xFB, 0x7F]); // JP $7FFB
+        rom[0x0143] = 0x00; // DMG
+        // 0x7FFB..=0x7FFF: in_rom (pc < 0x7FFE) から非 in_rom (pc >= 0x7FFE) への境界通過
+        rom[0x7FFB] = 0x3E; // LD A, $11
+        rom[0x7FFC] = 0x11;
+        rom[0x7FFD] = 0xC3; // JP $0150 (オペランドが 0x7FFE..=0x7FFF)
+        rom[0x7FFE] = 0x50;
+        rom[0x7FFF] = 0x01;
+
+        // 0x0150: HRAM[$81]=A, 無限 NOP ループ
+        rom[0x0150] = 0xE0; // LDH ($81), A
+        rom[0x0151] = 0x81;
+        rom[0x0152] = 0x18; // JR -2
+        rom[0x0153] = 0xFE;
+
+        let mut gb_ref = GameBoy::new(
+            Mmu::new(Bootrom::from_bytes(boot), VecCart(rom.clone())),
+            CaptureDisplay { frames: Vec::new() },
+            CaptureAudio { samples: Vec::new() },
+            NullInput,
+        );
+        let mut gb_fast = GameBoy::new(
+            Mmu::new(Bootrom::from_bytes(boot), VecCart(rom)),
+            CaptureDisplay { frames: Vec::new() },
+            CaptureAudio { samples: Vec::new() },
+            NullInput,
+        );
+
+        for _ in 0..2 {
+            while !gb_ref.step().frame_ready {}
+            assert!(gb_fast.run_frame().frame_ready);
+        }
+
+        assert_eq!(gb_ref.mmu().read(0xFF80), 0x42);
+        assert_eq!(gb_ref.mmu().read(0xFF81), 0x11);
+        assert_eq!(gb_fast.mmu().read(0xFF80), 0x42);
+        assert_eq!(gb_fast.mmu().read(0xFF81), 0x11);
+        assert_eq!(gb_fast.debug_cpu(), gb_ref.debug_cpu());
+        assert_eq!(gb_fast.debug_regs(), gb_ref.debug_regs());
+        assert_eq!(gb_fast.display.frames, gb_ref.display.frames);
+        assert_eq!(gb_fast.audio.samples, gb_ref.audio.samples);
+    }
 }

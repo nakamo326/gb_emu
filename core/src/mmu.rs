@@ -23,6 +23,16 @@ pub trait MemoryBus {
     fn write_hram(&mut self, offset: u8, val: u8) {
         self.write(0xFF00 | offset as u16, val);
     }
+    /// BootROM が有効（`0x0000..=0x00FF` をオーバーレイ中）か。
+    #[inline(always)]
+    fn bootrom_active(&self) -> bool {
+        true
+    }
+    /// ROM 領域 (`0x0000..=0x7FFF`) の直通読み出し（BootROM 無効時のみ使用）。
+    #[inline(always)]
+    fn read_rom(&self, addr: u16) -> u8 {
+        self.read(addr)
+    }
     fn if_(&self) -> u8;
     fn set_if(&mut self, val: u8);
     fn ie(&self) -> u8;
@@ -437,6 +447,14 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     #[inline(always)]
     fn write_hram(&mut self, offset: u8, val: u8) {
         self.hram.write(offset as u16, val);
+    }
+    #[inline(always)]
+    fn bootrom_active(&self) -> bool {
+        self.bootrom.is_active()
+    }
+    #[inline(always)]
+    fn read_rom(&self, addr: u16) -> u8 {
+        self.cart.read_rom(addr)
     }
     #[inline(always)]
     fn if_(&self) -> u8 {
