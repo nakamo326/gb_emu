@@ -75,13 +75,12 @@ const DMG_PALETTE: [u16; 4] = [
     encode_color(rgb555(0x0E, 0x18, 0x20)),
 ];
 
+#[derive(Clone, Copy)]
 struct SpriteData {
     x: u8,
     y: u8,
     tile_num: u8,
     flags: u8,
-    /// OAM インデックス。同一 X 座標時の優先度（小さい方が前面）を保つための安定ソート鍵。
-    order: u8,
 }
 
 pub struct Ppu {
@@ -505,6 +504,9 @@ impl Ppu {
 
     fn collect_sprites(&mut self) {
         self.sprite_buffer.clear();
+        if self.lcdc & SPRITE_ENABLE == 0 {
+            return;
+        }
         let sprite_height: u8 = if self.lcdc & SPRITE_SIZE != 0 { 16 } else { 8 };
         let ly_plus16 = self.ly.wrapping_add(16);
         for i in 0..40usize {
@@ -515,17 +517,27 @@ impl Ppu {
                 let x = self.oam[base + 1];
                 let tile_num = self.oam[base + 2];
                 let flags = self.oam[base + 3];
-                let _ = self.sprite_buffer.push(SpriteData { x, y, tile_num, flags, order: i as u8 });
+                let _ = self.sprite_buffer.push(SpriteData { x, y, tile_num, flags });
                 if self.sprite_buffer.len() >= 10 {
                     break;
                 }
             }
         }
         // OPRI=0 (CGB デフォルト): OAM インデックス順（既に昇順なのでソート不要）
-        // OPRI=1 または DMG: X 座標優先、同値は OAM 順
-        if !(self.cgb_mode && self.opri == 0) {
-            self.sprite_buffer
-                .sort_unstable_by(|a, b| a.x.cmp(&b.x).then(a.order.cmp(&b.order)));
+        // OPRI=1 または DMG: X 座標優先、同値は OAM 順。
+        // 既に OAM 昇順で収集済みのため、最大 10 要素への安定挿入ソートで pdqsort 呼出を避ける。
+        let len = self.sprite_buffer.len();
+        if !(self.cgb_mode && self.opri == 0) && len > 1 {
+            let buf = self.sprite_buffer.as_mut_slice();
+            for i in 1..len {
+                let key = buf[i];
+                let mut j = i;
+                while j > 0 && buf[j - 1].x > key.x {
+                    buf[j] = buf[j - 1];
+                    j -= 1;
+                }
+                buf[j] = key;
+            }
         }
     }
 
@@ -846,6 +858,18 @@ impl Ppu {
         &self.buffer
     }
 
+    /// 現在の PPU モードで OAM へ書き込み可能か（Drawing / OAMScan 中は不可）。
+    #[inline(always)]
+    pub fn can_write_oam(&self) -> bool {
+        self.mode != Mode::Drawing && self.mode != Mode::OAMScan
+    }
+
+    /// OAM DMA (0xFF46) 用に 160 バイトを一括コピーする（呼び出し側で `can_write_oam()` を確認済みであること）。
+    #[inline(always)]
+    pub fn oam_dma_copy_from(&mut self, src: &[u8]) {
+        self.oam.copy_from_slice(&src[..0xA0]);
+    }
+
     /// デバッグ用: 現在の LCDC 値。
     pub fn lcdc(&self) -> u8 {
         self.lcdc
@@ -1067,6 +1091,75 @@ mod tests {
                     assert_eq!(ppu.bg_pixel_buffer[i], px | prio_bit, "cgb={cgb_mode} scx={scx} i={i}");
                 }
             }
+        }
+    }
+
+    /// 挿入ソート化した `collect_sprites` が DMG 仕様の「X 座標昇順、同値は OAM 昇順」と
+    /// 10 個上限・`SPRITE_ENABLE=0` 早期スキップを正しく守ること、および WRAM からの
+    /// 一括 OAM DMA (`0xFF46`) が正しく転送されることを検証する。
+    #[test]
+    fn sprite_insertion_sort_stability_and_oam_dma_bulk_copy() {
+        use crate::bootrom::Bootrom;
+        use crate::mmu::Mmu;
+        use crate::platform::NullCartridge;
+
+        let mut ppu = Ppu::new();
+        ppu.write(0xFF40, PPU_ENABLE | SPRITE_ENABLE);
+        // 12 個配置（うち先頭 10 個のみ収集）。同一 X 座標のペアで tile_num により OAM 順を確認
+        let entries: [(u8, u8, u8); 12] = [
+            (16, 40, 10),
+            (16, 20, 11),
+            (16, 20, 12), // X=20 で 2 番目
+            (16, 10, 13),
+            (16, 40, 14), // X=40 で 2 番目
+            (16, 20, 15), // X=20 で 3 番目
+            (16, 30, 16),
+            (16, 10, 17), // X=10 で 2 番目
+            (16, 50, 18),
+            (16, 5, 19),
+            (16, 1, 20),  // 11 個目: 10 個上限で無視されるべき
+            (16, 2, 21),  // 12 個目: 無視
+        ];
+        for (i, &(y, x, tile)) in entries.iter().enumerate() {
+            ppu.oam[i * 4..i * 4 + 4].copy_from_slice(&[y, x, tile, 0]);
+        }
+        ppu.ly = 0;
+        ppu.collect_sprites();
+
+        let got: Vec<(u8, u8)> = ppu.sprite_buffer.iter().map(|s| (s.x, s.tile_num)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (5, 19),
+                (10, 13),
+                (10, 17),
+                (20, 11),
+                (20, 12),
+                (20, 15),
+                (30, 16),
+                (40, 10),
+                (40, 14),
+                (50, 18),
+            ]
+        );
+
+        // SPRITE_ENABLE=0 では即座に空になること
+        ppu.write(0xFF40, PPU_ENABLE);
+        ppu.collect_sprites();
+        assert!(ppu.sprite_buffer.is_empty());
+
+        // WRAM からの OAM DMA (0xFF46) 一括転送検証（HBlank 状態で実施）
+        let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
+        mmu.ppu.write(0xFF40, PPU_ENABLE);
+        for _ in 0..64 {
+            mmu.ppu.emulate_cycle(); // OAMScan(20) + Drawing(43) → HBlank へ
+        }
+        for i in 0..0xA0u16 {
+            mmu.write(0xC200 + i, (i as u8).wrapping_mul(3).wrapping_add(7));
+        }
+        mmu.write(0xFF46, 0xC2);
+        for i in 0..0xA0u16 {
+            assert_eq!(mmu.read(0xFE00 + i), (i as u8).wrapping_mul(3).wrapping_add(7));
         }
     }
 }

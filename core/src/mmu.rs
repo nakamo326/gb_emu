@@ -288,11 +288,19 @@ impl<C: CartridgeBus> Mmu<C> {
             0xFF0F => self.if_ = val & 0x1F,
             0xFF10..=0xFF3F => self.apu.write(addr, val),
             0xFF46 => {
-                // OAM DMA転送: src_base * 0x100 から 0xFE00 へ 160バイトコピー
+                // OAM DMA転送: src_base * 0x100 から 0xFE00 へ 160バイト一括コピー
+                if !self.ppu.can_write_oam() {
+                    return;
+                }
                 let src = (val as u16) << 8;
-                for i in 0..0xA0u16 {
-                    let byte = self.read(src + i);
-                    self.ppu.write(0xFE00 + i, byte);
+                if src >= 0xC000 && src < 0xFE00 {
+                    self.ppu.oam_dma_copy_from(self.wram.oam_dma_slice(src));
+                } else {
+                    let mut tmp = [0u8; 0xA0];
+                    for (i, dst) in tmp.iter_mut().enumerate() {
+                        *dst = self.read(src + i as u16);
+                    }
+                    self.ppu.oam_dma_copy_from(&tmp);
                 }
             }
             0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => self.ppu.write(addr, val),

@@ -42,4 +42,16 @@ impl WRam {
         };
         self.banks[bank][(addr & 0x0FFF) as usize] = val;
     }
+
+    /// 256 バイト境界 (`addr & 0xFF == 0`) から 160 バイト分の OAM DMA ソーススライスを返す。
+    #[inline(always)]
+    pub fn oam_dma_slice(&self, src_base: u16) -> &[u8] {
+        let bank = if (src_base & 0x1000) == 0 {
+            0
+        } else {
+            (self.svbk & 0x07) as usize
+        };
+        let off = (src_base & 0x0F00) as usize;
+        &self.banks[bank][off..off + 0xA0]
+    }
 }
