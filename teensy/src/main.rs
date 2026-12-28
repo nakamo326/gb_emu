@@ -16,7 +16,7 @@ use bsp::board;
 #[allow(unused_imports)]
 use bsp::interrupt;
 
-use gb_core::{bootrom::Bootrom, gameboy::GameBoy, mmu::Mmu, platform::CartridgeBus};
+use gb_core::{bootrom::Bootrom, gameboy::GameBoy, platform::CartridgeBus};
 
 // --- USB シリアルログ ---
 struct UsbPollerCell(core::cell::UnsafeCell<Option<imxrt_log::Poller>>);
@@ -274,8 +274,8 @@ fn main() -> ! {
         panic!("cartridge header checksum mismatch (not inserted, wiring, or bus timing)");
     }
 
-    let mmu = Mmu::new(bootrom, cart);
-    let mut gb = GameBoy::new(mmu, display, audio, input);
+    let mut gb_slot = core::mem::MaybeUninit::uninit();
+    let gb = GameBoy::init_in_place(&mut gb_slot, bootrom, cart, display, audio, input);
 
     // ------- メインループ (フレームペーシング + WFI 省電力) -------
     // 一次ペーシングはオーディオが担う: `SaiAudio::push()` がリングバッファ満杯時に

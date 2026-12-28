@@ -170,6 +170,23 @@ impl Ppu {
         }
     }
 
+    /// スタック上に約 63KB の一時コピーを作らず、`dst` を直接初期化する。
+    ///
+    /// # Safety
+    /// `dst` はアラインされた書き込み可能な `Ppu` 領域を指していること。
+    pub unsafe fn init_in_place(dst: *mut Self) {
+        unsafe {
+            core::ptr::write_bytes(dst, 0, 1);
+            core::ptr::addr_of_mut!((*dst).mode).write(Mode::OAMScan);
+            core::ptr::addr_of_mut!((*dst).cycle).write(20);
+            core::ptr::addr_of_mut!((*dst).sprite_buffer).write(heapless::Vec::new());
+            core::ptr::addr_of_mut!((*dst).bg_palette_ram).write([0xFF; 64]);
+            core::ptr::addr_of_mut!((*dst).bg_pal_cache).write([[encode_color(0xFFFF); 4]; 8]);
+            core::ptr::addr_of_mut!((*dst).obj_palette_ram).write([0xFF; 64]);
+            core::ptr::addr_of_mut!((*dst).obj_pal_cache).write([[encode_color(0xFFFF); 4]; 8]);
+        }
+    }
+
     pub fn read(&self, addr: u16) -> u8 {
         match addr {
             0x8000..=0x9FFF => {

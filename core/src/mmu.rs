@@ -99,6 +99,34 @@ impl<C: CartridgeBus> Mmu<C> {
         }
     }
 
+    /// スタック上に約 96KB の一時コピーを作らず、`dst` を直接初期化する。
+    ///
+    /// # Safety
+    /// `dst` はアラインされた書き込み可能な `Mmu<C>` 領域を指していること。
+    pub unsafe fn init_in_place(dst: *mut Self, bootrom: Bootrom, cart: C) {
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).bootrom).write(bootrom);
+            core::ptr::addr_of_mut!((*dst).cart).write(cart);
+            WRam::init_in_place(core::ptr::addr_of_mut!((*dst).wram));
+            core::ptr::addr_of_mut!((*dst).hram).write(HRam::new());
+            Ppu::init_in_place(core::ptr::addr_of_mut!((*dst).ppu));
+            core::ptr::addr_of_mut!((*dst).timer).write(Timer::new());
+            core::ptr::addr_of_mut!((*dst).joypad).write(Joypad::new());
+            core::ptr::addr_of_mut!((*dst).apu).write(Apu::new());
+            core::ptr::addr_of_mut!((*dst).cgb_mode).write(false);
+            core::ptr::addr_of_mut!((*dst).key1).write(0);
+            core::ptr::addr_of_mut!((*dst).hdma_src).write(0);
+            core::ptr::addr_of_mut!((*dst).hdma_dst).write(0);
+            core::ptr::addr_of_mut!((*dst).hdma_remaining).write(0);
+            core::ptr::addr_of_mut!((*dst).hdma_hblank_mode).write(false);
+            core::ptr::addr_of_mut!((*dst).if_).write(0);
+            core::ptr::addr_of_mut!((*dst).ie).write(0);
+            core::ptr::addr_of_mut!((*dst).serial_data).write(0);
+            #[cfg(feature = "test-harness")]
+            core::ptr::addr_of_mut!((*dst).test).write(TestHarness::new());
+        }
+    }
+
     /// カートリッジヘッダを読んで CGB モードを確定し、Ppu にも伝播する
     pub fn set_cgb_mode(&mut self, cgb_mode: bool) {
         self.cgb_mode = cgb_mode;

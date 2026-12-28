@@ -32,25 +32,60 @@ pub struct GameBoy<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> {
 }
 
 impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A, I> {
-    pub fn new(mut mmu: Mmu<C>, display: D, audio: A, input: I) -> Self {
-        let mut cpu = Cpu::new();
+    pub fn new(mmu: Mmu<C>, display: D, audio: A, input: I) -> Self {
+        let mut gb = Self {
+            cpu: Cpu::new(),
+            mmu,
+            display,
+            audio,
+            input,
+            av_phase: false,
+        };
+        gb.init_hardware();
+        gb
+    }
+
+    /// スタック上に約 97KB の一時コピーを作らず、`slot` 内に直接 `GameBoy` を初期化する。
+    /// Teensy 4.1 の DTCM スタック節約や RP2350B の SRAM 節約に有効。
+    pub fn init_in_place<'a>(
+        slot: &'a mut core::mem::MaybeUninit<Self>,
+        bootrom: crate::bootrom::Bootrom,
+        cart: C,
+        display: D,
+        audio: A,
+        input: I,
+    ) -> &'a mut Self {
+        let ptr = slot.as_mut_ptr();
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).cpu).write(Cpu::new());
+            Mmu::init_in_place(core::ptr::addr_of_mut!((*ptr).mmu), bootrom, cart);
+            core::ptr::addr_of_mut!((*ptr).display).write(display);
+            core::ptr::addr_of_mut!((*ptr).audio).write(audio);
+            core::ptr::addr_of_mut!((*ptr).input).write(input);
+            core::ptr::addr_of_mut!((*ptr).av_phase).write(false);
+            let gb = slot.assume_init_mut();
+            gb.init_hardware();
+            gb
+        }
+    }
+
+    fn init_hardware(&mut self) {
         // BootROM の有無にかかわらず ROM ヘッダで CGB モードを決定する。
         // DMG BootROM は CGB レジスタを初期化しないため、BootROM あり CGB ROM でも
         // cgb_mode だけは先に確定させる必要がある。
-        let cgb_flag = mmu.cart.read(0x0143);
+        let cgb_flag = self.mmu.cart.read(0x0143);
         let cgb_mode = cgb_flag == 0x80 || cgb_flag == 0xC0;
-        mmu.set_cgb_mode(cgb_mode);
-        if !mmu.bootrom.is_active() {
+        self.mmu.set_cgb_mode(cgb_mode);
+        if !self.mmu.bootrom.is_active() {
             // BootROM なし: ソフトウェアで起動直後のハードウェア状態を再現する
             if cgb_mode {
-                cpu.apply_cgb_init();
-                mmu.apply_cgb_init();
+                self.cpu.apply_cgb_init();
+                self.mmu.apply_cgb_init();
             } else {
-                cpu.apply_dmg_init();
-                mmu.apply_dmg_init();
+                self.cpu.apply_dmg_init();
+                self.mmu.apply_dmg_init();
             }
         }
-        Self { cpu, mmu, display, audio, input, av_phase: false }
     }
 
     /// MMU への不変参照（test-harness の出力監視等に使用）。
@@ -662,5 +697,47 @@ mod tests {
         assert_eq!(gb_fast.debug_regs(), gb_ref.debug_regs());
         assert_eq!(gb_fast.display.frames, gb_ref.display.frames);
         assert_eq!(gb_fast.audio.samples, gb_ref.audio.samples);
+    }
+
+    #[test]
+    fn init_in_place_matches_new_on_dirty_memory() {
+        for cgb in [false, true] {
+            let rom = build_polling_rom(cgb);
+            let mut gb_new = GameBoy::new(
+                Mmu::new(Bootrom::disabled(), VecCart(rom.clone())),
+                CaptureDisplay { frames: Vec::new() },
+                CaptureAudio { samples: Vec::new() },
+                NullInput,
+            );
+            // ゴミ値 (0xA5) で埋めた未初期化領域を直接初期化し、未初期化フィールド漏れを検出する
+            let mut slot = core::mem::MaybeUninit::<
+                GameBoy<VecCart, CaptureDisplay, CaptureAudio, NullInput>,
+            >::uninit();
+            unsafe {
+                core::ptr::write_bytes(slot.as_mut_ptr(), 0xA5, 1);
+            }
+            let gb_ip = GameBoy::init_in_place(
+                &mut slot,
+                Bootrom::disabled(),
+                VecCart(rom),
+                CaptureDisplay { frames: Vec::new() },
+                CaptureAudio { samples: Vec::new() },
+                NullInput,
+            );
+
+            for _ in 0..2 {
+                assert!(gb_new.run_frame().frame_ready);
+                assert!(gb_ip.run_frame().frame_ready);
+            }
+
+            assert_eq!(gb_ip.debug_cpu(), gb_new.debug_cpu());
+            assert_eq!(gb_ip.debug_regs(), gb_new.debug_regs());
+            assert_eq!(gb_ip.display.frames, gb_new.display.frames);
+            assert_eq!(gb_ip.audio.samples, gb_new.audio.samples);
+
+            unsafe {
+                slot.assume_init_drop();
+            }
+        }
     }
 }

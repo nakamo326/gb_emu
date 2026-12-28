@@ -17,6 +17,18 @@ impl WRam {
         }
     }
 
+    /// スタック上に 32KB の一時コピーを作らず、`dst` を直接初期化する。
+    ///
+    /// # Safety
+    /// `dst` はアラインされた書き込み可能な `WRam` 領域を指していること。
+    pub unsafe fn init_in_place(dst: *mut Self) {
+        unsafe {
+            core::ptr::write_bytes(dst, 0, 1);
+            core::ptr::addr_of_mut!((*dst).svbk).write(1);
+            core::ptr::addr_of_mut!((*dst).bank1_offset).write(0x1000);
+        }
+    }
+
     /// SVBK (0xFF70) 読み取り
     pub fn read_svbk(&self) -> u8 {
         // 上位 5bit は 1 固定

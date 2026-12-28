@@ -44,16 +44,16 @@ fn build_runtime() {
         // bg_pixel_buffer はスキャンライン化により 23KB → 160B へ削減済み) したため、
         // ITCM を 128KB、DTCM を 384KB に配分している。
         // CART_RAM (32KB) は OCRAM (.uninit セクション) に移動済みのため DTCM には不要。
-        // DTCM 使用量 (real-cart): スタック 256KB + FB/BSS ~102KB + .rodata ~12KB + .data ~4KB ≈ 374KB < 384KB
+        // DTCM 使用量 (real-cart): スタック 160KB + FB/BSS ~102KB + .rodata ~12KB + .data ~4KB ≈ 278KB < 384KB
         .flexram_banks(FlexRamBanks {
             ocram: 0,
             itcm: 4,  // 128 KB: コード(.text)
             dtcm: 12, // 384 KB: ベクタ・スタック・静的変数・フレームバッファ・(real-cart 時) LUT(.rodata)
         })
         .stack(Memory::Dtcm)
-        // GameBoy 構造体 (~95KB) + LLVM が生成する初期化時の一時コピーを
-        // 収めるためスタックを 256KB に設定する。
-        .stack_size(256 * 1024)
+        // GameBoy::init_in_place により初期化時の 97KB 一時コピーを排除済み。
+        // GameBoy 本体 (~97KB) + 呼び出しフレーム・割り込み余裕 (~63KB) として 160KB を確保する。
+        .stack_size(160 * 1024)
         .stack_size_env_override("TEENSY4_STACK_SIZE")
         .vectors(Memory::Dtcm)
         .text(Memory::Itcm)
