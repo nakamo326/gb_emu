@@ -105,8 +105,8 @@ pub struct Ppu {
     vbk: u8,
     oam: [u8; 0xA0],
     buffer: [u16; LCD_WIDTH * LCD_HEIGHT],
-    /// BGP 適用前のピクセル値（スプライト優先度判定用）
-    bg_pixel_buffer: [u8; LCD_WIDTH * LCD_HEIGHT],
+    /// 現在スキャンラインの BGP 適用前ピクセル値（スプライト優先度判定用・1行分 160B）
+    bg_pixel_buffer: [u8; LCD_WIDTH],
     /// OAMScan で収集したスプライト（最大10）
     sprite_buffer: heapless::Vec<SpriteData, 10>,
     /// ウィンドウ内部 Y カウンタ（VBlank でリセット）
@@ -155,7 +155,7 @@ impl Ppu {
             vbk: 0,
             oam: [0; 0xA0],
             buffer: [0; LCD_WIDTH * LCD_HEIGHT],
-            bg_pixel_buffer: [0; LCD_WIDTH * LCD_HEIGHT],
+            bg_pixel_buffer: [0; LCD_WIDTH],
             sprite_buffer: heapless::Vec::new(),
             window_line_counter: 0,
             vblank_irq: false,
@@ -313,6 +313,11 @@ impl Ppu {
     ) {
         let b = &mut dst_buf[..8];
         let p = &mut dst_px[..8];
+        if (lo | hi) == 0 {
+            p.fill(prio_bit);
+            b.fill(pal[0]);
+            return;
+        }
         let packed = (EXPAND_2BPP[lo as usize] | (EXPAND_2BPP[hi as usize] << 1)) as usize;
         if !h_flip {
             let p0 = packed >> 14;
@@ -356,6 +361,7 @@ impl Ppu {
         // CGB では bit0=0 は "BG master priority 無効" であり BG は普通に描画する。
         // スプライトとの優先度は render_sprites 側で bit0 を見て制御する。
         if self.lcdc & BG_WINDOW_ENABLE == 0 && !self.cgb_mode {
+            self.bg_pixel_buffer.fill(0);
             return;
         }
         let y = self.ly.wrapping_add(self.scy);
@@ -395,7 +401,7 @@ impl Ppu {
                     let s = line_base + i;
                     Self::write_tile8(
                         &mut self.buffer[s..],
-                        &mut self.bg_pixel_buffer[s..],
+                        &mut self.bg_pixel_buffer[i..],
                         lo,
                         hi,
                         &pal,
@@ -407,9 +413,9 @@ impl Ppu {
                         let col = start_col + k;
                         let shift = if h_flip { col } else { 7 - col };
                         let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
-                        let buf_idx = line_base + i + k;
-                        self.bg_pixel_buffer[buf_idx] = pixel | prio_bit;
-                        self.buffer[buf_idx] = pal[pixel as usize];
+                        let px_x = i + k;
+                        self.bg_pixel_buffer[px_x] = pixel | prio_bit;
+                        self.buffer[line_base + px_x] = pal[pixel as usize];
                     }
                 }
                 i += count;
@@ -443,7 +449,7 @@ impl Ppu {
                     let s = line_base + i;
                     Self::write_tile8(
                         &mut self.buffer[s..],
-                        &mut self.bg_pixel_buffer[s..],
+                        &mut self.bg_pixel_buffer[i..],
                         lo,
                         hi,
                         &dmg_pal,
@@ -454,9 +460,9 @@ impl Ppu {
                     for k in 0..count {
                         let shift = 7 - (start_col + k);
                         let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
-                        let buf_idx = line_base + i + k;
-                        self.bg_pixel_buffer[buf_idx] = pixel;
-                        self.buffer[buf_idx] = dmg_pal[pixel as usize];
+                        let px_x = i + k;
+                        self.bg_pixel_buffer[px_x] = pixel;
+                        self.buffer[line_base + px_x] = dmg_pal[pixel as usize];
                     }
                 }
                 i += count;
@@ -559,7 +565,7 @@ impl Ppu {
                 resolved[word] |= bit;
 
                 let buf_idx = line_base + px_u;
-                let bg_px = self.bg_pixel_buffer[buf_idx];
+                let bg_px = self.bg_pixel_buffer[px_u];
                 let bg_opaque = (bg_px & 0x03) != 0;
 
                 let hidden = if self.cgb_mode {
@@ -627,7 +633,7 @@ impl Ppu {
                     let s = line_base + i;
                     Self::write_tile8(
                         &mut self.buffer[s..],
-                        &mut self.bg_pixel_buffer[s..],
+                        &mut self.bg_pixel_buffer[i..],
                         lo,
                         hi,
                         &pal,
@@ -638,9 +644,9 @@ impl Ppu {
                     for k in 0..count {
                         let shift = if h_flip { k } else { 7 - k };
                         let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
-                        let buf_idx = line_base + i + k;
-                        self.bg_pixel_buffer[buf_idx] = pixel | prio_bit;
-                        self.buffer[buf_idx] = pal[pixel as usize];
+                        let px_x = i + k;
+                        self.bg_pixel_buffer[px_x] = pixel | prio_bit;
+                        self.buffer[line_base + px_x] = pal[pixel as usize];
                     }
                 }
                 i += count;
@@ -673,7 +679,7 @@ impl Ppu {
                     let s = line_base + i;
                     Self::write_tile8(
                         &mut self.buffer[s..],
-                        &mut self.bg_pixel_buffer[s..],
+                        &mut self.bg_pixel_buffer[i..],
                         lo,
                         hi,
                         &dmg_pal,
@@ -684,9 +690,9 @@ impl Ppu {
                     for k in 0..count {
                         let shift = 7 - k;
                         let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
-                        let buf_idx = line_base + i + k;
-                        self.bg_pixel_buffer[buf_idx] = pixel;
-                        self.buffer[buf_idx] = dmg_pal[pixel as usize];
+                        let px_x = i + k;
+                        self.bg_pixel_buffer[px_x] = pixel;
+                        self.buffer[line_base + px_x] = dmg_pal[pixel as usize];
                     }
                 }
                 i += count;
@@ -816,5 +822,139 @@ impl Ppu {
     pub fn bg_palette_color0(&self, idx: usize) -> u16 {
         let base = idx * 8;
         self.bg_palette_ram[base] as u16 | ((self.bg_palette_ram[base + 1] as u16) << 8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `write_tile8`（無地ファストパス＋2bpp LUT 展開）が全 256×256 `(lo, hi)` ×
+    /// `h_flip` × `prio_bit` についてナイーブ実装とビット完全一致することを網羅検証する。
+    #[test]
+    fn write_tile8_matches_reference_exhaustive() {
+        let pal = [0x1111u16, 0x2222, 0x3333, 0x4444];
+        for prio_bit in [0x00u8, 0x80] {
+            for h_flip in [false, true] {
+                for lo in 0u8..=255 {
+                    for hi in 0u8..=255 {
+                        let mut got_buf = [0xFFFFu16; 8];
+                        let mut got_px = [0xFFu8; 8];
+                        Ppu::write_tile8(
+                            &mut got_buf,
+                            &mut got_px,
+                            lo,
+                            hi,
+                            &pal,
+                            prio_bit,
+                            h_flip,
+                        );
+
+                        let mut exp_buf = [0u16; 8];
+                        let mut exp_px = [0u8; 8];
+                        for col in 0..8usize {
+                            let shift = if h_flip { col } else { 7 - col };
+                            let px = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
+                            exp_px[col] = px | prio_bit;
+                            exp_buf[col] = pal[px as usize];
+                        }
+                        assert_eq!(got_buf, exp_buf, "buf mismatch lo={lo:#04x} hi={hi:#04x} h_flip={h_flip}");
+                        assert_eq!(got_px, exp_px, "px mismatch lo={lo:#04x} hi={hi:#04x} h_flip={h_flip}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// スキャンライン共有 `bg_pixel_buffer` が複数ラインにまたがる BG・Window・Sprite の
+    /// 優先度判定で前ラインの値を漏らさず正しく描画できることを DMG / CGB 両方で検証する。
+    #[test]
+    fn scanline_bg_window_sprite_priority_dmg_and_cgb() {
+        // --- DMG テスト ---
+        let mut ppu = Ppu::new();
+        ppu.write(0xFF40, PPU_ENABLE | TILE_DATA_ADDRESSING_MODE | BG_WINDOW_ENABLE | SPRITE_ENABLE | WINDOW_ENABLE);
+        ppu.write(0xFF47, 0xE4); // BGP: 0->0, 1->1, 2->2, 3->3
+        ppu.write(0xFF48, 0xE4); // OBP0
+        ppu.write(0xFF4A, 1);    // WY = 1 (line 1 から Window 有効)
+        ppu.write(0xFF4B, 15);   // WX = 15 (x = 8 から Window)
+
+        // タイル 0: 無地 (全 0)
+        // タイル 1: 全行カラー 1 (lo=0xFF, hi=0x00)
+        // タイル 2: 全行カラー 2 (lo=0x00, hi=0xFF)
+        for row in 0..8u16 {
+            ppu.write(0x8010 + row * 2, 0xFF);
+            ppu.write(0x8010 + row * 2 + 1, 0x00);
+            ppu.write(0x8020 + row * 2, 0x00);
+            ppu.write(0x8020 + row * 2 + 1, 0xFF);
+        }
+        // BG マップ行 0: x=0..8 はタイル 1 (不透明)、x=8..16 はタイル 0 (色 0)
+        ppu.write(0x9800, 1);
+        ppu.write(0x9801, 0);
+        // Window (同じ 0x9800 マップを使用、x=8..16 にタイル 1 が乗る)
+
+        // スプライト 0: x=0..8, y=0..8, タイル 2, BG 背面優先度 (0x80)
+        // (Ppu::new() 初期モードは OAMScan のため oam へ直接配置)
+        ppu.oam[0..4].copy_from_slice(&[16, 8, 2, 0x80]);
+
+        // スプライト 1: x=8..16, y=0..8, タイル 2, BG 背面優先度 (0x80)
+        ppu.oam[4..8].copy_from_slice(&[16, 16, 2, 0x80]);
+
+        // 2 ラインぶん進める (1 ライン = 114 M-cycles)
+        for _ in 0..(114 * 2) {
+            ppu.emulate_cycle();
+        }
+
+        let buf = ppu.pixel_buffer();
+        // Line 0: x=0..8 は BG(色1) がスプライト(背面優先)に勝つ
+        assert_eq!(buf[0], DMG_PALETTE[1]);
+        // Line 0: x=8..16 は BG が色 0 なのでスプライト(色2)が見える
+        assert_eq!(buf[8], DMG_PALETTE[2]);
+        // Line 1: x=8..16 は Window(タイル1=色1) が上書きするためスプライトは隠れる
+        assert_eq!(buf[LCD_WIDTH + 8], DMG_PALETTE[1]);
+
+        // --- CGB テスト: BG 属性 bit7 優先度 ---
+        let mut cgb = Ppu::new();
+        cgb.cgb_mode = true;
+        cgb.write(0xFF40, PPU_ENABLE | TILE_DATA_ADDRESSING_MODE | BG_WINDOW_ENABLE | SPRITE_ENABLE);
+        // BG パレット 0: 色0=0x0000, 色1=0x001F (赤)
+        cgb.write(0xFF68, 0x80);
+        for b in [0x00, 0x00, 0x1F, 0x00, 0xE0, 0x03, 0x00, 0x7C] {
+            cgb.write(0xFF69, b);
+        }
+        // OBJ パレット 0: 色0=0x0000, 色1=0x7C00 (青)
+        cgb.write(0xFF6A, 0x80);
+        for b in [0x00, 0x00, 0x00, 0x7C, 0xE0, 0x03, 0x1F, 0x00] {
+            cgb.write(0xFF6B, b);
+        }
+        // タイル 1 = 全カラー 1
+        for row in 0..8u16 {
+            cgb.write(0x8010 + row * 2, 0xFF);
+        }
+        // 行 0 のタイル (0,0) に BG 優先度 bit7=1 を設定、行 1 相当のタイル (0,1) は bit7=0
+        cgb.write(0x9800, 1);
+        cgb.write(0x9820, 1);
+        cgb.write(0xFF4F, 1); // VRAM バンク 1 (属性)
+        cgb.write(0x9800, 0x80); // タイル行 0: BG 優先
+        cgb.write(0x9820, 0x00); // タイル行 1: 通常
+        cgb.write(0xFF4F, 0);
+
+        // スプライト (x=0..8, y=0..8 と y=8..16 に前面スプライト)
+        cgb.oam[0..4].copy_from_slice(&[16, 8, 1, 0x00]);
+        cgb.oam[4..8].copy_from_slice(&[24, 8, 1, 0x00]);
+
+        for _ in 0..(114 * 9) {
+            cgb.emulate_cycle();
+        }
+        let cgb_buf = cgb.pixel_buffer();
+        // Line 0 (y=0): BG 属性 bit7=1 により BG(赤) が前面スプライト(青)に勝つ
+        assert_eq!(cgb_buf[0], encode_color(0x001F));
+        // Line 8 (y=8): BG 属性 bit7=0 により前面スプライト(青)が勝つ（前ラインの bit7 が漏れていないこと）
+        assert_eq!(cgb_buf[LCD_WIDTH * 8], encode_color(0x7C00));
+    }
+
+    #[test]
+    fn ppu_size_reflects_scanline_bg_buffer() {
+        // フルフレーム bg_pixel_buffer (23KB) 削除により Ppu 全体は 68KB 未満に収まる
+        assert!(core::mem::size_of::<Ppu>() < 68 * 1024);
     }
 }
