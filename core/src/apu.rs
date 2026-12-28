@@ -798,6 +798,32 @@ impl Apu {
             return;
         }
 
+        // 全チャンネル無効（無音）時は 4ch tick / refresh_mix を一切通さずサンプル境界単位で一括進行する
+        if !self.ch1.enabled && !self.ch2.enabled && !self.ch3.enabled && !self.ch4.enabled {
+            while n > 0 {
+                let to_fs = FS_PERIOD - self.fs_counter;
+                let step = n.min(to_fs).min(self.sample_rem);
+                n -= step;
+                self.fs_counter += step;
+                self.acc_n += step;
+                self.sample_frac += SAMPLE_RATE * step;
+                self.sample_rem -= step;
+                if self.fs_counter >= FS_PERIOD {
+                    self.fs_counter = 0;
+                    self.clock_frame_sequencer();
+                }
+                if self.sample_rem == 0 {
+                    self.sample_frac -= CPU_M_CYCLES_PER_SEC;
+                    self.sample_rem = Self::next_sample_rem(self.sample_frac);
+                    audio.push_raw(self.acc_l, self.acc_r, self.acc_n);
+                    self.acc_l = 0;
+                    self.acc_r = 0;
+                    self.acc_n = 0;
+                }
+            }
+            return;
+        }
+
         while n > 0 {
             let to_fs = FS_PERIOD - self.fs_counter;
             let mut step = n.min(to_fs).min(self.sample_rem);
@@ -891,11 +917,19 @@ impl Apu {
             dirty = true;
         }
 
-        // 2. 各チャンネルの周波数タイマーを進める
-        dirty |= self.ch1.tick();
-        dirty |= self.ch2.tick();
-        dirty |= self.ch3.tick();
-        dirty |= self.ch4.tick();
+        // 2. 有効チャンネルのみ周波数タイマーを進める（無効チャンネルは出力 0 固定かつ trigger 時に再初期化）
+        if self.ch1.enabled {
+            dirty |= self.ch1.tick();
+        }
+        if self.ch2.enabled {
+            dirty |= self.ch2.tick();
+        }
+        if self.ch3.enabled {
+            dirty |= self.ch3.tick();
+        }
+        if self.ch4.enabled {
+            dirty |= self.ch4.tick();
+        }
 
         // 3. 出力が変化しうるサイクルだけ mix_raw() を再計算し、毎サイクル整数積算
         if dirty {
@@ -1143,5 +1177,80 @@ mod tests {
         // 音量 100% 時でも 4ch 最大 (420*24 → 正規化 0.5) が i16 内に安全に収まること
         let v = raw_acc_to_i16::<100>(420 * 24, 24);
         assert!((v - 16_384).abs() <= 1, "unexpected full-vol value: {v}");
+    }
+
+    /// 4ch 発音・Length 自動消音・全チャンネル無音区間・再トリガを含む長い区間で、
+    /// `Apu::advance()`（バッチ進行）と `Apu::emulate_cycle()`（1 M-cycle 進行）の
+    /// 出力サンプル列が 1 ビットも違わず完全一致することを検証する。
+    #[test]
+    fn apu_advance_matches_emulate_cycle_across_active_and_silent_phases() {
+        struct Collect(Vec<(f32, f32)>);
+        impl AudioSink for Collect {
+            fn push(&mut self, l: f32, r: f32) {
+                self.0.push((l, r));
+            }
+        }
+
+        let mut ref_apu = Apu::new();
+        let mut batch_apu = Apu::new();
+        let mut ref_out = Vec::new();
+        let mut batch_out = Collect(Vec::new());
+
+        let write_both = |a: &mut Apu, b: &mut Apu, addr: u16, val: u8| {
+            a.write(addr, val);
+            b.write(addr, val);
+        };
+
+        // 電源 ON・全チャンネル設定（短い Length カウンタ付きで途中自動消音させる）
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF26, 0x80);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF24, 0x77);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF25, 0xFF);
+        // CH1: Length 有効 (64-60 = 4 step → 16384 M-cycle 後に自動停止)
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF10, 0x11);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF11, 0x80 | 60);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF12, 0xF1);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF13, 0x40);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF14, 0xC7);
+        // CH2, CH3, CH4 も短い Length で起動
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF16, 0x40 | 62);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF17, 0xE2);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF18, 0x90);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF19, 0xC6);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF1A, 0x80);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF1B, 252);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF1C, 0x20);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF1E, 0xC7);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF20, 61);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF21, 0xC1);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF22, 0x35);
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF23, 0xC0);
+
+        // フェーズ 1: 発音中 → 全チャンネル自動消音 → 無音区間 (40,000 M-cycles)
+        let chunks = [1u32, 7, 23, 64, 113, 256, 512, 1000];
+        let mut remaining = 40_000u32;
+        let mut idx = 0usize;
+        while remaining > 0 {
+            let n = chunks[idx % chunks.len()].min(remaining);
+            idx += 1;
+            remaining -= n;
+            for _ in 0..n {
+                if let Some(s) = ref_apu.emulate_cycle() {
+                    ref_out.push(s);
+                }
+            }
+            batch_apu.advance(n, &mut batch_out);
+        }
+
+        // フェーズ 2: 無音区間から CH1 再トリガ (10,000 M-cycles)
+        write_both(&mut ref_apu, &mut batch_apu, 0xFF14, 0x87);
+        for _ in 0..10_000 {
+            if let Some(s) = ref_apu.emulate_cycle() {
+                ref_out.push(s);
+            }
+        }
+        batch_apu.advance(10_000, &mut batch_out);
+
+        assert_eq!(batch_out.0.len(), ref_out.len());
+        assert_eq!(batch_out.0, ref_out);
     }
 }

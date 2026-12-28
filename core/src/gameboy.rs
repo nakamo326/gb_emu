@@ -133,7 +133,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         if self.mmu.ppu.hblank_trigger {
             self.mmu.step_hblank_dma();
         }
-        if *pending_apu >= 64 {
+        if *pending_apu >= 256 {
             self.mmu.apu.advance(*pending_apu, &mut self.audio);
             *pending_apu = 0;
         }
