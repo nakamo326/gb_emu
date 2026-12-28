@@ -162,6 +162,12 @@ pub struct Ppu {
     ocps: u8,
     /// OPRI (0xFF6C): OBJ 優先度モード (0=OAM 順, 1=X 座標順/DMG 互換)
     opri: u8,
+    /// 各スキャンライン (0..144) に可視スプライトが存在するかのビットマスク (OAM 更新時に遅延再構築)
+    oam_active_lines: [u32; 5],
+    /// `oam_active_lines` 構築時のスプライト高さ (8 or 16)
+    oam_cached_height: u8,
+    /// OAM の Y 座標または DMA 転送で変更が入ったか
+    oam_y_dirty: bool,
 }
 
 impl Ppu {
@@ -206,6 +212,9 @@ impl Ppu {
             obj_pal_cache: [white; 8],
             ocps: 0,
             opri: 0,
+            oam_active_lines: [0; 5],
+            oam_cached_height: 0,
+            oam_y_dirty: true,
         }
     }
 
@@ -231,6 +240,7 @@ impl Ppu {
             core::ptr::addr_of_mut!((*dst).bg_pal_pairs).write([build_pal_pairs(&white); 8]);
             core::ptr::addr_of_mut!((*dst).obj_palette_ram).write([0xFF; 64]);
             core::ptr::addr_of_mut!((*dst).obj_pal_cache).write([white; 8]);
+            core::ptr::addr_of_mut!((*dst).oam_y_dirty).write(true);
         }
     }
 
@@ -315,7 +325,11 @@ impl Ppu {
             }
             0xFE00..=0xFE9F => {
                 if self.mode != Mode::Drawing && self.mode != Mode::OAMScan {
-                    self.oam[addr as usize & 0xFF] = val;
+                    let off = addr as usize & 0xFF;
+                    self.oam[off] = val;
+                    if (off & 3) == 0 {
+                        self.oam_y_dirty = true;
+                    }
                 }
             }
             0xFF40 => self.lcdc = val,
@@ -639,22 +653,58 @@ impl Ppu {
         }
     }
 
+    #[inline(never)]
+    fn rebuild_oam_active_lines(&mut self, sprite_height: u8) {
+        let mut lines = [0u32; 5];
+        for entry in self.oam.chunks_exact(4) {
+            let y = entry[0];
+            // y == 0 や y >= 160 は可視スキャンライン (ly ∈ 0..144 → ly+16 ∈ 16..159) と交差しない
+            if y == 0 || y >= 160 {
+                continue;
+            }
+            let start = y.saturating_sub(16);
+            let end = (y + sprite_height).saturating_sub(16).min(144);
+            if start < end {
+                let len = end - start; // 1..=16
+                let w = (start >> 5) as usize;
+                let b = start & 31;
+                let mask = (1u32 << len) - 1;
+                lines[w] |= mask << b;
+                if b + len > 32 {
+                    lines[w + 1] |= mask >> (32 - b);
+                }
+            }
+        }
+        self.oam_active_lines = lines;
+        self.oam_cached_height = sprite_height;
+        self.oam_y_dirty = false;
+    }
+
     fn collect_sprites(&mut self) {
         self.sprite_buffer.clear();
         if self.lcdc & SPRITE_ENABLE == 0 {
             return;
         }
         let sprite_height: u8 = if self.lcdc & SPRITE_SIZE != 0 { 16 } else { 8 };
-        let ly_plus16 = self.ly.wrapping_add(16);
-        for i in 0..40usize {
-            let base = i * 4;
-            let y = self.oam[base];
-            // y <= ly + 16 < y + sprite_height  ⇔  (ly + 16) - y < sprite_height (y == 0 は非表示)
-            if y != 0 && ly_plus16.wrapping_sub(y) < sprite_height && y <= ly_plus16 {
-                let x = self.oam[base + 1];
-                let tile_num = self.oam[base + 2];
-                let flags = self.oam[base + 3];
-                let _ = self.sprite_buffer.push(SpriteData { x, y, tile_num, flags });
+        if self.oam_y_dirty || self.oam_cached_height != sprite_height {
+            self.rebuild_oam_active_lines(sprite_height);
+        }
+        let ly = self.ly;
+        if (self.oam_active_lines[(ly >> 5) as usize] & (1u32 << (ly & 31))) == 0 {
+            return;
+        }
+        let ly_plus16 = ly.wrapping_add(16);
+        for entry in self.oam.chunks_exact(4) {
+            let y = entry[0];
+            // ly ∈ 0..144 (ly_plus16 ∈ 16..=159), sprite_height ∈ {8, 16} のため
+            // y == 0 および y > ly_plus16 では wrapping_sub >= 16 >= sprite_height となり 1 比較で厳密等価
+            if ly_plus16.wrapping_sub(y) < sprite_height {
+                let _ = self.sprite_buffer.push(SpriteData {
+                    x: entry[1],
+                    y,
+                    tile_num: entry[2],
+                    flags: entry[3],
+                });
                 if self.sprite_buffer.len() >= 10 {
                     break;
                 }
@@ -1017,6 +1067,7 @@ impl Ppu {
     #[inline(always)]
     pub fn oam_dma_copy_from(&mut self, src: &[u8]) {
         self.oam.copy_from_slice(&src[..0xA0]);
+        self.oam_y_dirty = true;
     }
 
     /// デバッグ用: 現在の LCDC 値。
@@ -1528,5 +1579,71 @@ mod tests {
         assert_eq!(ppu.buffer[8], DMG_PALETTE[2]);
         assert_eq!(ppu.buffer[16], DMG_PALETTE[3]);
         assert_eq!(ppu.buffer[24], DMG_PALETTE[0]);
+    }
+
+    /// 1 比較スプライト判定 (`ly_plus16.wrapping_sub(y) < sprite_height`) および
+    /// `oam_active_lines` 144bit スキャンラインマスクが全 `y ∈ 0..=255` × `ly ∈ 0..144` ×
+    /// `sprite_height ∈ {8, 16}`、ならびに OAM 書込・DMA・高さ切替でリファレンスと完全一致することを検証する。
+    #[test]
+    fn oam_active_lines_and_single_cmp_match_reference_exhaustive() {
+        for &sprite_height in &[8u8, 16u8] {
+            for ly in 0u8..144 {
+                let ly_plus16 = ly.wrapping_add(16);
+                for y in 0u8..=255 {
+                    let ref_vis = y != 0 && ly_plus16.wrapping_sub(y) < sprite_height && y <= ly_plus16;
+                    let fast_vis = ly_plus16.wrapping_sub(y) < sprite_height;
+                    assert_eq!(fast_vis, ref_vis, "h={sprite_height} ly={ly} y={y}");
+                }
+            }
+
+            // 単体スプライト全 y=0..=255 について oam_active_lines と厳密可視判定を全ライン照合
+            let mut ppu = Ppu::new();
+            ppu.mode = Mode::HBlank;
+            let lcdc = PPU_ENABLE | SPRITE_ENABLE | if sprite_height == 16 { SPRITE_SIZE } else { 0 };
+            ppu.write(0xFF40, lcdc);
+            for y in 0u8..=255 {
+                ppu.write(0xFE00, y);
+                ppu.write(0xFE01, 16);
+                ppu.write(0xFE02, 1);
+                ppu.write(0xFE03, 0);
+                for ly in 0u8..144 {
+                    ppu.ly = ly;
+                    ppu.collect_sprites();
+                    let ly_plus16 = ly.wrapping_add(16);
+                    let expected = y != 0 && ly_plus16.wrapping_sub(y) < sprite_height && y <= ly_plus16;
+                    assert_eq!(
+                        !ppu.sprite_buffer.is_empty(),
+                        expected,
+                        "bitmask mismatch h={sprite_height} y={y} ly={ly}"
+                    );
+                }
+            }
+        }
+
+        // 複数スプライト（上端・32px境界またぎ・下端）＋高さ切替＋OAM DMA 更新の検証
+        let mut ppu = Ppu::new();
+        ppu.mode = Mode::HBlank;
+        ppu.write(0xFF40, PPU_ENABLE | SPRITE_ENABLE); // 8x8
+        let mut dma_src = [0u8; 0xA0];
+        dma_src[0..4].copy_from_slice(&[16, 20, 1, 0]);  // ly 0..8
+        dma_src[4..8].copy_from_slice(&[44, 30, 2, 0]);  // ly 28..36 (word 0->1 境界またぎ)
+        dma_src[8..12].copy_from_slice(&[156, 40, 3, 0]); // ly 140..144
+        ppu.oam_dma_copy_from(&dma_src);
+
+        for ly in 0u8..144 {
+            ppu.ly = ly;
+            ppu.collect_sprites();
+            let exp_visible = (ly < 8) || (28..36).contains(&ly) || (140..144).contains(&ly);
+            assert_eq!(!ppu.sprite_buffer.is_empty(), exp_visible, "8x8 ly={ly}");
+        }
+
+        // 8x16 へ切替（OAM は触らない）→ 自動的にビットマスク再構築されること
+        ppu.write(0xFF40, PPU_ENABLE | SPRITE_ENABLE | SPRITE_SIZE);
+        for ly in 0u8..144 {
+            ppu.ly = ly;
+            ppu.collect_sprites();
+            let exp_visible = (ly < 16) || (28..44).contains(&ly) || (140..144).contains(&ly);
+            assert_eq!(!ppu.sprite_buffer.is_empty(), exp_visible, "8x16 ly={ly}");
+        }
     }
 }
