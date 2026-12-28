@@ -1100,8 +1100,7 @@ impl Ppu {
             return false;
         }
         let overshoot = n - c;
-        self.cycle = 1;
-        let vsync = self.emulate_cycle();
+        let vsync = self.step_mode();
         if overshoot > 0 {
             self.cycle -= overshoot as u8;
         }
@@ -1119,6 +1118,14 @@ impl Ppu {
             return false;
         }
 
+        self.step_mode()
+    }
+
+    /// モード遷移・描画・割り込み要求の本体。
+    /// 20〜114 M-cycle に 1 回しか呼ばれないため `#[inline(never)]` で 1 箇所に集約し、
+    /// `GameBoy::run_frame` 内のコード重複と I-cache / ITCM 圧迫を防ぐ。
+    #[inline(never)]
+    fn step_mode(&mut self) -> bool {
         let mut is_vsync = false;
 
         match self.mode {
