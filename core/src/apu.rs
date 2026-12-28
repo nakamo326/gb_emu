@@ -917,19 +917,11 @@ impl Apu {
             dirty = true;
         }
 
-        // 2. 有効チャンネルのみ周波数タイマーを進める（無効チャンネルは出力 0 固定かつ trigger 時に再初期化）
-        if self.ch1.enabled {
-            dirty |= self.ch1.tick();
-        }
-        if self.ch2.enabled {
-            dirty |= self.ch2.tick();
-        }
-        if self.ch3.enabled {
-            dirty |= self.ch3.tick();
-        }
-        if self.ch4.enabled {
-            dirty |= self.ch4.tick();
-        }
+        // 2. 各チャンネルの周波数タイマーを進める
+        dirty |= self.ch1.tick();
+        dirty |= self.ch2.tick();
+        dirty |= self.ch3.tick();
+        dirty |= self.ch4.tick();
 
         // 3. 出力が変化しうるサイクルだけ mix_raw() を再計算し、毎サイクル整数積算
         if dirty {
