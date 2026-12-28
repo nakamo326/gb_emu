@@ -320,3 +320,207 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bootrom::Bootrom;
+    use crate::input::NullInput;
+
+    struct VecCart(Vec<u8>);
+    impl CartridgeBus for VecCart {
+        fn read(&self, addr: u16) -> u8 {
+            self.0.get(addr as usize).copied().unwrap_or(0xFF)
+        }
+        fn write(&mut self, _addr: u16, _val: u8) {}
+    }
+
+    struct CaptureDisplay {
+        frames: Vec<Vec<u16>>,
+    }
+    impl Display for CaptureDisplay {
+        fn draw(&mut self, buffer: &[u16]) {
+            self.frames.push(buffer.to_vec());
+        }
+    }
+
+    struct CaptureAudio {
+        samples: Vec<(f32, f32)>,
+    }
+    impl AudioSink for CaptureAudio {
+        fn push(&mut self, left: f32, right: f32) {
+            self.samples.push((left, right));
+        }
+    }
+
+    /// 合成 ROM で `step()`（1 M-cycle 厳密実行）と `run_frame()`（高速実行）を
+    /// 複数フレーム実行し、フレームバッファ・音声サンプル・CPU/メモリ状態が
+    /// 1 ビットの違いもなく完全一致することを検証する。
+    fn assert_step_and_run_frame_identical(rom: &[u8], frames: usize, expect_double_speed: bool) {
+        let mut gb_ref = GameBoy::new(
+            Mmu::new(Bootrom::disabled(), VecCart(rom.to_vec())),
+            CaptureDisplay { frames: Vec::new() },
+            CaptureAudio { samples: Vec::new() },
+            NullInput,
+        );
+        let mut gb_fast = GameBoy::new(
+            Mmu::new(Bootrom::disabled(), VecCart(rom.to_vec())),
+            CaptureDisplay { frames: Vec::new() },
+            CaptureAudio { samples: Vec::new() },
+            NullInput,
+        );
+
+        let mut ds_ref = false;
+        for _ in 0..frames {
+            loop {
+                let r = gb_ref.step();
+                ds_ref = r.double_speed;
+                if r.frame_ready {
+                    break;
+                }
+            }
+        }
+
+        let mut ds_fast = false;
+        for _ in 0..frames {
+            let r = gb_fast.run_frame();
+            assert!(r.frame_ready);
+            ds_fast = r.double_speed;
+        }
+
+        assert_eq!(ds_ref, expect_double_speed, "unexpected double_speed state");
+        assert_eq!(ds_fast, ds_ref, "double_speed mismatch");
+        assert_eq!(gb_fast.debug_cpu(), gb_ref.debug_cpu(), "CPU state mismatch");
+        assert_eq!(gb_fast.debug_regs(), gb_ref.debug_regs(), "CPU regs mismatch");
+        assert_eq!(gb_fast.display.frames.len(), frames);
+        assert_eq!(gb_fast.display.frames, gb_ref.display.frames, "framebuffer mismatch");
+        assert_eq!(gb_fast.audio.samples.len(), gb_ref.audio.samples.len(), "audio sample count mismatch");
+        assert_eq!(gb_fast.audio.samples, gb_ref.audio.samples, "audio samples mismatch");
+
+        // HRAM / WRAM カウンタの一致確認
+        for addr in [0xC000u16, 0xC001, 0xC002, 0xFF80, 0xFF81, 0xFF82] {
+            assert_eq!(
+                gb_fast.mmu().read(addr),
+                gb_ref.mmu().read(addr),
+                "memory mismatch at {addr:#06x}"
+            );
+        }
+        // 実際にテストプログラムが進行していることも確認（VBlank/Timer カウンタ非ゼロ）
+        assert!(gb_ref.mmu().read(0xFF80) > 0, "VBlank ISR counter should advance");
+        assert!(gb_ref.mmu().read(0xFF81) > 0, "Timer ISR counter should advance");
+        assert!(gb_ref.mmu().read(0xC000) > 0, "main loop counter should advance");
+    }
+
+    fn build_polling_rom(cgb_double_speed: bool) -> Vec<u8> {
+        let mut rom = vec![0x00u8; 0x8000];
+        if cgb_double_speed {
+            rom[0x0143] = 0x80; // CGB 対応フラグ
+        }
+
+        // 0x0040: VBlank ISR: HRAM[0x80] += 1; RETI
+        let vblank_isr: &[u8] = &[
+            0xF5,             // PUSH AF
+            0xF0, 0x80,       // LDH A, ($80)
+            0x3C,             // INC A
+            0xE0, 0x80,       // LDH ($80), A
+            0xF1,             // POP AF
+            0xD9,             // RETI
+        ];
+        rom[0x0040..0x0040 + vblank_isr.len()].copy_from_slice(vblank_isr);
+
+        // 0x0050: Timer ISR: HRAM[0x81] += 1; RETI
+        let timer_isr: &[u8] = &[
+            0xF5,             // PUSH AF
+            0xF0, 0x81,       // LDH A, ($81)
+            0x3C,             // INC A
+            0xE0, 0x81,       // LDH ($81), A
+            0xF1,             // POP AF
+            0xD9,             // RETI
+        ];
+        rom[0x0050..0x0050 + timer_isr.len()].copy_from_slice(timer_isr);
+
+        // 0x0100: エントリポイント → JP $0150 (0x0104..=0x014F のヘッダ領域を保護)
+        rom[0x0100..0x0103].copy_from_slice(&[0xC3, 0x50, 0x01]);
+
+        let mut p = 0x0150usize;
+        fn emit(rom: &mut [u8], p: &mut usize, bytes: &[u8]) {
+            rom[*p..*p + bytes.len()].copy_from_slice(bytes);
+            *p += bytes.len();
+        }
+
+        // 初期化: SP 設定、カウンタ 0 クリア
+        emit(&mut rom, &mut p, &[0x31, 0x00, 0xD0]); // LD SP, $D000
+        emit(&mut rom, &mut p, &[0xAF]);             // XOR A
+        emit(&mut rom, &mut p, &[0xE0, 0x80]);       // LDH ($80), A
+        emit(&mut rom, &mut p, &[0xE0, 0x81]);       // LDH ($81), A
+        emit(&mut rom, &mut p, &[0xEA, 0x00, 0xC0]); // LD ($C000), A
+
+        // CGB ダブルスピード切替 (KEY1=0x01 → STOP)
+        if cgb_double_speed {
+            emit(&mut rom, &mut p, &[0x3E, 0x01]);   // LD A, $01
+            emit(&mut rom, &mut p, &[0xE0, 0x4D]);   // LDH ($4D), A
+            emit(&mut rom, &mut p, &[0x10, 0x00]);   // STOP 0
+        }
+
+        // タイマー起動 (TMA=$80, TAC=$05 = 262144Hz), APU CH1 発音, VBlank+Timer 割り込み許可
+        emit(&mut rom, &mut p, &[0x3E, 0x80, 0xE0, 0x06]); // LD A, $80; LDH (TMA), A
+        emit(&mut rom, &mut p, &[0x3E, 0x05, 0xE0, 0x07]); // LD A, $05; LDH (TAC), A
+        emit(&mut rom, &mut p, &[0x3E, 0x80, 0xE0, 0x11]); // NR11
+        emit(&mut rom, &mut p, &[0x3E, 0xF3, 0xE0, 0x12]); // NR12
+        emit(&mut rom, &mut p, &[0x3E, 0x00, 0xE0, 0x13]); // NR13
+        emit(&mut rom, &mut p, &[0x3E, 0x87, 0xE0, 0x14]); // NR14 trigger
+        emit(&mut rom, &mut p, &[0x3E, 0x05, 0xE0, 0xFF]); // LD A, $05; LDH (IE), A
+        emit(&mut rom, &mut p, &[0xFB]);                   // EI
+
+        // メインループ:
+        // 1) LDH A, ($41) で STAT モード 0 (HBlank) をポーリング
+        let loop_start = p;
+        let wait_hblank = p;
+        emit(&mut rom, &mut p, &[0xF0, 0x41]);       // LDH A, ($41) (STAT)
+        emit(&mut rom, &mut p, &[0xE6, 0x03]);       // AND $03
+        let rel = (wait_hblank as isize - (p as isize + 2)) as u8;
+        emit(&mut rom, &mut p, &[0x20, rel]);        // JR NZ, wait_hblank
+
+        // 2) BIT 1, (HL) (HL=$FF41) で STAT bit1==0 をポーリング
+        emit(&mut rom, &mut p, &[0x21, 0x41, 0xFF]); // LD HL, $FF41
+        let wait_stat_bit = p;
+        emit(&mut rom, &mut p, &[0xCB, 0x4E]);       // BIT 1, (HL)
+        let rel = (wait_stat_bit as isize - (p as isize + 2)) as u8;
+        emit(&mut rom, &mut p, &[0x20, rel]);        // JR NZ, wait_stat_bit
+
+        // 3) LDH A, ($44) で LY >= 144 (VBlank) をポーリング
+        let wait_vblank = p;
+        emit(&mut rom, &mut p, &[0xF0, 0x44]);       // LDH A, ($44) (LY)
+        emit(&mut rom, &mut p, &[0xFE, 0x90]);       // CP $90
+        let rel = (wait_vblank as isize - (p as isize + 2)) as u8;
+        emit(&mut rom, &mut p, &[0x38, rel]);        // JR C, wait_vblank
+
+        // 4) LD A, ($FF44) + LD A, ($FF00+C) の読み出し・WRAM/SCX 更新 + HALT
+        emit(&mut rom, &mut p, &[0xFA, 0x44, 0xFF]); // LD A, ($FF44)
+        emit(&mut rom, &mut p, &[0xEA, 0x01, 0xC0]); // LD ($C001), A
+        emit(&mut rom, &mut p, &[0x0E, 0x44]);       // LD C, $44
+        emit(&mut rom, &mut p, &[0xF2]);             // LD A, ($FF00+C)
+        emit(&mut rom, &mut p, &[0xEA, 0x02, 0xC0]); // LD ($C002), A
+        emit(&mut rom, &mut p, &[0xFA, 0x00, 0xC0]); // LD A, ($C000)
+        emit(&mut rom, &mut p, &[0x3C]);             // INC A
+        emit(&mut rom, &mut p, &[0xEA, 0x00, 0xC0]); // LD ($C000), A
+        emit(&mut rom, &mut p, &[0xE0, 0x43]);       // LDH (SCX), A
+        emit(&mut rom, &mut p, &[0x76]);             // HALT (割り込みで復帰)
+
+        // ループ先頭へジャンプ
+        emit(&mut rom, &mut p, &[0xC3, (loop_start & 0xFF) as u8, (loop_start >> 8) as u8]);
+        rom
+    }
+
+    #[test]
+    fn run_frame_matches_step_exactly_dmg_with_io_polling_and_halt() {
+        let rom = build_polling_rom(false);
+        assert_step_and_run_frame_identical(&rom, 4, false);
+    }
+
+    #[test]
+    fn run_frame_matches_step_exactly_cgb_double_speed() {
+        let rom = build_polling_rom(true);
+        assert_step_and_run_frame_identical(&rom, 3, true);
+    }
+}

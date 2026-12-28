@@ -220,6 +220,7 @@ impl<C: CartridgeBus> Mmu<C> {
         self.read_slow(addr)
     }
 
+    #[cold]
     #[inline(never)]
     fn read_slow(&self, addr: u16) -> u8 {
         match addr {
@@ -263,6 +264,7 @@ impl<C: CartridgeBus> Mmu<C> {
         self.write_slow(addr, val);
     }
 
+    #[cold]
     #[inline(never)]
     fn write_slow(&mut self, addr: u16, val: u8) {
         match addr {

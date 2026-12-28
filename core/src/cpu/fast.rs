@@ -9,13 +9,28 @@
 use super::Cpu;
 use crate::mmu::MemoryBus;
 
-/// Timer / PPU I/O / APU / IF / IE を含まない安全なアドレスか。
+/// Timer / PPU I/O / APU / IF / IE を含まない安全なアドレスか（読み書き両用）。
 /// - `0x0000..=0xFEFF` (ROM / VRAM / SRAM / WRAM / OAM): PPU モードはイベント境界まで不変のため安全
 /// - `0xFF80..=0xFFFE` (HRAM): 周辺回路非依存のため安全
 /// - `0xFF00..=0xFF7F` (I/O) と `0xFFFF` (IE): 周辺回路同期が必要なため除外
 #[inline(always)]
 fn is_non_io(addr: u16) -> bool {
     addr < 0xFF00 || (addr >= 0xFF80 && addr != 0xFFFF)
+}
+
+/// 予算内で不変かつ読み出し副作用のない安全な読み出しアドレスか。
+/// `is_non_io(addr)` に加え、`0xFF40..=0xFF4B` (PPU の LCDC/STAT/SCY/SCX/LY/LYC/BGP/OBP/WY/WX)
+/// を許可する。PPU モード遷移・LY 更新は `cycles_to_next_event` 境界でのみ発生するため、
+/// `run_fast` の予算内では値が不変であり、LY/STAT ポーリングループを厳密パスへ落とさず高速実行できる。
+#[inline(always)]
+fn is_safe_read(addr: u16) -> bool {
+    is_non_io(addr) || (0xFF40..=0xFF4B).contains(&addr)
+}
+
+/// `$FF00 + offset` 形式 (`LDH A, (a8)` / `LD A, ($FF00+C)`) の安全な読み出しオフセットか。
+#[inline(always)]
+fn is_safe_high_read(offset: u8) -> bool {
+    (offset >= 0x80 && offset != 0xFF) || (0x40..=0x4B).contains(&offset)
 }
 
 /// 命令オペランド読出 (最大 +2 バイト) と次 fetch がすべて非 I/O 域に収まる PC か。
@@ -103,7 +118,7 @@ impl Cpu {
                             break;
                         }
                         let hl = self.regs.hl();
-                        if !is_non_io(hl) {
+                        if !is_safe_read(hl) {
                             break;
                         }
                         let v = bus.read(hl);
@@ -136,7 +151,7 @@ impl Cpu {
                             break;
                         }
                         let hl = self.regs.hl();
-                        if !is_non_io(hl) {
+                        if !is_safe_read(hl) {
                             break;
                         }
                         let v = bus.read(hl);
@@ -340,7 +355,7 @@ impl Cpu {
                     2
                 }
 
-                // LDH (a8), A / LDH A, (a8) — HRAM (0xFF80..=0xFFFE) のみ高速実行
+                // LDH (a8), A / LDH A, (a8) — 書込は HRAM のみ、読出は HRAM + 予算内不変 PPU レジスタを高速実行
                 0xE0 => {
                     if rem < 3 {
                         break;
@@ -358,7 +373,7 @@ impl Cpu {
                         break;
                     }
                     let a8 = bus.read(pc);
-                    if a8 < 0x80 || a8 == 0xFF {
+                    if !is_safe_high_read(a8) {
                         break;
                     }
                     self.regs.pc = pc.wrapping_add(1);
@@ -388,7 +403,7 @@ impl Cpu {
                     let lo = bus.read(pc) as u16;
                     let hi = bus.read(pc.wrapping_add(1)) as u16;
                     let addr = lo | (hi << 8);
-                    if !is_non_io(addr) {
+                    if !is_safe_read(addr) {
                         break;
                     }
                     self.regs.pc = pc.wrapping_add(2);
@@ -396,7 +411,7 @@ impl Cpu {
                     4
                 }
 
-                // LD ($FF00+C), A / LD A, ($FF00+C) — HRAM (C >= 0x80 && C != 0xFF) のみ高速実行
+                // LD ($FF00+C), A / LD A, ($FF00+C) — 書込は HRAM のみ、読出は HRAM + 予算内不変 PPU レジスタ
                 0xE2 => {
                     if rem < 2 {
                         break;
@@ -413,7 +428,7 @@ impl Cpu {
                         break;
                     }
                     let c = self.regs.c;
-                    if c < 0x80 || c == 0xFF {
+                    if !is_safe_high_read(c) {
                         break;
                     }
                     self.regs.a = bus.read(0xFF00 | c as u16);
@@ -834,11 +849,8 @@ impl Cpu {
                         2
                     } else {
                         let hl = self.regs.hl();
-                        if !is_non_io(hl) {
-                            break;
-                        }
                         if kind == 1 {
-                            if rem < 3 {
+                            if rem < 3 || !is_safe_read(hl) {
                                 break;
                             }
                             self.regs.pc = pc.wrapping_add(1);
@@ -846,7 +858,7 @@ impl Cpu {
                             self.bit_test(v, bit);
                             3
                         } else {
-                            if rem < 4 {
+                            if rem < 4 || !is_non_io(hl) {
                                 break;
                             }
                             self.regs.pc = pc.wrapping_add(1);
