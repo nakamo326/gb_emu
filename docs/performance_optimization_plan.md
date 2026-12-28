@@ -40,6 +40,10 @@
 | 20 | PPU 2px ペア LUT (`[[u16; 2]; 16]`) ＋ `WRITE_PX` 特殊化 ＋ DMG パレットキャッシュ ＋ ブランチレスタイル索引 | `core/src/ppu.rs` | 8px 描画を 4 ペア LUT 引きへ圧縮、無スプライト行の `bg_pixel_buffer` 書込ゼロ化、DMG パレット毎行再構築排除 | 全 256×256 `write_tile8` 両モード網羅テスト、`scx`/`wx`/符号付きタイル一致テスト | ✅ 完了 |
 | 21 | PPU スプライト OAM 144bit スキャンラインマスク ＋ 1 比較判定 ＋ `chunks_exact(4)` | `core/src/ppu.rs` | スプライト不在スキャンラインの 40 枚走査を 1 ビット判定 O(1) 化、判定 3 条件→1 条件へ簡約 | 全 144×256×2 条件＆ビットマスク網羅テスト ＋ OAM 書込/DMA/高さ切替テスト | ✅ 完了 |
 | 22 | `run_fast` 安全境界またぎ (`allow_overshoot`) ＋ ブランチレス条件判定 ＋ MMU 1 比較化 ＋ APU バッチ 1024 化 | `core/src/cpu/fast.rs`, `core/src/gameboy.rs`, `core/src/mmu.rs`, `core/src/ppu.rs`, `core/src/timer.rs` | PPU/Timer 境界での厳密 1 サイクル転落を大幅削減、ポーリング 2 の冪乗除算回避、APU 呼出 1/4 化（併せて `Timer` `div_counter` 修正） | CALL/PUSH/POP/RET/LDH/BIT 境界またぎ＆`TMA=0xFE/0xFF` DMG/CGB 倍速完全一致テスト | ✅ 完了 |
+| 23 | PPU `[u32; 16]` 2px ペア LUT ＋ 32bit 一括ストア・`ROR #16` ＋ Window 遮蔽クリッピング | `core/src/ppu.rs` | 8px 描画を 32bit×4 ロード/ストア化、`h_flip` を `rotate_right(16)` 1 命令化、Window 重複域の BG 描画を完全スキップ | 全 256×256 `write_tile8` テスト、全 `wx` Window 遮蔽一致テスト、`scx` 全一致テスト | ⏳ 未着手 |
+| 24 | APU 乗算なし `sample_frac` 更新 ＋ 一定出力スパン一括送出 (`push_raw_const`) ＋ レジスタスピル解消 | `core/src/apu.rs`, `core/src/platform.rs`, `teensy/src/audio.rs` | 毎サンプルの `SAMPLE_RATE*s` / `cur*s` / `raw_acc_to_i16` 再計算と 72B スタックスピルを排除、Teensy SAI2 リング書込をバッチ化 | `raw_const_to_i16` 全範囲 ±1 LSB 網羅テスト、`emulate_cycle()` vs `advance()` 完全一致テスト | ⏳ 未着手 |
+| 25 | `GameBoy::run_frame` 厳密フォールバック＆`Ppu::step_mode` のホット／コールド分離 | `core/src/gameboy.rs`, `core/src/ppu.rs` | `run_frame` (23.6KB) のコールドコード分離により Teensy ITCM を大幅削減し、Cortex-M7 L1 / RP2350B 16KB XIP キャッシュ収まりを改善 | 全 `gb-core` テスト ＋ Teensy `real-cart` ELF セクション／シンボルサイズ確認 | ⏳ 未着手 |
+| 26 | `run_fast` の WRAM 16bit スタック直通 ＋ `loop_cyc == 6` ポーリング除算回避 | `core/src/cpu/fast.rs`, `core/src/mmu.rs`, `core/src/wram.rs` | `PUSH`/`POP`/`CALL`/`RET`/`RETI` の 2 バイト連続アクセスを WRAM 直通 1 判定化、`BIT 1,(HL); JR` 6 サイクルループのハード除算排除 | `WRam` 16bit バンク境界テスト、除算等価網羅テスト、DMG/CGB 倍速完全一致テスト | ⏳ 未着手 |
 
 ### 各項目の詳細設計
 
