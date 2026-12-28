@@ -24,6 +24,11 @@
 | 4 | APU 整数固定小数点パイプライン（`AudioSink::push_raw`） | `core/src/platform.rs`, `core/src/apu.rs`, `teensy/src/audio.rs` | 44.1kHz サンプルごとの `f32` 乗算・クランプ・型変換を排除（`host` 互換維持） | 全入力範囲（`acc_n=1..=25`, `acc=0..=420*acc_n`）で `f32` 経路との誤差 ±1 LSB 以内を網羅検証 | ✅ 完了 |
 | 5 | Teensy ビルドの Cortex-M7 専用最適化（`-C target-cpu=cortex-m7`） | `teensy/.cargo/config.toml` | Cortex-M7 デュアルイシュー向けスケジューリング・FPv5-D16 命令活用 | `real-cart` ビルド成功、`readelf -A` で `cortex-m7` / `FPv5/FP-D16` 確認 | ✅ 完了 |
 | 6 | `real-cart` ビルドの `.rodata`（LUT 群）を OCRAM → DTCM 配置 | `teensy/build.rs` | `G1/G2_LUT`・`EXPAND_2BPP`・`DECODE_TABLE` 等（約 11.8KB）を 0 ウェイト・非キャッシュ DTCM 化 | `readelf -S`/`-sW` で `.rodata` (`0x200402b8`, 11.8KB) の DTCM 収まり（残 6.4KB）確認 | ✅ 完了 |
+| 7 | PPU `render_bg` の端数ループ分離 ＋ 全 4 色単色タイル即塗り | `core/src/ppu.rs` | 毎タイルの `min` / `count == 8` 分岐を排除し、色 1〜3 単色タイルも一括塗りつぶし | 全 256×256 `write_tile8` テスト ＋ `scx=0..=255` スキャンライン一致テスト | ⬜ 未着手 |
+| 8 | APU バッチしきい値引上げ（64→256）＋ 無音／無効 ch スキップ | `core/src/gameboy.rs`, `core/src/apu.rs` | `Apu::advance` 呼び出し 1/4 化（SAI2 10 フレーム補充単位に一致）＋無音/無効 ch 処理削減 | `emulate_cycle()` vs `advance()` 音声完全一致テスト ＋ `step()` vs `run_frame()` テスト | ⬜ 未着手 |
+| 9 | PPU スプライト走査早期スキップ＆挿入ソート化 ＋ OAM DMA 高速化 | `core/src/ppu.rs`, `core/src/mmu.rs` | `SPRITE_ENABLE==0` OAM 走査省略、pdqsort 排除（ITCM 削減）、OAM DMA 一括転送 | スプライト優先順・OAM DMA テスト ＋ Teensy ELF `.text` サイズ確認 | ⬜ 未着手 |
+| 10 | CPU `run_fast` の `RETI`/`LD A,(rr)` 拡充 ＋ HRAM 直通パス ＋ HALT 上限緩和 | `core/src/cpu/fast.rs`, `core/src/mmu.rs`, `core/src/gameboy.rs` | 割込復帰 `RETI` 一括化、`LDH` HRAM 3 段判定省略、長 HALT 待機ループ削減 | DMG / CGB 倍速 `step()` vs `run_frame()` 完全一致テスト | ⬜ 未着手 |
+| 11 | `Timer` シフト LUT 統一 ＋ `WRam` バンク参照簡素化 | `core/src/timer.rs`, `core/src/wram.rs` | `Timer::advance` の `tac & 3` 二重 `match` 解消、`WRam` の不要マスク削除 | 全 4 `TAC` モードでの `Timer::emulate_cycle()` vs `advance()` 網羅一致テスト | ⬜ 未着手 |
 
 ### 各項目の詳細設計
 
