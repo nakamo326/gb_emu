@@ -35,11 +35,11 @@
 | 15 | APU チャンネル出力キャッシュ ＋ `NR50`/`NR51` 事前計算ゲイン ＋ `DUTY_MASKS` | `core/src/apu.rs` | 毎サイクル 4ch×2 の `output()`・`NR51` ビット分岐・`NR50` 乗算を事前計算値加算へ簡素化 | `emulate_cycle()` vs `advance()` 全出力・無音遷移・レジスタ書換一致テスト ＋ `DUTY_MASKS` 網羅テスト | ✅ 完了 |
 | 16 | PPU `write_tile8` 32bit 書込 ＋ スプライト画面外早期スキップ・`[u32; 5]` 化 ＋ `render_window` 高速化 | `core/src/ppu.rs` | 32bit ARM 向けストア回数削減、`[u64; 3]` 64bit シフト排除、`render_window` 端数/8px 分離 | `write_tile8` 網羅テスト、`render_window`・画面外スプライト・優先順テスト | ✅ 完了 |
 | 17 | `GameBoy` の in-place 初期化（`MaybeUninit`） | `core/src/gameboy.rs`, `core/src/mmu.rs`, `core/src/ppu.rs`, `core/src/wram.rs`, `teensy/src/main.rs`, `teensy/build.rs` | 起動時スタック上の 97KB×2 コピーを排除し、Teensy DTCM スタック 96KB 削減（空き 102.4KB）＆ RP2350B SRAM 余裕確保 | `init_in_place` ゴミ埋め一致テスト ＋ Teensy ELF `main` スタック 95.5KB・DTCM 空き確認 | ✅ 完了 |
-| 18 | `run_frame` の APU 遅延同期・割込一括・安全 PPU 書込・PPU 読出直通 | `core/src/gameboy.rs`, `core/src/cpu.rs`, `core/src/cpu/fast.rs`, `core/src/mmu.rs` | 毎ライン 3 回の不要な APU フラッシュ・空打ち再突入・割込 5M ステートマシンを排除 | DMG/CGB 倍速 `step()` vs `run_frame()` 完全一致テスト ＋ APU 途中書換一致テスト | ⏳ 未着手 |
-| 19 | `Apu::advance` ワンパス統合ループ ＋ CH3 ループ排除 ＋ ローカル変数化 | `core/src/apu.rs` | `skip` と `emulate_cycle_raw` の二重タイマー/サンプル更新を完全統合し 4ch 発音負荷を大幅削減 | `emulate_cycle()` vs `advance()` 全出力・境界・途中書換完全一致テスト | ⏳ 未着手 |
-| 20 | PPU 2px パック LUT (`[u32; 16]`) ＋ DMG パレットキャッシュ ＋ スプライト不在時 `bg_pixel_buffer` 書込スキップ | `core/src/ppu.rs` | 8px 描画を 4 回の `u32` テーブル引き＋4 ストアへ圧縮、無スプライト行の `bg_pixel_buffer` 書込ゼロ化 | 全 256×256 `write_tile8` 網羅テスト、`scx`/`wx` 全一致テスト | ⏳ 未着手 |
-| 21 | PPU スプライト OAM Y 範囲キャッシュ ＋ 1 比較化 ＋ `OBP` キャッシュ | `core/src/ppu.rs` | スプライト不在スキャンラインの 40 枚走査を O(1) 化、判定 3 条件→1 条件へ簡約 | 全 144×256×2 条件等価網羅テスト ＋ スプライト描画・OAM DMA テスト | ⏳ 未着手 |
-| 22 | `run_fast` ホット命令マイクロ最適化（条件判定・WRAM スタック直通・フラグ計算） | `core/src/cpu/fast.rs`, `core/src/mmu.rs` | 頻出分岐・スタック操作・フラグ更新の命令数と分岐予測ミスを最小化 | 全 CPU テスト ＋ DMG/CGB 倍速 `step()` vs `run_frame()` 完全一致テスト | ⏳ 未着手 |
+| 18 | `run_frame` の APU 遅延同期・割込 5M 一括・安全 PPU 書込・PPU 読出直通 | `core/src/gameboy.rs`, `core/src/cpu.rs`, `core/src/cpu/fast.rs`, `core/src/mmu.rs` | 毎ライン 3 回の不要な APU フラッシュ・空打ち再突入・割込 5M ステートマシンを排除 | DMG/CGB 倍速 `step()` vs `run_frame()` 完全一致テスト ＋ APU 途中書換一致テスト | ✅ 完了 |
+| 19 | `Apu::advance` ワンパス統合ループ ＋ 一定出力区間の複数サンプル一括生成 ＋ CH3 展開 | `core/src/apu.rs` | `skip` と `emulate_cycle_raw` の二重更新を統合し、一定出力スパンを一括出力して 4ch 発音負荷を約 -39% 削減 | `emulate_cycle()` vs `advance()` 全出力・境界・途中書換完全一致テスト | ✅ 完了 |
+| 20 | PPU 2px ペア LUT (`[[u16; 2]; 16]`) ＋ `WRITE_PX` 特殊化 ＋ DMG パレットキャッシュ ＋ ブランチレスタイル索引 | `core/src/ppu.rs` | 8px 描画を 4 ペア LUT 引きへ圧縮、無スプライト行の `bg_pixel_buffer` 書込ゼロ化、DMG パレット毎行再構築排除 | 全 256×256 `write_tile8` 両モード網羅テスト、`scx`/`wx`/符号付きタイル一致テスト | ✅ 完了 |
+| 21 | PPU スプライト OAM 144bit スキャンラインマスク ＋ 1 比較判定 ＋ `chunks_exact(4)` | `core/src/ppu.rs` | スプライト不在スキャンラインの 40 枚走査を 1 ビット判定 O(1) 化、判定 3 条件→1 条件へ簡約 | 全 144×256×2 条件＆ビットマスク網羅テスト ＋ OAM 書込/DMA/高さ切替テスト | ✅ 完了 |
+| 22 | `run_fast` 安全境界またぎ (`allow_overshoot`) ＋ ブランチレス条件判定 ＋ MMU 1 比較化 ＋ APU バッチ 1024 化 | `core/src/cpu/fast.rs`, `core/src/gameboy.rs`, `core/src/mmu.rs`, `core/src/ppu.rs`, `core/src/timer.rs` | PPU/Timer 境界での厳密 1 サイクル転落を大幅削減、ポーリング 2 の冪乗除算回避、APU 呼出 1/4 化（併せて `Timer` `div_counter` 修正） | CALL/PUSH/POP/RET/LDH/BIT 境界またぎ＆`TMA=0xFE/0xFF` DMG/CGB 倍速完全一致テスト | ✅ 完了 |
 
 ### 各項目の詳細設計
 
