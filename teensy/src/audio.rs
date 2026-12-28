@@ -219,12 +219,45 @@ impl SaiAudio {
         }
         RING.head.store(head.wrapping_add(1), Ordering::Release);
     }
+
+    /// 同一 PCM16 ステレオフレーム `(l, r)` を `count` 個まとめてリングバッファへ書き込む。
+    /// 空きスロットがある間は 1 回の head/tail ロード＋ストアで一括充填し、満杯時のみ `push_pcm` でペーシング待機する。
+    #[inline(always)]
+    fn push_pcm_repeat(&mut self, l: u16, r: u16, mut count: u32) {
+        while count > 0 {
+            let head = RING.head.load(Ordering::Relaxed);
+            let tail = RING.tail.load(Ordering::Acquire);
+            let used = head.wrapping_sub(tail) as usize;
+            let free = RING_SIZE.saturating_sub(used);
+            if free == 0 {
+                if PACING_DISABLED.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.push_pcm(l, r);
+                count -= 1;
+                continue;
+            }
+            let n = (count as usize).min(free);
+            unsafe {
+                let buf = &mut *RING.data.get();
+                for i in 0..n {
+                    let idx = (head.wrapping_add(i as u16) as usize & (RING_SIZE - 1)) * 2;
+                    buf[idx] = l;
+                    buf[idx + 1] = r;
+                }
+            }
+            RING.head.store(head.wrapping_add(n as u16), Ordering::Release);
+            count -= n as u32;
+        }
+    }
 }
 
 // 整数パイプライン用の出力音量 [%] (VOLUME = 0.2 と同値)。
 const VOLUME_PCT: u32 = 20;
 
 impl AudioSink for SaiAudio {
+    const BATCH_CONST_SAMPLES: bool = true;
+
     /// APU から呼ばれる (44100 Hz, f32 経路)。
     fn push(&mut self, left: f32, right: f32) {
         let l = ((left * VOLUME).clamp(-1.0, 1.0) * i16::MAX as f32) as i16 as u16;
@@ -238,6 +271,14 @@ impl AudioSink for SaiAudio {
         let l = gb_core::apu::raw_acc_to_i16::<VOLUME_PCT>(left_acc, acc_n) as u16;
         let r = gb_core::apu::raw_acc_to_i16::<VOLUME_PCT>(right_acc, acc_n) as u16;
         self.push_pcm(l, r);
+    }
+
+    /// 一定出力スパンの `count` サンプルを 1 回の PCM 変換＋一括リング書込で送出する。
+    #[inline(always)]
+    fn push_raw_const(&mut self, cur_l: u32, cur_r: u32, count: u32) {
+        let l = gb_core::apu::raw_const_to_i16::<VOLUME_PCT>(cur_l) as u16;
+        let r = gb_core::apu::raw_const_to_i16::<VOLUME_PCT>(cur_r) as u16;
+        self.push_pcm_repeat(l, r, count);
     }
 }
 

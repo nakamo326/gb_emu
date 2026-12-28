@@ -6,7 +6,7 @@
 //! 構造体サイズ (`Ppu` / `GameBoy`) および代表的なワークロード（DMG/CGB 倍速フル実行、
 //! PPU 無地/柄/スクロール+スプライト描画、APU 4ch 発音/無音 PCM16 変換）の処理時間中央値を出力する。
 
-use gb_core::apu::{Apu, raw_acc_to_i16};
+use gb_core::apu::{Apu, raw_acc_to_i16, raw_const_to_i16};
 use gb_core::bootrom::Bootrom;
 use gb_core::gameboy::GameBoy;
 use gb_core::input::NullInput;
@@ -32,9 +32,11 @@ impl Display for ChecksumDisplay {
     }
 }
 
-/// Teensy の `SaiAudio` 相当（`push_raw` 整数固定小数点パス）を模擬するシンク。
+/// Teensy の `SaiAudio` 相当（`push_raw` / `push_raw_const` 整数固定小数点パス）を模擬するシンク。
 struct PcmAudio(u64);
 impl AudioSink for PcmAudio {
+    const BATCH_CONST_SAMPLES: bool = true;
+
     #[inline(always)]
     fn push(&mut self, left: f32, right: f32) {
         const VOLUME: f32 = 0.2;
@@ -48,6 +50,14 @@ impl AudioSink for PcmAudio {
         let l = raw_acc_to_i16::<20>(left_acc, acc_n) as u16;
         let r = raw_acc_to_i16::<20>(right_acc, acc_n) as u16;
         self.0 = self.0.wrapping_add((l as u64) ^ ((r as u64) << 16));
+    }
+
+    #[inline(always)]
+    fn push_raw_const(&mut self, cur_l: u32, cur_r: u32, count: u32) {
+        let l = raw_const_to_i16::<20>(cur_l) as u16;
+        let r = raw_const_to_i16::<20>(cur_r) as u16;
+        let frame = (l as u64) ^ ((r as u64) << 16);
+        self.0 = self.0.wrapping_add(frame.wrapping_mul(count as u64));
     }
 }
 

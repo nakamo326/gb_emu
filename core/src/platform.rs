@@ -9,6 +9,12 @@ pub trait Display {
 
 /// ステレオ f32 サンプルを出力先へ渡す。
 pub trait AudioSink {
+    /// 一定出力区間の複数サンプルを `push_raw_const` で一括送出してよいか。
+    /// 整数 PCM 向けシンク（Teensy `SaiAudio` 等）は `true` にすることで
+    /// サンプルごとの乗算・スケーリング・リングバッファ操作をスパン単位に集約できる。
+    /// デフォルトは `false`（従来の `f32` 経路と 1 ULP も違わず完全一致させるため）。
+    const BATCH_CONST_SAMPLES: bool = false;
+
     fn push(&mut self, left: f32, right: f32);
 
     /// APU 内部の整数積算値 (`left_acc`, `right_acc`, `acc_n`) を直接受け取る高速パス。
@@ -27,6 +33,23 @@ pub trait AudioSink {
             n => 1.0 / (840.0 * n as f32),
         };
         self.push(left_acc as f32 * inv, right_acc as f32 * inv);
+    }
+
+    /// 1 M-cycle あたりの一定出力 `(cur_l, cur_r)` (各 0..=420) が `count` サンプル連続する区間の高速送出パス。
+    /// `cur_l == 0 && cur_r == 0` の無音区間は `BATCH_CONST_SAMPLES == false` でも呼ばれる（`0.0` は完全一致）。
+    #[inline(always)]
+    fn push_raw_const(&mut self, cur_l: u32, cur_r: u32, count: u32) {
+        if cur_l == 0 && cur_r == 0 {
+            for _ in 0..count {
+                self.push(0.0, 0.0);
+            }
+            return;
+        }
+        let l = cur_l as f32 * (1.0 / 840.0);
+        let r = cur_r as f32 * (1.0 / 840.0);
+        for _ in 0..count {
+            self.push(l, r);
+        }
     }
 }
 
@@ -57,10 +80,13 @@ impl Display for NullDisplay {
 pub struct NullAudio;
 
 impl AudioSink for NullAudio {
+    const BATCH_CONST_SAMPLES: bool = true;
     #[inline(always)]
     fn push(&mut self, _: f32, _: f32) {}
     #[inline(always)]
     fn push_raw(&mut self, _: u32, _: u32, _: u32) {}
+    #[inline(always)]
+    fn push_raw_const(&mut self, _: u32, _: u32, _: u32) {}
 }
 
 /// カート未装着（読み出しは常に 0xFF）。
