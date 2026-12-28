@@ -10,6 +10,24 @@ pub trait Display {
 /// ステレオ f32 サンプルを出力先へ渡す。
 pub trait AudioSink {
     fn push(&mut self, left: f32, right: f32);
+
+    /// APU 内部の整数積算値 (`left_acc`, `right_acc`, `acc_n`) を直接受け取る高速パス。
+    /// デフォルト実装は従来通り `f32` に正規化して [`Self::push`] へ転送する。
+    /// 整数 DAC 向け実装（Teensy I2S 等）はこれをオーバーライドすることで
+    /// サンプルごとの浮動小数点演算・型変換を排除できる。
+    #[inline(always)]
+    fn push_raw(&mut self, left_acc: u32, right_acc: u32, acc_n: u32) {
+        if left_acc == 0 && right_acc == 0 {
+            self.push(0.0, 0.0);
+            return;
+        }
+        let inv = match acc_n {
+            23 => 1.0 / (840.0 * 23.0),
+            24 => 1.0 / (840.0 * 24.0),
+            n => 1.0 / (840.0 * n as f32),
+        };
+        self.push(left_acc as f32 * inv, right_acc as f32 * inv);
+    }
 }
 
 /// カートリッジ（ROM/外部RAM/MBC）へのバスアクセス抽象。
@@ -39,7 +57,10 @@ impl Display for NullDisplay {
 pub struct NullAudio;
 
 impl AudioSink for NullAudio {
+    #[inline(always)]
     fn push(&mut self, _: f32, _: f32) {}
+    #[inline(always)]
+    fn push_raw(&mut self, _: u32, _: u32, _: u32) {}
 }
 
 /// カート未装着（読み出しは常に 0xFF）。

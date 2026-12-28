@@ -792,7 +792,7 @@ impl Apu {
                 if self.sample_rem == 0 {
                     self.sample_frac -= CPU_M_CYCLES_PER_SEC;
                     self.sample_rem = Self::next_sample_rem(self.sample_frac);
-                    audio.push(0.0, 0.0);
+                    audio.push_raw(0, 0, 24);
                 }
             }
             return;
@@ -858,15 +858,15 @@ impl Apu {
             }
 
             n -= 1;
-            if let Some((l, r)) = self.emulate_cycle() {
-                audio.push(l, r);
+            if let Some((l, r, acc_n)) = self.emulate_cycle_raw() {
+                audio.push_raw(l, r, acc_n);
             }
         }
     }
 
-    /// 1 M-cycle 進める。サンプリングタイミングなら `Some((left, right))` を返す。
+    /// 1 M-cycle 進め、サンプリングタイミングなら整数積算値 `(acc_l, acc_r, acc_n)` を返す。
     #[inline(always)]
-    pub fn emulate_cycle(&mut self) -> Option<(f32, f32)> {
+    fn emulate_cycle_raw(&mut self) -> Option<(u32, u32, u32)> {
         if !self.powered {
             // 無音サンプルでカウンタを回す
             self.acc_l = 0;
@@ -877,7 +877,7 @@ impl Apu {
             if self.sample_rem == 0 {
                 self.sample_frac -= CPU_M_CYCLES_PER_SEC;
                 self.sample_rem = Self::next_sample_rem(self.sample_frac);
-                return Some((0.0, 0.0));
+                return Some((0, 0, 24));
             }
             return None;
         }
@@ -905,26 +905,35 @@ impl Apu {
         self.acc_r += self.cur_r;
         self.acc_n += 1;
 
-        // 4. サンプリング判定: 前回サンプル以降の平均を出力する
+        // 4. サンプリング判定: 前回サンプル以降の積算値を出力する
         //    mix_raw() の最大値は 4ch(各0..15) * vol(0..7) = 420。
-        //    従来式 (sum/15 / 4) * (vol/7) * 0.5 = raw / 840.0。
         self.sample_frac += SAMPLE_RATE;
         self.sample_rem -= 1;
         if self.sample_rem == 0 {
             self.sample_frac -= CPU_M_CYCLES_PER_SEC;
             self.sample_rem = Self::next_sample_rem(self.sample_frac);
-            let inv = match self.acc_n {
-                23 => 1.0 / (840.0 * 23.0),
-                24 => 1.0 / (840.0 * 24.0),
-                n => 1.0 / (840.0 * n as f32),
-            };
-            let out = (self.acc_l as f32 * inv, self.acc_r as f32 * inv);
+            let out = (self.acc_l, self.acc_r, self.acc_n);
             self.acc_l = 0;
             self.acc_r = 0;
             self.acc_n = 0;
             return Some(out);
         }
         None
+    }
+
+    /// 1 M-cycle 進める。サンプリングタイミングなら `Some((left, right))` を返す。
+    #[inline(always)]
+    pub fn emulate_cycle(&mut self) -> Option<(f32, f32)> {
+        let (acc_l, acc_r, acc_n) = self.emulate_cycle_raw()?;
+        if acc_l == 0 && acc_r == 0 {
+            return Some((0.0, 0.0));
+        }
+        let inv = match acc_n {
+            23 => 1.0 / (840.0 * 23.0),
+            24 => 1.0 / (840.0 * 24.0),
+            n => 1.0 / (840.0 * n as f32),
+        };
+        Some((acc_l as f32 * inv, acc_r as f32 * inv))
     }
 
     fn clock_frame_sequencer(&mut self) {
@@ -1075,5 +1084,64 @@ impl Apu {
             _ => return,
         }
         self.refresh_mix();
+    }
+}
+
+/// APU の整数積算値 `(acc, acc_n)` を、浮動小数点を使わずに `i16` PCM サンプルへ直接変換する。
+///
+/// `VOL_PCT` は出力音量（0..=100、例: 20 = 0.2）。
+/// 通常経路 (`acc_n == 23` / `24`) はコンパイル時定数 Q16 スケール係数との整数乗算＋シフト 1 回で完了する。
+/// 従来式 `((acc / (840.0 * acc_n)) * (VOL_PCT / 100.0)).clamp(-1.0, 1.0) * 32767.0` と ±1 LSB 以内で一致する。
+#[inline(always)]
+pub fn raw_acc_to_i16<const VOL_PCT: u32>(acc: u32, acc_n: u32) -> i16 {
+    const {
+        assert!(VOL_PCT <= 100, "VOL_PCT must be <= 100");
+    }
+    let scale_23 = const { ((VOL_PCT as u64 * 32_767 * 65_536 + 42_000 * 23) / (84_000 * 23)) as u32 };
+    let scale_24 = const { ((VOL_PCT as u64 * 32_767 * 65_536 + 42_000 * 24) / (84_000 * 24)) as u32 };
+    if acc == 0 || acc_n == 0 {
+        return 0;
+    }
+    match acc_n {
+        23 => ((acc.saturating_mul(scale_23) + 32_768) >> 16).min(32_767) as i16,
+        24 => ((acc.saturating_mul(scale_24) + 32_768) >> 16).min(32_767) as i16,
+        n => {
+            let v = (acc as u64 * VOL_PCT as u64 * 32_767) / (84_000 * n as u64);
+            v.min(32_767) as i16
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `raw_acc_to_i16::<20>` が全有効範囲 (`acc_n ∈ 1..=25`, `acc ∈ 0..=420*acc_n`) で
+    /// 従来の `f32` パイプラインと ±1 LSB 以内で一致することを網羅検証する。
+    #[test]
+    fn raw_acc_to_i16_matches_f32_pipeline_within_1_lsb() {
+        const VOL: f32 = 0.2;
+        for acc_n in 1u32..=25 {
+            let max_acc = 420 * acc_n;
+            let inv = 1.0f32 / (840.0 * acc_n as f32);
+            for acc in 0..=max_acc {
+                let f32_sample = ((acc as f32 * inv * VOL).clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                let int_sample = raw_acc_to_i16::<20>(acc, acc_n);
+                let diff = (f32_sample as i32 - int_sample as i32).abs();
+                assert!(
+                    diff <= 1,
+                    "acc={acc} acc_n={acc_n}: f32={f32_sample} int={int_sample} diff={diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_acc_to_i16_handles_zero_and_full_volume() {
+        assert_eq!(raw_acc_to_i16::<20>(0, 24), 0);
+        assert_eq!(raw_acc_to_i16::<20>(100, 0), 0);
+        // 音量 100% 時でも 4ch 最大 (420*24 → 正規化 0.5) が i16 内に安全に収まること
+        let v = raw_acc_to_i16::<100>(420 * 24, 24);
+        assert!((v - 16_384).abs() <= 1, "unexpected full-vol value: {v}");
     }
 }

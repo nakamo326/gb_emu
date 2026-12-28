@@ -175,14 +175,12 @@ impl SaiAudio {
     pub fn take_blocked_us() -> u32 {
         BLOCKED_US.swap(0, Ordering::Relaxed)
     }
-}
 
-impl AudioSink for SaiAudio {
-    /// APU から呼ばれる (44100 Hz)。サンプルをリングバッファに積む。
-    ///
+    /// 16bit PCM ステレオサンプルをリングバッファへ積む共通実装。
     /// バッファ満杯時は 1 スロット空くまで ARM `WFI` スリープで待機し、
     /// エミュレーションを SAI の実サンプルレートに同期させつつ消費電力を抑える。
-    fn push(&mut self, left: f32, right: f32) {
+    #[inline(always)]
+    fn push_pcm(&mut self, l: u16, r: u16) {
         let head = RING.head.load(Ordering::Relaxed);
         let mut tail = RING.tail.load(Ordering::Acquire);
 
@@ -214,14 +212,32 @@ impl AudioSink for SaiAudio {
         }
 
         let idx = (head as usize & (RING_SIZE - 1)) * 2;
-        let l = ((left * VOLUME).clamp(-1.0, 1.0) * i16::MAX as f32) as i16 as u16;
-        let r = ((right * VOLUME).clamp(-1.0, 1.0) * i16::MAX as f32) as i16 as u16;
         unsafe {
             let buf = &mut *RING.data.get();
             buf[idx] = l;
             buf[idx + 1] = r;
         }
         RING.head.store(head.wrapping_add(1), Ordering::Release);
+    }
+}
+
+// 整数パイプライン用の出力音量 [%] (VOLUME = 0.2 と同値)。
+const VOLUME_PCT: u32 = 20;
+
+impl AudioSink for SaiAudio {
+    /// APU から呼ばれる (44100 Hz, f32 経路)。
+    fn push(&mut self, left: f32, right: f32) {
+        let l = ((left * VOLUME).clamp(-1.0, 1.0) * i16::MAX as f32) as i16 as u16;
+        let r = ((right * VOLUME).clamp(-1.0, 1.0) * i16::MAX as f32) as i16 as u16;
+        self.push_pcm(l, r);
+    }
+
+    /// APU 整数積算値を浮動小数点なしで直接 16bit PCM 化して積む高速パス。
+    #[inline(always)]
+    fn push_raw(&mut self, left_acc: u32, right_acc: u32, acc_n: u32) {
+        let l = gb_core::apu::raw_acc_to_i16::<VOLUME_PCT>(left_acc, acc_n) as u16;
+        let r = gb_core::apu::raw_acc_to_i16::<VOLUME_PCT>(right_acc, acc_n) as u16;
+        self.push_pcm(l, r);
     }
 }
 
