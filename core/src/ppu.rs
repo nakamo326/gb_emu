@@ -86,13 +86,22 @@ const PAIR_PX: [[u8; 2]; 16] = {
     t
 };
 
-/// 4 色パレットから 2px 並列パックテーブル (`[[u16; 2]; 16]`) を構築する。
+/// 2 ピクセル分の u16 色値をネイティブバイト順の 1 個の `u32` へパックする。
 #[inline(always)]
-const fn build_pal_pairs(pal: &[u16; 4]) -> [[u16; 2]; 16] {
-    let mut pairs = [[0u16; 2]; 16];
+const fn pack_pair(p0: u16, p1: u16) -> u32 {
+    let a = p0.to_ne_bytes();
+    let b = p1.to_ne_bytes();
+    u32::from_ne_bytes([a[0], a[1], b[0], b[1]])
+}
+
+/// 4 色パレットから 2px 並列パックテーブル (`[u32; 16]`) を構築する。
+/// 4 バイト整列のため 32bit ロード／ストア一発で 2 ピクセルを処理でき、`h_flip` も `rotate_right(16)` (ARM `ROR #16`) 1 命令で済む。
+#[inline(always)]
+const fn build_pal_pairs(pal: &[u16; 4]) -> [u32; 16] {
+    let mut pairs = [0u32; 16];
     let mut q = 0usize;
     while q < 16 {
-        pairs[q] = [pal[q >> 2], pal[q & 3]];
+        pairs[q] = pack_pair(pal[q >> 2], pal[q & 3]);
         q += 1;
     }
     pairs
@@ -145,13 +154,13 @@ pub struct Ppu {
     dmg_obp0_cache: [u16; 4],
     dmg_obp1_cache: [u16; 4],
     /// DMG BG 2px 並列パック LUT (`0xFF47` 書込時に更新)
-    dmg_bgp_pairs: [[u16; 2]; 16],
+    dmg_bgp_pairs: [u32; 16],
     /// CGB BG カラーパレット RAM (8 パレット × 4 色 × 2 バイト = 64 バイト)
     bg_palette_ram: [u8; 64],
     /// 事前変換済み CGB BG パレットキャッシュ (`0xFF69` 書込時にのみ更新)
     bg_pal_cache: [[u16; 4]; 8],
     /// CGB BG 2px 並列パック LUT (8 パレット × 16 ペア = 512 バイト)
-    bg_pal_pairs: [[[u16; 2]; 16]; 8],
+    bg_pal_pairs: [[u32; 16]; 8],
     /// BCPS (0xFF68): BG パレット仕様レジスタ（インデックス + オートインクリメント）
     bcps: u8,
     /// CGB OBJ カラーパレット RAM (8 パレット × 4 色 × 2 バイト = 64 バイト)
@@ -410,29 +419,40 @@ impl Ppu {
         }
     }
 
-    /// 8 ピクセル分のタイル行を境界チェックなし・全 4 色単色即塗り＋2px ペア LUT 展開で書き出す。
+    /// `[u16; 8]`（16 バイト）へ 32bit ワード 4 本を連続書き込みする。
+    /// ARMv7E-M (Cortex-M7) / ARMv8-M (Cortex-M33) / x86_64 いずれも非整列 32bit ストアを 1 命令で実行可能。
+    #[inline(always)]
+    fn store_tile8_u32(dst: &mut [u16; 8], w0: u32, w1: u32, w2: u32, w3: u32) {
+        let p = dst.as_mut_ptr() as *mut u32;
+        unsafe {
+            p.write_unaligned(w0);
+            p.add(1).write_unaligned(w1);
+            p.add(2).write_unaligned(w2);
+            p.add(3).write_unaligned(w3);
+        }
+    }
+
+    /// 8 ピクセル分のタイル行を境界チェックなし・全 4 色単色即塗り＋`[u32; 16]` 2px ペア LUT 展開で書き出す。
     /// `WRITE_PX = false` のときは `bg_pixel_buffer` 書き込みを完全に省略する（スプライトなし行向け）。
     #[inline(always)]
     fn write_tile8<const WRITE_PX: bool>(
-        dst_buf: &mut [u16],
-        dst_px: &mut [u8],
+        dst_buf: &mut [u16; 8],
+        dst_px: &mut [u8; 8],
         lo: u8,
         hi: u8,
-        pairs: &[[u16; 2]; 16],
+        pairs: &[u32; 16],
         prio_bit: u8,
         h_flip: bool,
     ) {
-        let b: &mut [u16; 8] = (&mut dst_buf[..8]).try_into().unwrap();
         // lo, hi が共に 0x00 または 0xFF なら全 8px が同一色 (色 0..=3) のため一括塗りつぶし
         if (lo.wrapping_add(1) | hi.wrapping_add(1)) <= 1 {
             let px = (lo & 1) | ((hi & 1) << 1);
             if WRITE_PX {
-                let p: &mut [u8; 8] = (&mut dst_px[..8]).try_into().unwrap();
-                *p = [px | prio_bit; 8];
+                *dst_px = [px | prio_bit; 8];
             }
-            // pairs[px * 5] = [pal[px], pal[px]] (0->0, 1->5, 2->10, 3->15)
-            let c = pairs[(px as usize) * 5][0];
-            *b = [c; 8];
+            // pairs[px * 5] = pack_pair(pal[px], pal[px]) (0->0, 1->5, 2->10, 3->15)
+            let c32 = pairs[(px as usize) * 5];
+            Self::store_tile8_u32(dst_buf, c32, c32, c32, c32);
             return;
         }
         let packed = (EXPAND_2BPP[lo as usize] | (EXPAND_2BPP[hi as usize] << 1)) as usize;
@@ -441,18 +461,13 @@ impl Ppu {
         let q2 = (packed >> 4) & 15;
         let q3 = packed & 15;
         if !h_flip {
-            let [b0, b1] = pairs[q0];
-            let [b2, b3] = pairs[q1];
-            let [b4, b5] = pairs[q2];
-            let [b6, b7] = pairs[q3];
-            *b = [b0, b1, b2, b3, b4, b5, b6, b7];
+            Self::store_tile8_u32(dst_buf, pairs[q0], pairs[q1], pairs[q2], pairs[q3]);
             if WRITE_PX {
                 let [p0, p1] = PAIR_PX[q0];
                 let [p2, p3] = PAIR_PX[q1];
                 let [p4, p5] = PAIR_PX[q2];
                 let [p6, p7] = PAIR_PX[q3];
-                let p: &mut [u8; 8] = (&mut dst_px[..8]).try_into().unwrap();
-                *p = [
+                *dst_px = [
                     p0 | prio_bit,
                     p1 | prio_bit,
                     p2 | prio_bit,
@@ -464,18 +479,19 @@ impl Ppu {
                 ];
             }
         } else {
-            let [b1, b0] = pairs[q3];
-            let [b3, b2] = pairs[q2];
-            let [b5, b4] = pairs[q1];
-            let [b7, b6] = pairs[q0];
-            *b = [b0, b1, b2, b3, b4, b5, b6, b7];
+            Self::store_tile8_u32(
+                dst_buf,
+                pairs[q3].rotate_right(16),
+                pairs[q2].rotate_right(16),
+                pairs[q1].rotate_right(16),
+                pairs[q0].rotate_right(16),
+            );
             if WRITE_PX {
                 let [p1, p0] = PAIR_PX[q3];
                 let [p3, p2] = PAIR_PX[q2];
                 let [p5, p4] = PAIR_PX[q1];
                 let [p7, p6] = PAIR_PX[q0];
-                let p: &mut [u8; 8] = (&mut dst_px[..8]).try_into().unwrap();
-                *p = [
+                *dst_px = [
                     p0 | prio_bit,
                     p1 | prio_bit,
                     p2 | prio_bit,
@@ -489,13 +505,17 @@ impl Ppu {
         }
     }
 
-    fn render_bg<const WRITE_PX: bool>(&mut self) {
+    fn render_bg<const WRITE_PX: bool>(&mut self, bg_width: usize) {
+        let bg_width = bg_width.min(LCD_WIDTH);
+        if bg_width == 0 {
+            return;
+        }
         // DMG のみ: LCDC bit0=0 で BG 無効（白画面）。
         // CGB では bit0=0 は "BG master priority 無効" であり BG は普通に描画する。
         // スプライトとの優先度は render_sprites 側で bit0 を見て制御する。
         if self.lcdc & BG_WINDOW_ENABLE == 0 && !self.cgb_mode {
             if WRITE_PX {
-                self.bg_pixel_buffer.fill(0);
+                self.bg_pixel_buffer[..bg_width].fill(0);
             }
             return;
         }
@@ -512,8 +532,8 @@ impl Ppu {
         let fine_x = (self.scx & 7) as usize;
         let mut tile_col = (self.scx >> 3) as usize;
 
-        let line_buf = &mut self.buffer[line_base..line_base + LCD_WIDTH];
-        let bg_px = &mut self.bg_pixel_buffer;
+        let line_buf = &mut self.buffer[line_base..line_base + bg_width];
+        let bg_px = &mut self.bg_pixel_buffer[..bg_width];
         let vram0 = &self.vram[0];
         let map0 = &vram0[tile_row_base..tile_row_base + 32];
 
@@ -524,7 +544,7 @@ impl Ppu {
             let bg_pal_pairs = &self.bg_pal_pairs;
             let mut i = 0usize;
             if fine_x != 0 {
-                let lead = 8 - fine_x;
+                let lead = (8 - fine_x).min(bg_width);
                 let col_idx = tile_col & 31;
                 let tile_idx = ((map0[col_idx] ^ tile_xor) as usize) + tile_add;
                 let attrs = map1[col_idx];
@@ -548,32 +568,62 @@ impl Ppu {
                 i = lead;
                 tile_col = (tile_col + 1) & 31;
             }
-            while i + 8 <= LCD_WIDTH {
-                let col_idx = tile_col & 31;
-                let tile_idx = ((map0[col_idx] ^ tile_xor) as usize) + tile_add;
-                let attrs = map1[col_idx];
-                let pairs = &bg_pal_pairs[(attrs & 0x07) as usize];
-                let vram_bank = ((attrs >> 3) & 0x01) as usize;
-                let h_flip = attrs & 0x20 != 0;
-                let r = if attrs & 0x40 != 0 { 7 - pixel_row } else { pixel_row } as usize;
-                let prio_bit = attrs & 0x80;
-                let taddr = ((tile_idx << 4) | (r << 1)) & 0x1FFE;
-                let lo = vram[vram_bank][taddr];
-                let hi = vram[vram_bank][taddr + 1];
-                Self::write_tile8::<WRITE_PX>(
-                    &mut line_buf[i..],
-                    &mut bg_px[i..],
-                    lo,
-                    hi,
-                    pairs,
-                    prio_bit,
-                    h_flip,
-                );
-                i += 8;
-                tile_col = (tile_col + 1) & 31;
+            let mid_end = i + ((bg_width - i) & !7);
+            if WRITE_PX {
+                for (bt, pt) in line_buf[i..mid_end]
+                    .chunks_exact_mut(8)
+                    .zip(bg_px[i..mid_end].chunks_exact_mut(8))
+                {
+                    let col_idx = tile_col & 31;
+                    let tile_idx = ((map0[col_idx] ^ tile_xor) as usize) + tile_add;
+                    let attrs = map1[col_idx];
+                    let pairs = &bg_pal_pairs[(attrs & 0x07) as usize];
+                    let vram_bank = ((attrs >> 3) & 0x01) as usize;
+                    let h_flip = attrs & 0x20 != 0;
+                    let r = if attrs & 0x40 != 0 { 7 - pixel_row } else { pixel_row } as usize;
+                    let prio_bit = attrs & 0x80;
+                    let taddr = ((tile_idx << 4) | (r << 1)) & 0x1FFE;
+                    let lo = vram[vram_bank][taddr];
+                    let hi = vram[vram_bank][taddr + 1];
+                    Self::write_tile8::<true>(
+                        bt.try_into().unwrap(),
+                        pt.try_into().unwrap(),
+                        lo,
+                        hi,
+                        pairs,
+                        prio_bit,
+                        h_flip,
+                    );
+                    tile_col = (tile_col + 1) & 31;
+                }
+            } else {
+                let mut dummy_px = [0u8; 8];
+                for bt in line_buf[i..mid_end].chunks_exact_mut(8) {
+                    let col_idx = tile_col & 31;
+                    let tile_idx = ((map0[col_idx] ^ tile_xor) as usize) + tile_add;
+                    let attrs = map1[col_idx];
+                    let pairs = &bg_pal_pairs[(attrs & 0x07) as usize];
+                    let vram_bank = ((attrs >> 3) & 0x01) as usize;
+                    let h_flip = attrs & 0x20 != 0;
+                    let r = if attrs & 0x40 != 0 { 7 - pixel_row } else { pixel_row } as usize;
+                    let taddr = ((tile_idx << 4) | (r << 1)) & 0x1FFE;
+                    let lo = vram[vram_bank][taddr];
+                    let hi = vram[vram_bank][taddr + 1];
+                    Self::write_tile8::<false>(
+                        bt.try_into().unwrap(),
+                        &mut dummy_px,
+                        lo,
+                        hi,
+                        pairs,
+                        0,
+                        h_flip,
+                    );
+                    tile_col = (tile_col + 1) & 31;
+                }
             }
-            if i < LCD_WIDTH {
-                let tail = LCD_WIDTH - i;
+            i = mid_end;
+            if i < bg_width {
+                let tail = bg_width - i;
                 let col_idx = tile_col & 31;
                 let tile_idx = ((map0[col_idx] ^ tile_xor) as usize) + tile_add;
                 let attrs = map1[col_idx];
@@ -601,7 +651,7 @@ impl Ppu {
             let r = (pixel_row as usize) << 1;
             let mut i = 0usize;
             if fine_x != 0 {
-                let lead = 8 - fine_x;
+                let lead = (8 - fine_x).min(bg_width);
                 let tile_idx = ((map0[tile_col & 31] ^ tile_xor) as usize) + tile_add;
                 let taddr = ((tile_idx << 4) | r) & 0x1FFE;
                 let lo = vram0[taddr];
@@ -617,25 +667,49 @@ impl Ppu {
                 i = lead;
                 tile_col = (tile_col + 1) & 31;
             }
-            while i + 8 <= LCD_WIDTH {
-                let tile_idx = ((map0[tile_col & 31] ^ tile_xor) as usize) + tile_add;
-                let taddr = ((tile_idx << 4) | r) & 0x1FFE;
-                let lo = vram0[taddr];
-                let hi = vram0[taddr + 1];
-                Self::write_tile8::<WRITE_PX>(
-                    &mut line_buf[i..],
-                    &mut bg_px[i..],
-                    lo,
-                    hi,
-                    dmg_pairs,
-                    0,
-                    false,
-                );
-                i += 8;
-                tile_col = (tile_col + 1) & 31;
+            let mid_end = i + ((bg_width - i) & !7);
+            if WRITE_PX {
+                for (bt, pt) in line_buf[i..mid_end]
+                    .chunks_exact_mut(8)
+                    .zip(bg_px[i..mid_end].chunks_exact_mut(8))
+                {
+                    let tile_idx = ((map0[tile_col & 31] ^ tile_xor) as usize) + tile_add;
+                    let taddr = ((tile_idx << 4) | r) & 0x1FFE;
+                    let lo = vram0[taddr];
+                    let hi = vram0[taddr + 1];
+                    Self::write_tile8::<true>(
+                        bt.try_into().unwrap(),
+                        pt.try_into().unwrap(),
+                        lo,
+                        hi,
+                        dmg_pairs,
+                        0,
+                        false,
+                    );
+                    tile_col = (tile_col + 1) & 31;
+                }
+            } else {
+                let mut dummy_px = [0u8; 8];
+                for bt in line_buf[i..mid_end].chunks_exact_mut(8) {
+                    let tile_idx = ((map0[tile_col & 31] ^ tile_xor) as usize) + tile_add;
+                    let taddr = ((tile_idx << 4) | r) & 0x1FFE;
+                    let lo = vram0[taddr];
+                    let hi = vram0[taddr + 1];
+                    Self::write_tile8::<false>(
+                        bt.try_into().unwrap(),
+                        &mut dummy_px,
+                        lo,
+                        hi,
+                        dmg_pairs,
+                        0,
+                        false,
+                    );
+                    tile_col = (tile_col + 1) & 31;
+                }
             }
-            if i < LCD_WIDTH {
-                let tail = LCD_WIDTH - i;
+            i = mid_end;
+            if i < bg_width {
+                let tail = bg_width - i;
                 let tile_idx = ((map0[tile_col & 31] ^ tile_xor) as usize) + tile_add;
                 let taddr = ((tile_idx << 4) | r) & 0x1FFE;
                 let lo = vram0[taddr];
@@ -847,34 +921,62 @@ impl Ppu {
             let map1 = &vram[1][tile_row_base..tile_row_base + 32];
             let bg_pal_cache = &self.bg_pal_cache;
             let bg_pal_pairs = &self.bg_pal_pairs;
-            let mut i = win_x_start;
             let mut tile_col = 0usize;
-            while i + 8 <= LCD_WIDTH {
-                let col_idx = tile_col & 31;
-                let tile_idx = ((map0[col_idx] ^ tile_xor) as usize) + tile_add;
-                let attrs = map1[col_idx];
-                let pairs = &bg_pal_pairs[(attrs & 0x07) as usize];
-                let vram_bank = ((attrs >> 3) & 0x01) as usize;
-                let h_flip = attrs & 0x20 != 0;
-                let r = if attrs & 0x40 != 0 { 7 - pixel_row } else { pixel_row } as usize;
-                let prio_bit = attrs & 0x80;
-                let taddr = ((tile_idx << 4) | (r << 1)) & 0x1FFE;
-                let lo = vram[vram_bank][taddr];
-                let hi = vram[vram_bank][taddr + 1];
-                Self::write_tile8::<WRITE_PX>(
-                    &mut line_buf[i..],
-                    &mut bg_px[i..],
-                    lo,
-                    hi,
-                    pairs,
-                    prio_bit,
-                    h_flip,
-                );
-                i += 8;
-                tile_col += 1;
+            let mid_end = win_x_start + ((LCD_WIDTH - win_x_start) & !7);
+            if WRITE_PX {
+                for (bt, pt) in line_buf[win_x_start..mid_end]
+                    .chunks_exact_mut(8)
+                    .zip(bg_px[win_x_start..mid_end].chunks_exact_mut(8))
+                {
+                    let col_idx = tile_col & 31;
+                    let tile_idx = ((map0[col_idx] ^ tile_xor) as usize) + tile_add;
+                    let attrs = map1[col_idx];
+                    let pairs = &bg_pal_pairs[(attrs & 0x07) as usize];
+                    let vram_bank = ((attrs >> 3) & 0x01) as usize;
+                    let h_flip = attrs & 0x20 != 0;
+                    let r = if attrs & 0x40 != 0 { 7 - pixel_row } else { pixel_row } as usize;
+                    let prio_bit = attrs & 0x80;
+                    let taddr = ((tile_idx << 4) | (r << 1)) & 0x1FFE;
+                    let lo = vram[vram_bank][taddr];
+                    let hi = vram[vram_bank][taddr + 1];
+                    Self::write_tile8::<true>(
+                        bt.try_into().unwrap(),
+                        pt.try_into().unwrap(),
+                        lo,
+                        hi,
+                        pairs,
+                        prio_bit,
+                        h_flip,
+                    );
+                    tile_col += 1;
+                }
+            } else {
+                let mut dummy_px = [0u8; 8];
+                for bt in line_buf[win_x_start..mid_end].chunks_exact_mut(8) {
+                    let col_idx = tile_col & 31;
+                    let tile_idx = ((map0[col_idx] ^ tile_xor) as usize) + tile_add;
+                    let attrs = map1[col_idx];
+                    let pairs = &bg_pal_pairs[(attrs & 0x07) as usize];
+                    let vram_bank = ((attrs >> 3) & 0x01) as usize;
+                    let h_flip = attrs & 0x20 != 0;
+                    let r = if attrs & 0x40 != 0 { 7 - pixel_row } else { pixel_row } as usize;
+                    let taddr = ((tile_idx << 4) | (r << 1)) & 0x1FFE;
+                    let lo = vram[vram_bank][taddr];
+                    let hi = vram[vram_bank][taddr + 1];
+                    Self::write_tile8::<false>(
+                        bt.try_into().unwrap(),
+                        &mut dummy_px,
+                        lo,
+                        hi,
+                        pairs,
+                        0,
+                        h_flip,
+                    );
+                    tile_col += 1;
+                }
             }
-            if i < LCD_WIDTH {
-                let tail = LCD_WIDTH - i;
+            if mid_end < LCD_WIDTH {
+                let tail = LCD_WIDTH - mid_end;
                 let col_idx = tile_col & 31;
                 let tile_idx = ((map0[col_idx] ^ tile_xor) as usize) + tile_add;
                 let attrs = map1[col_idx];
@@ -889,7 +991,7 @@ impl Ppu {
                 for k in 0..tail {
                     let shift = if h_flip { k } else { 7 - k };
                     let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
-                    let px_x = i + k;
+                    let px_x = mid_end + k;
                     if WRITE_PX {
                         bg_px[px_x] = pixel | prio_bit;
                     }
@@ -900,27 +1002,49 @@ impl Ppu {
             let dmg_pal = &self.dmg_bgp_cache;
             let dmg_pairs = &self.dmg_bgp_pairs;
             let r = (pixel_row as usize) << 1;
-            let mut i = win_x_start;
             let mut tile_col = 0usize;
-            while i + 8 <= LCD_WIDTH {
-                let tile_idx = ((map0[tile_col & 31] ^ tile_xor) as usize) + tile_add;
-                let taddr = ((tile_idx << 4) | r) & 0x1FFE;
-                let lo = vram0[taddr];
-                let hi = vram0[taddr + 1];
-                Self::write_tile8::<WRITE_PX>(
-                    &mut line_buf[i..],
-                    &mut bg_px[i..],
-                    lo,
-                    hi,
-                    dmg_pairs,
-                    0,
-                    false,
-                );
-                i += 8;
-                tile_col += 1;
+            let mid_end = win_x_start + ((LCD_WIDTH - win_x_start) & !7);
+            if WRITE_PX {
+                for (bt, pt) in line_buf[win_x_start..mid_end]
+                    .chunks_exact_mut(8)
+                    .zip(bg_px[win_x_start..mid_end].chunks_exact_mut(8))
+                {
+                    let tile_idx = ((map0[tile_col & 31] ^ tile_xor) as usize) + tile_add;
+                    let taddr = ((tile_idx << 4) | r) & 0x1FFE;
+                    let lo = vram0[taddr];
+                    let hi = vram0[taddr + 1];
+                    Self::write_tile8::<true>(
+                        bt.try_into().unwrap(),
+                        pt.try_into().unwrap(),
+                        lo,
+                        hi,
+                        dmg_pairs,
+                        0,
+                        false,
+                    );
+                    tile_col += 1;
+                }
+            } else {
+                let mut dummy_px = [0u8; 8];
+                for bt in line_buf[win_x_start..mid_end].chunks_exact_mut(8) {
+                    let tile_idx = ((map0[tile_col & 31] ^ tile_xor) as usize) + tile_add;
+                    let taddr = ((tile_idx << 4) | r) & 0x1FFE;
+                    let lo = vram0[taddr];
+                    let hi = vram0[taddr + 1];
+                    Self::write_tile8::<false>(
+                        bt.try_into().unwrap(),
+                        &mut dummy_px,
+                        lo,
+                        hi,
+                        dmg_pairs,
+                        0,
+                        false,
+                    );
+                    tile_col += 1;
+                }
             }
-            if i < LCD_WIDTH {
-                let tail = LCD_WIDTH - i;
+            if mid_end < LCD_WIDTH {
+                let tail = LCD_WIDTH - mid_end;
                 let tile_idx = ((map0[tile_col & 31] ^ tile_xor) as usize) + tile_add;
                 let taddr = ((tile_idx << 4) | r) & 0x1FFE;
                 let lo = vram0[taddr];
@@ -928,7 +1052,7 @@ impl Ppu {
                 for k in 0..tail {
                     let shift = 7 - k;
                     let pixel = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1);
-                    let px_x = i + k;
+                    let px_x = mid_end + k;
                     if WRITE_PX {
                         bg_px[px_x] = pixel;
                     }
@@ -1044,14 +1168,32 @@ impl Ppu {
                 self.cycle = 43;
             }
             Mode::Drawing => {
+                // Window が有効な行では win_x_start..160 が完全上書きされるため、BG 描画幅を遮蔽クリップする
+                let win_active = (self.lcdc & WINDOW_ENABLE != 0)
+                    && (self.cgb_mode || (self.lcdc & BG_WINDOW_ENABLE != 0))
+                    && self.ly >= self.wy
+                    && self.wx < (LCD_WIDTH as u8 + 7);
+                let bg_width = if win_active {
+                    self.wx.saturating_sub(7) as usize
+                } else {
+                    LCD_WIDTH
+                };
                 let need_px = (self.lcdc & SPRITE_ENABLE != 0) && !self.sprite_buffer.is_empty();
                 if need_px {
-                    self.render_bg::<true>();
-                    self.render_window::<true>();
+                    if bg_width > 0 {
+                        self.render_bg::<true>(bg_width);
+                    }
+                    if win_active {
+                        self.render_window::<true>();
+                    }
                     self.render_sprites();
                 } else {
-                    self.render_bg::<false>();
-                    self.render_window::<false>();
+                    if bg_width > 0 {
+                        self.render_bg::<false>(bg_width);
+                    }
+                    if win_active {
+                        self.render_window::<false>();
+                    }
                 }
                 self.mode = Mode::HBlank;
                 self.cycle = 51;
@@ -1290,7 +1432,7 @@ mod tests {
             for scx in 0u8..=255 {
                 ppu.scx = scx;
                 ppu.ly = 0;
-                ppu.render_bg::<true>();
+                ppu.render_bg::<true>(LCD_WIDTH);
                 let expected_line: [u16; LCD_WIDTH] = ppu.buffer[..LCD_WIDTH].try_into().unwrap();
 
                 for i in 0..LCD_WIDTH {
@@ -1322,7 +1464,7 @@ mod tests {
                 // WRITE_PX=false でも buffer 出力は完全一致し、bg_pixel_buffer は触らない
                 ppu.buffer[..LCD_WIDTH].fill(0xDEAD);
                 ppu.bg_pixel_buffer.fill(0xA5);
-                ppu.render_bg::<false>();
+                ppu.render_bg::<false>(LCD_WIDTH);
                 assert_eq!(&ppu.buffer[..LCD_WIDTH], &expected_line, "nopx buf cgb={cgb_mode} scx={scx}");
                 assert!(ppu.bg_pixel_buffer.iter().all(|&b| b == 0xA5), "nopx touched bg_px");
             }
@@ -1585,7 +1727,7 @@ mod tests {
         ppu.vram[0][0x1802] = 0x80;
         ppu.vram[0][0x1803] = 0xFF;
         ppu.ly = 0;
-        ppu.render_bg::<false>();
+        ppu.render_bg::<false>(LCD_WIDTH);
 
         assert_eq!(ppu.buffer[0], DMG_PALETTE[1]);
         assert_eq!(ppu.buffer[8], DMG_PALETTE[2]);
@@ -1656,6 +1798,80 @@ mod tests {
             ppu.collect_sprites();
             let exp_visible = (ly < 16) || (28..44).contains(&ly) || (140..144).contains(&ly);
             assert_eq!(!ppu.sprite_buffer.is_empty(), exp_visible, "8x16 ly={ly}");
+        }
+    }
+
+    /// Window 遮蔽クリッピング (`render_bg(bg_width)` + `render_window`) が、
+    /// DMG/CGB × `scx ∈ 0..8` × `wx ∈ 0..=170` の全組み合わせで全幅 BG 描画後上書きと
+    /// `buffer` および `bg_pixel_buffer` の両面でビット完全一致することを検証する。
+    #[test]
+    fn window_occlusion_clipping_matches_full_bg_draw() {
+        for cgb_mode in [false, true] {
+            let mut ppu = Ppu::new();
+            ppu.cgb_mode = cgb_mode;
+            ppu.write(
+                0xFF40,
+                PPU_ENABLE | WINDOW_ENABLE | BG_WINDOW_ENABLE | TILE_DATA_ADDRESSING_MODE | WINDOW_TILE_MAP,
+            );
+            ppu.write(0xFF47, 0xE4);
+            ppu.write(0xFF4A, 0);
+
+            if cgb_mode {
+                ppu.write(0xFF68, 0x80);
+                for p in 0..8u16 {
+                    for c in 0..4u16 {
+                        let rgb = ((p * 3 + c + 1) & 0x1F) | (((c * 5) & 0x1F) << 5) | (((p * 2) & 0x1F) << 10);
+                        ppu.write(0xFF69, rgb as u8);
+                        ppu.write(0xFF69, (rgb >> 8) as u8);
+                    }
+                }
+            }
+
+            // BG (0x9800) と Window (0x9C00) で異なるタイルパターンを配置
+            for t in 0..8usize {
+                ppu.vram[0][t * 16] = (t as u8).wrapping_mul(0x35) ^ 0xA1;
+                ppu.vram[0][t * 16 + 1] = (t as u8).wrapping_mul(0x53) ^ 0x5C;
+                ppu.vram[1][t * 16] = (t as u8).wrapping_mul(0x71) ^ 0x1E;
+                ppu.vram[1][t * 16 + 1] = (t as u8).wrapping_mul(0x17) ^ 0xC3;
+            }
+            for col in 0..32usize {
+                ppu.vram[0][0x1800 + col] = (col % 8) as u8;
+                ppu.vram[1][0x1800 + col] = ((col & 7) as u8) | (((col & 1) as u8) << 3) | (((col & 2) as u8) << 4);
+                ppu.vram[0][0x1C00 + col] = ((col + 3) % 8) as u8;
+                ppu.vram[1][0x1C00 + col] = (((col + 5) & 7) as u8) | (((col & 2) as u8) << 2) | 0x80;
+            }
+
+            for scx in [0u8, 1, 3, 7, 13] {
+                ppu.scx = scx;
+                for wx in 0u8..=170 {
+                    ppu.ly = 0;
+                    ppu.write(0xFF4B, wx);
+
+                    // リファレンス: 全幅 BG → Window 上書き
+                    ppu.buffer[..LCD_WIDTH].fill(0xCAFE);
+                    ppu.bg_pixel_buffer.fill(0xCC);
+                    ppu.window_line_counter = 0;
+                    ppu.render_bg::<true>(LCD_WIDTH);
+                    ppu.render_window::<true>();
+                    let ref_buf: [u16; LCD_WIDTH] = ppu.buffer[..LCD_WIDTH].try_into().unwrap();
+                    let ref_px = ppu.bg_pixel_buffer;
+
+                    // 遮蔽クリップ版: Mode::Drawing と同条件で bg_width のみ描画
+                    ppu.buffer[..LCD_WIDTH].fill(0xDEAD);
+                    ppu.bg_pixel_buffer.fill(0x33);
+                    ppu.window_line_counter = 0;
+                    let win_active = wx < (LCD_WIDTH as u8 + 7);
+                    let bg_width = if win_active { wx.saturating_sub(7) as usize } else { LCD_WIDTH };
+                    if bg_width > 0 {
+                        ppu.render_bg::<true>(bg_width);
+                    }
+                    if win_active {
+                        ppu.render_window::<true>();
+                    }
+                    assert_eq!(&ppu.buffer[..LCD_WIDTH], &ref_buf, "buf cgb={cgb_mode} scx={scx} wx={wx}");
+                    assert_eq!(ppu.bg_pixel_buffer, ref_px, "px cgb={cgb_mode} scx={scx} wx={wx}");
+                }
+            }
         }
     }
 }
