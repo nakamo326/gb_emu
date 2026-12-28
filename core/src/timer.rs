@@ -1,3 +1,6 @@
+/// TAC 下位 2bit → TIMA カウンタ閾値 (`1 << shift` M-cycles: 256, 4, 16, 64) のシフト量テーブル。
+const TIMA_SHIFTS: [u8; 4] = [8, 2, 4, 6];
+
 pub struct Timer {
     div: u8,
     pub tima: u8,
@@ -25,15 +28,11 @@ impl Timer {
         if self.tac & 0x04 == 0 {
             return u32::MAX;
         }
-        let threshold: u32 = match self.tac & 0x03 {
-            0 => 256,
-            1 => 4,
-            2 => 16,
-            _ => 64,
-        };
+        let shift = TIMA_SHIFTS[(self.tac & 0x03) as usize] as u32;
+        let threshold = 1u32 << shift;
         let to_next_tick = threshold.saturating_sub(self.tima_counter).max(1);
         let remaining_ticks = 255u32 - self.tima as u32;
-        to_next_tick + remaining_ticks * threshold
+        to_next_tick + (remaining_ticks << shift)
     }
 
     /// `n` M-cycle まとめて進める（呼び出し側は `n <= cycles_to_irq()` を保証し、
@@ -48,12 +47,8 @@ impl Timer {
             return false;
         }
 
-        let threshold: u32 = match self.tac & 0x03 {
-            0 => 256,
-            1 => 4,
-            2 => 16,
-            _ => 64,
-        };
+        let shift = TIMA_SHIFTS[(self.tac & 0x03) as usize] as u32;
+        let threshold = 1u32 << shift;
         if self.tima_counter >= threshold {
             // TAC 変更直後でカウンタが閾値以上の場合は 1 サイクルずつ正確に処理する
             let mut irq = false;
@@ -72,15 +67,9 @@ impl Timer {
             }
             return irq;
         }
-        let shift: u32 = match self.tac & 0x03 {
-            0 => 8, // 256
-            1 => 2, // 4
-            2 => 4, // 16
-            _ => 6, // 64
-        };
         let total_tima = self.tima_counter + n;
         let ticks = total_tima >> shift;
-        self.tima_counter = total_tima & ((1u32 << shift) - 1);
+        self.tima_counter = total_tima & (threshold - 1);
         if ticks == 0 {
             return false;
         }
@@ -107,13 +96,7 @@ impl Timer {
         }
 
         self.tima_counter = self.tima_counter.wrapping_add(1);
-        let threshold: u32 = match self.tac & 0x03 {
-            0 => 256, // 4096 Hz
-            1 => 4,   // 262144 Hz
-            2 => 16,  // 65536 Hz
-            3 => 64,  // 16384 Hz
-            _ => unreachable!(),
-        };
+        let threshold = 1u32 << TIMA_SHIFTS[(self.tac & 0x03) as usize];
 
         if self.tima_counter >= threshold {
             self.tima_counter = 0;
@@ -148,6 +131,43 @@ impl Timer {
             0xFF06 => self.tma = val,
             0xFF07 => self.tac = val & 0x07,
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 全 4 種類の TAC クロック設定において `advance()` と `emulate_cycle()` が
+    /// DIV / TIMA / IRQ 発火タイミングのすべてで完全一致することを検証する。
+    #[test]
+    fn timer_advance_matches_emulate_cycle_all_tac_modes() {
+        for tac in 0x04u8..=0x07 {
+            let mut ref_t = Timer::new();
+            let mut batch_t = Timer::new();
+            ref_t.write(0xFF06, 0xC3); // TMA
+            batch_t.write(0xFF06, 0xC3);
+            ref_t.write(0xFF07, tac);
+            batch_t.write(0xFF07, tac);
+
+            let chunks = [1u32, 3, 7, 15, 31, 64, 128, 255];
+            let mut idx = 0usize;
+            for _ in 0..200 {
+                let budget = batch_t.cycles_to_irq();
+                let n = chunks[idx % chunks.len()].min(budget);
+                idx += 1;
+
+                let mut ref_irq = false;
+                for _ in 0..n {
+                    ref_irq |= ref_t.emulate_cycle();
+                }
+                let batch_irq = batch_t.advance(n);
+
+                assert_eq!(batch_irq, ref_irq, "irq mismatch tac={tac:#04x} n={n}");
+                assert_eq!(batch_t.read(0xFF04), ref_t.read(0xFF04), "DIV mismatch");
+                assert_eq!(batch_t.read(0xFF05), ref_t.read(0xFF05), "TIMA mismatch");
+            }
         }
     }
 }
