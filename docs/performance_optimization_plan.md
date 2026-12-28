@@ -1,0 +1,74 @@
+# 性能改善計画（実カート直読維持版）
+
+最終更新: 2026-12-27
+
+## 基本方針
+
+- **100% リアルタイム実カートリッジ直読を維持する**
+  - Teensy 4.1 で実カートリッジを直接駆動する意義を損なう最適化（OCRAM ROM キャッシュの再導入、命令キャッシュ／簡易 JIT コンパイル等）は**採用しない**。
+- **サイクル精度と保守性を損なわない**
+  - サイクル厳密モデル（`Cpu::emulate_cycle` / `GameBoy::step`）を正解基準（リファレンス）として維持し、高速パス（`Cpu::run_fast` / `GameBoy::run_frame`）との一致をテストで保証する。
+- **検証可能性で優先順位を分ける**
+  - 実機なしでローカル検証（単体テスト・リファレンス一致テスト・クロスビルド・ELF セクション／逆アセンブル検証）が完結できる項目から着手する。
+  - 実カートバス波形・LCD 表示・スピーカー出力など実機確認が不可欠な項目は別枠に整理し、実機テスト可能なタイミングで取り組む。
+
+---
+
+## 1. 実機検証不要（ローカル検証で完結可能）な改善項目
+
+| # | 項目 | 対象 | 期待効果 | 検証方法 | 状態 |
+|---|---|---|---|---|---|
+| 1 | PPU `bg_pixel_buffer` のスキャンライン化（23KB → 160B） | `core/src/ppu.rs` | `GameBoy` 構造体・DTCM スタック消費を約 22.9KB 削減、描画時の D-cache 局所性向上 | DMG/CGB BG・Window・Sprite 描画テスト、`size_of` / ELF 確認 | ⬜ 未着手 |
+| 2 | PPU 単色無地タイル（`lo \| hi == 0`）高速塗りつぶし | `core/src/ppu.rs` | `write_tile8` で無地背景タイルの LUT 引き・8px 個別展開をスキップ | 全 256×256 `(lo, hi)` × `h_flip` のビット一致網羅テスト | ⬜ 未着手 |
+| 3 | CPU `run_fast` の読み取り専用 I/O ポーリング高速化 ＋ `#[cold]` ヒント | `core/src/cpu/fast.rs`, `core/src/mmu.rs` | `LY (0xFF44)` ポーリング待ちでの厳密パス転落を解消、ホットパス局所性向上 | `step()` と `run_frame()` の全状態・画面・音声一致クロスチェックテスト | ⬜ 未着手 |
+| 4 | APU 整数固定小数点パイプライン（`AudioSink::push_raw`） | `core/src/platform.rs`, `core/src/apu.rs`, `teensy/src/audio.rs` | 44.1kHz サンプルごとの `f32` 乗算・クランプ・型変換を排除（`host` 互換維持） | 全入力範囲での `f32` 経路との誤差（±1 LSB 以内）網羅テスト | ⬜ 未着手 |
+| 5 | Teensy ビルドの Cortex-M7 専用最適化（`-C target-cpu=cortex-m7`） | `teensy/.cargo/config.toml` | Cortex-M7 デュアルイシュー向けスケジューリング・FPv5 命令活用 | クロスビルド成功、`readelf -A` / `objdump` で属性・`delay_exact` アライン確認 | ⬜ 未着手 |
+| 6 | `real-cart` ビルドの `.rodata`（LUT 群）を OCRAM → DTCM 配置 | `teensy/build.rs` | `G1/G2_LUT`・`EXPAND_2BPP`・`DECODE_TABLE` 等（約 12KB）を 0 ウェイト・非キャッシュ DTCM 化 | クロスビルド成功、`readelf -S` で DTCM 収まりとセクションアドレス確認 | ⬜ 未着手 |
+
+### 各項目の詳細設計
+
+#### 1. PPU `bg_pixel_buffer` のスキャンライン化
+- `Ppu::bg_pixel_buffer` は現在 `[u8; LCD_WIDTH * LCD_HEIGHT]`（23,040 バイト）だが、`render_bg` → `render_window` → `render_sprites` は常に現在のスキャンライン `self.ly` の 1 行分しか参照しない。
+- `[u8; LCD_WIDTH]`（160 バイト）に縮小しても挙動は完全に同一であり、約 22.9KB の DTCM スタック削減とキャッシュ効率向上が同時に得られる。
+
+#### 2. PPU 単色無地タイル高速塗りつぶし
+- `Ppu::write_tile8` で `(lo | hi) == 0` の場合、全 8 ピクセルがカラーインデックス 0 である。
+- `EXPAND_2BPP` 引きと 8 回のシフト／パレット参照をスキップし、`b.fill(pal[0])`・`p.fill(prio_bit)` で一括書き込みする（コンパイラが 32bit ストアに最適化）。
+
+#### 3. CPU `run_fast` の読み取り専用 I/O ポーリング高速化 ＋ `#[cold]` ヒント
+- `GameBoy::run_frame` が `Cpu::run_fast` に渡す予算 `budget` は `cycles_to_next_event` 以下であるため、予算内では PPU のモードや `LY`（`0xFF44`）は絶対に変化しない。
+- したがって `LDH A, (a8)` (`0xF0`) / `LD A, (a16)` (`0xFA`) による副作用ゼロかつ予算内不変の PPU 制御・位置レジスタ読み出し（`0xFF40`, `0xFF42..=0xFF45`, `0xFF47..=0xFF4B`、特に VBlank/HBlank ポーリングで多用される `0xFF44 (LY)`）を `run_fast` 内で直接処理してもサイクル精度は 100% 保たれる。
+- あわせて `Mmu::read_slow` / `Mmu::write_slow` に `#[cold]` を付与し、ホットパス（ROM / WRAM / HRAM）の分岐予測とコード配置を最適化する。
+
+#### 4. APU 整数固定小数点パイプライン
+- `AudioSink` トレイトにデフォルト実装付きの `push_raw(&mut self, left_acc: u32, right_acc: u32, acc_n: u32)` を追加する。
+  - デフォルト実装は従来通り `f32` に正規化して `self.push(l, r)` を呼ぶため、`gb-host` や `audio_dump`・`NullAudio` は変更不要。
+  - `SaiAudio`（Teensy）のみ `push_raw` をオーバーライドし、`acc_n == 23 / 24` の事前計算 Q16 スケール係数で整数乗算＋シフトだけで直接 `i16` サンプルを生成する。
+
+#### 5. Cortex-M7 専用ターゲット指定
+- `teensy/.cargo/config.toml` の `rustflags` に `"-C", "target-cpu=cortex-m7"` を追加する。
+- リンク後の `delay_exact` が引き続き `.p2align 3`（8 バイト境界）および `subs / bne` 2 命令ループにコンパイルされることを逆アセンブルで確認する。
+
+#### 6. `real-cart` の `.rodata` DTCM 配置
+- 現状 `real-cart` ビルドの `.rodata` は約 11.7KB（`0x2ee8`）、DTCM 空き容量は約 18.4KB あるため、`.rodata` 丸ごと `Memory::Dtcm` に収まる。
+- `G1_LO_LUT` / `G1_HI_LUT` / `G2_LO_LUT` / `EXPAND_2BPP` / `DECODE_TABLE` などの高頻度テーブルが AXI 経由 OCRAM から 0 ウェイト DTCM へ移り、D-cache の圧迫も解消される。
+
+---
+
+## 2. 実機検証が必要な改善項目（今後の候補）
+
+実カートリッジ・ST7789 液晶・MAX98357A DAC・自作 PCB での動作確認が必要なため、今回はドキュメント化に留め、実機環境が揃った段階で着手する。
+
+| # | 項目 | 対象 | 期待効果 | 実機検証が必要な理由 |
+|---|---|---|---|---|
+| A | 実カート ROM 読出の先行アドレス発行（パイプライン化） | `teensy/src/cartridge.rs`, `core/src/platform.rs`, `core/src/cpu/fast.rs` | 命令実行時間と ROM 応答待ち（約 232ns）を並列化し、100% 直読のまま読出待ちを大幅隠蔽 | 実カート（DMG マスク ROM / MBC1・3・5）での `/RD` 保持・アドレス遷移タイミング・割り込み競合の波形／動作検証が必須 |
+| B | PPU → SPI DMA ゼロコピー化（`FB[back]` への直接描画） | `core/src/ppu.rs`, `core/src/platform.rs`, `teensy/src/display/mod.rs` | 毎フレーム 46KB の `fill_buffer` コピーと PPU 内 46KB バッファを撤去 | ST7789 向け 32bit SPI ワード内のハーフワード順・DMA 転送中のバッファ切替競合・画面テアリングの実機確認が必要 |
+| C | 自作 4 層 PCB 実装後の `ROM_SETUP_ITERS` / `ROM_ACCESS_ITERS` 再チューニング | `teensy/src/cartridge.rs` | 4 層 PCB による配線長・寄生容量低減を活かし、ブレッドボード基準（約 232ns）から待機サイクルを短縮 | 4 層 PCB 実機＋複数タイトル実カートでの 32KB 全ビット反転スイープ実測が必要 |
+| D | LPSPI4 DMA の `FCR.TXWATER` 調整・オーバーレイ描画の非ブロッキング化 | `teensy/src/display/mod.rs` | DMA バースト効率向上および FPS オーバーレイ再有効化時のフレームスパイク回避 | ST7789 での SPI グリッチ／ブラックアウト現象（`docs/blackscreen_investigation.md`）が再発しないことの実機確認が必要 |
+
+---
+
+## 3. 非採用方針（実カート直読維持のため）
+
+- **OCRAM / DTCM ROM バンクキャッシュ**: `d42ded9` で撤去済み。実カートリッジへの毎サイクル実アクセスを維持する方針のため再導入しない。
+- **命令ブロックキャッシュ / 簡易 JIT コンパイル**: 実カートリッジからリアルタイムにオペコードを読み続ける体験・挙動と相反する上、現行でも負荷 20% 台（空き時間 75〜80%）の余裕があるため採用しない。
