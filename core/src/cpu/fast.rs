@@ -73,6 +73,58 @@ fn read_imm16<B: MemoryBus>(bus: &B, pc: u16, in_rom: bool) -> u16 {
     }
 }
 
+/// スタックへの 16bit 書込（WRAM/Echo 域なら `Mmu::write` 2 回をバイパスして WRAM へ直通）。
+/// `sp2` は減算後の SP (`SP - 2`) で、`sp2` と `sp2 + 1` は呼び出し側で非 I/O 域と検証済み。
+#[inline(always)]
+fn write_stack16<B: MemoryBus>(bus: &mut B, sp2: u16, val: u16) {
+    if sp2.wrapping_sub(0xC000) < 0x3DFF {
+        bus.write_wram16(sp2, val);
+    } else {
+        write_stack16_slow(bus, sp2, val);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn write_stack16_slow<B: MemoryBus>(bus: &mut B, sp2: u16, val: u16) {
+    bus.write(sp2.wrapping_add(1), (val >> 8) as u8);
+    bus.write(sp2, val as u8);
+}
+
+/// スタックからの 16bit 読出（WRAM/Echo 域なら `Mmu::read` 2 回をバイパスして WRAM へ直通）。
+/// `sp0` は現在の SP で、`sp0` と `sp0 + 1` は呼び出し側で非 I/O 域と検証済み。
+#[inline(always)]
+fn read_stack16<B: MemoryBus>(bus: &B, sp0: u16) -> u16 {
+    if sp0.wrapping_sub(0xC000) < 0x3DFF {
+        bus.read_wram16(sp0)
+    } else {
+        read_stack16_slow(bus, sp0)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_stack16_slow<B: MemoryBus>(bus: &B, sp0: u16) -> u16 {
+    (bus.read(sp0) as u16) | ((bus.read(sp0.wrapping_add(1)) as u16) << 8)
+}
+
+/// ポーリングワープ用の高速除算。
+/// `loop_cyc == 8` は右シフト、`loop_cyc == 6` は 32bit 乗算シフトで `udiv` を回避する。
+/// `(avail * 0xAAAB) >> 18` は `avail <= 98_301` でオーバーフローせず `avail / 6` と完全一致する
+/// （`run_fast` の `max_cycles <= 1024` なので常に正確）。
+#[inline(always)]
+fn fast_div_poll(avail: u32, loop_cyc: u32) -> u32 {
+    if avail < loop_cyc {
+        0
+    } else if loop_cyc == 8 {
+        avail >> 3
+    } else if loop_cyc == 6 {
+        avail.wrapping_mul(0xAAAB) >> 18
+    } else {
+        avail / loop_cyc
+    }
+}
+
 /// 条件コード `cc` (0=NZ, 1=Z, 2=NC, 3=C) に対応するフラグマスク。
 const COND_FLAG_MASK: [u8; 4] = [0x80, 0x80, 0x10, 0x10];
 
@@ -691,14 +743,7 @@ impl Cpu {
                         pc = target;
                         if rem >= 3 && prev_poll_cyc != 0 && target == poll_start {
                             let loop_cyc = (prev_poll_cyc & 0xFF) + 3;
-                            let avail = rem - 3;
-                            let extra = if avail < loop_cyc {
-                                0
-                            } else if loop_cyc == 8 {
-                                avail >> 3
-                            } else {
-                                avail / loop_cyc
-                            };
+                            let extra = fast_div_poll(rem - 3, loop_cyc);
                             3 + extra * loop_cyc
                         } else {
                             3
@@ -745,14 +790,7 @@ impl Cpu {
                         pc = target;
                         if rem >= 4 && prev_poll_cyc != 0 && target == poll_start {
                             let loop_cyc = (prev_poll_cyc & 0xFF) + 4;
-                            let avail = rem - 4;
-                            let extra = if avail < loop_cyc {
-                                0
-                            } else if loop_cyc == 8 {
-                                avail >> 3
-                            } else {
-                                avail / loop_cyc
-                            };
+                            let extra = fast_div_poll(rem - 4, loop_cyc);
                             4 + extra * loop_cyc
                         } else {
                             4
@@ -793,8 +831,7 @@ impl Cpu {
                         break;
                     }
                     let ret = pc.wrapping_add(2);
-                    bus.write(sp1, (ret >> 8) as u8);
-                    bus.write(sp2, ret as u8);
+                    write_stack16(bus, sp2, ret);
                     self.regs.sp = sp2;
                     pc = target;
                     6
@@ -819,8 +856,7 @@ impl Cpu {
                             break;
                         }
                         let ret = pc.wrapping_add(2);
-                        bus.write(sp1, (ret >> 8) as u8);
-                        bus.write(sp2, ret as u8);
+                        write_stack16(bus, sp2, ret);
                         self.regs.sp = sp2;
                         pc = target;
                         6
@@ -847,9 +883,7 @@ impl Cpu {
                     } else if !is_non_io(sp0) || !is_non_io(sp1) {
                         break;
                     }
-                    let lo = bus.read(sp0) as u16;
-                    let hi = bus.read(sp1) as u16;
-                    let target = lo | (hi << 8);
+                    let target = read_stack16(bus, sp0);
                     if rem < 4 {
                         if !is_ppu_independent_read(target) {
                             break;
@@ -874,9 +908,7 @@ impl Cpu {
                     } else if !is_non_io(sp0) || !is_non_io(sp1) {
                         break;
                     }
-                    let lo = bus.read(sp0) as u16;
-                    let hi = bus.read(sp1) as u16;
-                    let target = lo | (hi << 8);
+                    let target = read_stack16(bus, sp0);
                     if rem < 4 {
                         if !is_ppu_independent_read(target) {
                             break;
@@ -914,9 +946,7 @@ impl Cpu {
                         } else if !is_non_io(sp0) || !is_non_io(sp1) {
                             break;
                         }
-                        let lo = bus.read(sp0) as u16;
-                        let hi = bus.read(sp1) as u16;
-                        let target = lo | (hi << 8);
+                        let target = read_stack16(bus, sp0);
                         if rem < 5 {
                             if !is_ppu_independent_read(target) {
                                 break;
@@ -949,8 +979,7 @@ impl Cpu {
                     } else if !is_non_io(sp1) || !is_non_io(sp2) {
                         break;
                     }
-                    bus.write(sp1, (pc >> 8) as u8);
-                    bus.write(sp2, pc as u8);
+                    write_stack16(bus, sp2, pc);
                     self.regs.sp = sp2;
                     pc = (op & 0x38) as u16;
                     4
@@ -976,8 +1005,7 @@ impl Cpu {
                         2 => self.regs.hl(),
                         _ => self.regs.af(),
                     };
-                    bus.write(sp1, (val >> 8) as u8);
-                    bus.write(sp2, val as u8);
+                    write_stack16(bus, sp2, val);
                     self.regs.sp = sp2;
                     4
                 }
@@ -996,9 +1024,7 @@ impl Cpu {
                     } else if !is_non_io(sp0) || !is_non_io(sp1) {
                         break;
                     }
-                    let lo = bus.read(sp0) as u16;
-                    let hi = bus.read(sp1) as u16;
-                    let val = lo | (hi << 8);
+                    let val = read_stack16(bus, sp0);
                     self.regs.sp = sp0.wrapping_add(2);
                     match (op >> 4) & 3 {
                         0 => self.regs.write_bc(val),
@@ -1134,8 +1160,7 @@ impl Cpu {
         self.ime = false;
         bus.set_if(bus.if_() & !(1 << bit));
         let ret = self.regs.pc.wrapping_sub(1);
-        bus.write(sp1, (ret >> 8) as u8);
-        bus.write(sp2, ret as u8);
+        write_stack16(bus, sp2, ret);
         self.regs.sp = sp2;
         self.opcode = if !bus.bootrom_active() {
             bus.read_rom(vector)
@@ -1195,6 +1220,24 @@ impl Cpu {
             | 0xF5 | 0xF7 | 0xFF => self.regs.sp >= 0xFF00,
             // それ以外のレジスタ・即値・分岐・制御命令はメモリ I/O を一切行わない
             _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_div_poll_matches_exact_division() {
+        for &loop_cyc in &[5u32, 6, 7, 8, 9, 10, 12] {
+            for avail in 0u32..=2048 {
+                assert_eq!(
+                    fast_div_poll(avail, loop_cyc),
+                    avail / loop_cyc,
+                    "mismatch at avail={avail}, loop_cyc={loop_cyc}"
+                );
+            }
         }
     }
 }

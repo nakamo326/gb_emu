@@ -43,6 +43,17 @@ pub trait MemoryBus {
     fn write_ppu_reg(&mut self, reg: u8, val: u8) {
         self.write(0xFF00 | reg as u16, val);
     }
+    /// WRAM/Echo 域 (`0xC000..=0xFDFE`) の 16bit 直通読み出し（スタック操作高速化用）。
+    #[inline(always)]
+    fn read_wram16(&self, addr: u16) -> u16 {
+        (self.read(addr) as u16) | ((self.read(addr.wrapping_add(1)) as u16) << 8)
+    }
+    /// WRAM/Echo 域 (`0xC000..=0xFDFE`) の 16bit 直通書き込み（スタック操作高速化用）。
+    #[inline(always)]
+    fn write_wram16(&mut self, addr: u16, val: u16) {
+        self.write(addr.wrapping_add(1), (val >> 8) as u8);
+        self.write(addr, val as u8);
+    }
     fn if_(&self) -> u8;
     fn set_if(&mut self, val: u8);
     fn ie(&self) -> u8;
@@ -507,6 +518,14 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     #[inline(always)]
     fn write_ppu_reg(&mut self, reg: u8, val: u8) {
         self.ppu.write(0xFF00 | reg as u16, val);
+    }
+    #[inline(always)]
+    fn read_wram16(&self, addr: u16) -> u16 {
+        self.wram.read16(addr)
+    }
+    #[inline(always)]
+    fn write_wram16(&mut self, addr: u16, val: u16) {
+        self.wram.write16(addr, val);
     }
     #[inline(always)]
     fn if_(&self) -> u8 {

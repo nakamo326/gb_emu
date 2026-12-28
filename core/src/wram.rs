@@ -55,6 +55,49 @@ impl WRam {
         self.data[(base | (addr as usize & 0x0FFF)) & 0x7FFF] = val;
     }
 
+    /// 連続 2 バイト（リトルエンディアン）の高速読み出し。
+    /// 呼び出し側は `addr` と `addr + 1` がともに WRAM/Echo 域 (`0xC000..=0xFDFF`) 内であることを保証すること。
+    #[inline(always)]
+    pub fn read16(&self, addr: u16) -> u16 {
+        let low = addr as usize & 0x0FFF;
+        if low != 0x0FFF {
+            let base = if (addr & 0x1000) == 0 { 0 } else { self.bank1_offset };
+            let off = (base & 0x7000) | low;
+            u16::from_le_bytes([self.data[off], self.data[off + 1]])
+        } else {
+            self.read16_cross(addr)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read16_cross(&self, addr: u16) -> u16 {
+        (self.read(addr) as u16) | ((self.read(addr.wrapping_add(1)) as u16) << 8)
+    }
+
+    /// 連続 2 バイト（リトルエンディアン）の高速書き込み。
+    /// 呼び出し側は `addr` と `addr + 1` がともに WRAM/Echo 域 (`0xC000..=0xFDFF`) 内であることを保証すること。
+    #[inline(always)]
+    pub fn write16(&mut self, addr: u16, val: u16) {
+        let low = addr as usize & 0x0FFF;
+        if low != 0x0FFF {
+            let base = if (addr & 0x1000) == 0 { 0 } else { self.bank1_offset };
+            let off = (base & 0x7000) | low;
+            let [lo, hi] = val.to_le_bytes();
+            self.data[off] = lo;
+            self.data[off + 1] = hi;
+        } else {
+            self.write16_cross(addr, val);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write16_cross(&mut self, addr: u16, val: u16) {
+        self.write(addr.wrapping_add(1), (val >> 8) as u8);
+        self.write(addr, val as u8);
+    }
+
     /// 256 バイト境界 (`addr & 0xFF == 0`) から 160 バイト分の OAM DMA ソーススライスを返す。
     #[inline(always)]
     pub fn oam_dma_slice(&self, src_base: u16) -> &[u8] {
@@ -87,5 +130,24 @@ mod tests {
         assert_eq!(s.len(), 0xA0);
         assert_eq!(s[0], 0xAB);
         assert_eq!(s[0x9F], 0xCD);
+    }
+
+    #[test]
+    fn wram_read16_write16_handles_normal_echo_and_bank_boundaries() {
+        let mut wram = WRam::new();
+        for bank in 1u8..=7 {
+            wram.write_svbk(bank);
+            for &addr in &[0xC000u16, 0xCFFE, 0xCFFF, 0xD000, 0xDFFE, 0xDFFF, 0xEFFF, 0xFDFE] {
+                let val = 0x1234u16.wrapping_add(addr).wrapping_add((bank as u16) << 8);
+                wram.write16(addr, val);
+                assert_eq!(wram.read(addr), val as u8, "lo bank={bank} addr={addr:#06x}");
+                assert_eq!(
+                    wram.read(addr.wrapping_add(1)),
+                    (val >> 8) as u8,
+                    "hi bank={bank} addr={addr:#06x}"
+                );
+                assert_eq!(wram.read16(addr), val, "read16 bank={bank} addr={addr:#06x}");
+            }
+        }
     }
 }
