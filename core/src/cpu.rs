@@ -94,6 +94,12 @@ impl Cpu {
             && !(self.ime && pending_irq != 0)
     }
 
+    /// 割り込みディスパッチ (5 M-cycle) を一括高速実行できる状態か
+    #[inline(always)]
+    pub fn can_dispatch_interrupt_fast(&self, pending_irq: u8) -> bool {
+        self.done && !self.ei_delay && !self.halt_bug && self.ime && pending_irq != 0
+    }
+
     /// デバッグ用: 現在の PC・HALT 状態・IME。
     pub fn debug_state(&self) -> (u16, bool, bool) {
         (self.regs.pc, self.halted, self.ime)

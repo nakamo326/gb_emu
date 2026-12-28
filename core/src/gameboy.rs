@@ -221,7 +221,22 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 continue;
             }
 
-            // 2. 命令単位の高速一括実行: 次の Timer/PPU イベントまで I/O 外の命令を一気に進める
+            // 2. 割り込みディスパッチ (5 M-cycle) の一括高速実行
+            if self.cpu.can_dispatch_interrupt_fast(pending) && self.cycles_to_next_event(ds) >= 5 {
+                if self.cpu.dispatch_interrupt_fast(&mut self.mmu) {
+                    let (frame_ready, quit) = self.advance_timer_ppu(5, ds, &mut pending_apu);
+                    if frame_ready || quit {
+                        return StepResult {
+                            frame_ready,
+                            quit,
+                            double_speed: self.mmu.double_speed(),
+                        };
+                    }
+                    continue;
+                }
+            }
+
+            // 3. 命令単位の高速一括実行: 次の Timer/PPU イベントまで I/O 外の命令を一気に進める
             if self.cpu.can_run_fast(pending) {
                 let budget = self.cycles_to_next_event(ds).min(1024);
                 if budget > 0 {
@@ -236,65 +251,77 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                                 double_speed: self.mmu.double_speed(),
                             };
                         }
-                        continue;
+                        let new_pending = self.mmu.ie & self.mmu.if_ & 0x1F;
+                        if spent == budget || (self.cpu.ime && new_pending != 0) {
+                            continue;
+                        }
                     }
                 }
             }
 
-            // 3. 1 M-cycle 厳密フォールバック (I/O アクセス・境界またぎ・割り込み・特殊命令)
-            // I/O アクセス前に APU も完全同期する（NR52 読出やレジスタ書込の厳密性保証）
-            if pending_apu > 0 {
-                self.mmu.apu.advance(pending_apu, &mut self.audio);
-                pending_apu = 0;
-            }
-
-            self.cpu.emulate_cycle(&mut self.mmu);
-
-            if self.mmu.timer.emulate_cycle() {
-                self.mmu.if_ |= 0x04;
-            }
-
-            self.av_phase = !self.av_phase;
-            if self.mmu.double_speed() && self.av_phase {
-                continue;
-            }
-
-            pending_apu += 1;
-
-            self.mmu.ppu.hblank_trigger = false;
-            if self.mmu.ppu.emulate_cycle() {
-                self.mmu.apu.advance(pending_apu, &mut self.audio);
-                self.display.draw(self.mmu.ppu.pixel_buffer());
-                let btn = self.input.poll();
-                let quit = btn.quit;
-                self.mmu.update_joypad(&btn);
-                if self.mmu.ppu.vblank_irq {
-                    self.mmu.ppu.vblank_irq = false;
-                    self.mmu.if_ |= 0x01;
+            // 4. 厳密 1 命令フォールバック (I/O アクセス・境界またぎ・特殊命令・稀な割り込み境界)
+            // APU レジスタ域 (0xFF10..=0xFF3F) に触りうる命令のときだけ毎サイクル APU を同期する。
+            let sync_apu = self.cpu.strict_step_needs_apu_sync(&self.mmu);
+            loop {
+                if sync_apu && pending_apu > 0 {
+                    self.mmu.apu.advance(pending_apu, &mut self.audio);
+                    pending_apu = 0;
                 }
-                if self.mmu.ppu.stat_irq {
-                    self.mmu.ppu.stat_irq = false;
-                    self.mmu.if_ |= 0x02;
+
+                self.cpu.emulate_cycle(&mut self.mmu);
+
+                if self.mmu.timer.emulate_cycle() {
+                    self.mmu.if_ |= 0x04;
                 }
-                if self.mmu.ppu.hblank_trigger {
-                    self.mmu.step_hblank_dma();
+
+                self.av_phase = !self.av_phase;
+                if !(self.mmu.double_speed() && self.av_phase) {
+                    pending_apu += 1;
+
+                    self.mmu.ppu.hblank_trigger = false;
+                    if self.mmu.ppu.emulate_cycle() {
+                        self.mmu.apu.advance(pending_apu, &mut self.audio);
+                        self.display.draw(self.mmu.ppu.pixel_buffer());
+                        let btn = self.input.poll();
+                        let quit = btn.quit;
+                        self.mmu.update_joypad(&btn);
+                        if self.mmu.ppu.vblank_irq {
+                            self.mmu.ppu.vblank_irq = false;
+                            self.mmu.if_ |= 0x01;
+                        }
+                        if self.mmu.ppu.stat_irq {
+                            self.mmu.ppu.stat_irq = false;
+                            self.mmu.if_ |= 0x02;
+                        }
+                        if self.mmu.ppu.hblank_trigger {
+                            self.mmu.step_hblank_dma();
+                        }
+                        return StepResult {
+                            frame_ready: true,
+                            quit,
+                            double_speed: self.mmu.double_speed(),
+                        };
+                    }
+                    if self.mmu.ppu.vblank_irq {
+                        self.mmu.ppu.vblank_irq = false;
+                        self.mmu.if_ |= 0x01;
+                    }
+                    if self.mmu.ppu.stat_irq {
+                        self.mmu.ppu.stat_irq = false;
+                        self.mmu.if_ |= 0x02;
+                    }
+                    if self.mmu.ppu.hblank_trigger {
+                        self.mmu.step_hblank_dma();
+                    }
+                    if pending_apu >= 256 {
+                        self.mmu.apu.advance(pending_apu, &mut self.audio);
+                        pending_apu = 0;
+                    }
                 }
-                return StepResult {
-                    frame_ready: true,
-                    quit,
-                    double_speed: self.mmu.double_speed(),
-                };
-            }
-            if self.mmu.ppu.vblank_irq {
-                self.mmu.ppu.vblank_irq = false;
-                self.mmu.if_ |= 0x01;
-            }
-            if self.mmu.ppu.stat_irq {
-                self.mmu.ppu.stat_irq = false;
-                self.mmu.if_ |= 0x02;
-            }
-            if self.mmu.ppu.hblank_trigger {
-                self.mmu.step_hblank_dma();
+
+                if self.cpu.is_done() {
+                    break;
+                }
             }
         }
     }
@@ -561,7 +588,10 @@ mod tests {
         emit(&mut rom, &mut p, &[0xFA, 0x00, 0xC0]); // LD A, ($C000)
         emit(&mut rom, &mut p, &[0x3C]);             // INC A
         emit(&mut rom, &mut p, &[0xEA, 0x00, 0xC0]); // LD ($C000), A
-        emit(&mut rom, &mut p, &[0xE0, 0x43]);       // LDH (SCX), A
+        emit(&mut rom, &mut p, &[0xE0, 0x43]);       // LDH (SCX), A (安全 PPU 直通書込)
+        emit(&mut rom, &mut p, &[0xE0, 0x13]);       // LDH (NR13), A (APU 同期書込)
+        emit(&mut rom, &mut p, &[0xF0, 0x26]);       // LDH A, (NR52) (APU 同期読出)
+        emit(&mut rom, &mut p, &[0xE0, 0x82]);       // LDH ($82), A
         emit(&mut rom, &mut p, &[0x76]);             // HALT (割り込みで復帰)
 
         // ループ先頭へジャンプ

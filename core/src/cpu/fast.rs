@@ -27,6 +27,14 @@ fn is_safe_read(addr: u16) -> bool {
     is_non_io(addr) || (0xFF40..=0xFF4B).contains(&addr)
 }
 
+/// 予算内のイベントタイミングに影響しない描画パラメータ系 PPU レジスタ下位バイトか。
+/// SCY(0x42) / SCX(0x43) / BGP(0x47) / OBP0(0x48) / OBP1(0x49) / WY(0x4A) / WX(0x4B) は
+/// Mode::Drawing 終了時の描画で参照されるだけで、モード遷移・割り込み・DMA を変えない。
+#[inline(always)]
+fn is_safe_ppu_write_lo(lo: u8) -> bool {
+    lo == 0x42 || lo == 0x43 || (0x47..=0x4B).contains(&lo)
+}
+
 /// 命令オペランド読出 (最大 +2 バイト) と次 fetch がすべて非 I/O 域に収まる PC か。
 #[inline(always)]
 fn is_safe_pc(pc: u16) -> bool {
@@ -379,17 +387,21 @@ impl Cpu {
                     2
                 }
 
-                // LDH (a8), A / LDH A, (a8) — 書込は HRAM 直通、読出は HRAM 直通 + 予算内不変 PPU レジスタ
+                // LDH (a8), A / LDH A, (a8) — 書込は HRAM 直通 + タイミング非依存 PPU レジスタ、読出は HRAM + PPU 直通
                 0xE0 => {
                     if rem < 3 {
                         break;
                     }
                     let a8 = read_imm(bus, pc, in_rom);
-                    if a8 < 0x80 || a8 == 0xFF {
+                    if a8 >= 0x80 && a8 != 0xFF {
+                        pc = pc.wrapping_add(1);
+                        bus.write_hram(a8, self.regs.a());
+                    } else if is_safe_ppu_write_lo(a8) {
+                        pc = pc.wrapping_add(1);
+                        bus.write_ppu_reg(a8, self.regs.a());
+                    } else {
                         break;
                     }
-                    pc = pc.wrapping_add(1);
-                    bus.write_hram(a8, self.regs.a());
                     3
                 }
                 0xF0 => {
@@ -400,7 +412,7 @@ impl Cpu {
                     let v = if a8 >= 0x80 && a8 != 0xFF {
                         bus.read_hram(a8)
                     } else if (0x40..=0x4B).contains(&a8) {
-                        bus.read(0xFF00 | a8 as u16)
+                        bus.read_ppu_reg(a8)
                     } else {
                         break;
                     };
@@ -439,16 +451,19 @@ impl Cpu {
                     4
                 }
 
-                // LD ($FF00+C), A / LD A, ($FF00+C) — 書込は HRAM 直通、読出は HRAM 直通 + 予算内不変 PPU レジスタ
+                // LD ($FF00+C), A / LD A, ($FF00+C) — 書込は HRAM + 安全 PPU 直通、読出は HRAM + PPU 直通
                 0xE2 => {
                     if rem < 2 {
                         break;
                     }
                     let c = self.regs.c();
-                    if c < 0x80 || c == 0xFF {
+                    if c >= 0x80 && c != 0xFF {
+                        bus.write_hram(c, self.regs.a());
+                    } else if is_safe_ppu_write_lo(c) {
+                        bus.write_ppu_reg(c, self.regs.a());
+                    } else {
                         break;
                     }
-                    bus.write_hram(c, self.regs.a());
                     2
                 }
                 0xF2 => {
@@ -459,7 +474,7 @@ impl Cpu {
                     let v = if c >= 0x80 && c != 0xFF {
                         bus.read_hram(c)
                     } else if (0x40..=0x4B).contains(&c) {
-                        bus.read(0xFF00 | c as u16)
+                        bus.read_ppu_reg(c)
                     } else {
                         break;
                     };
@@ -977,5 +992,89 @@ impl Cpu {
         self.regs.pc = pc;
         self.opcode = op;
         spent
+    }
+
+    /// 割り込みディスパッチ（5 M-cycle）を一括高速実行する。
+    /// 前提: `self.can_dispatch_interrupt_fast(pending)` かつ `cycles_to_next_event >= 5`。
+    /// SP が非 I/O 域にあり正常にディスパッチ完了したら `true` を返す。
+    #[inline(always)]
+    pub fn dispatch_interrupt_fast<B: MemoryBus>(&mut self, bus: &mut B) -> bool {
+        let sp1 = self.regs.sp.wrapping_sub(1);
+        let sp2 = self.regs.sp.wrapping_sub(2);
+        if !is_non_io(sp1) || !is_non_io(sp2) {
+            return false;
+        }
+        let pending = bus.ie() & bus.if_() & 0x1F;
+        if pending == 0 {
+            return false;
+        }
+        let bit = pending.trailing_zeros() as u8;
+        let vector = 0x0040u16 + (bit as u16) * 0x08;
+        self.halted = false;
+        self.ime = false;
+        bus.set_if(bus.if_() & !(1 << bit));
+        let ret = self.regs.pc.wrapping_sub(1);
+        bus.write(sp1, (ret >> 8) as u8);
+        bus.write(sp2, ret as u8);
+        self.regs.sp = sp2;
+        self.opcode = if !bus.bootrom_active() {
+            bus.read_rom(vector)
+        } else {
+            bus.read(vector)
+        };
+        self.regs.pc = vector.wrapping_add(1);
+        true
+    }
+
+    /// これから厳密実行する 1 命令が APU レジスタ域 (`0xFF10..=0xFF3F`) へアクセスしうるか判定する。
+    /// false の場合、毎サイクルの APU 強制フラッシュを省略し 256 サイクルバッチを維持できる。
+    #[inline(always)]
+    pub fn strict_step_needs_apu_sync<B: MemoryBus>(&self, bus: &B) -> bool {
+        if !self.done || self.regs.pc >= 0xFF00 {
+            return true;
+        }
+        let pending = bus.ie() & bus.if_() & 0x1F;
+        if self.halted && pending == 0 {
+            return false;
+        }
+        if self.ime && pending != 0 && !self.ei_delay {
+            return self.regs.sp >= 0xFF00;
+        }
+        match self.opcode {
+            // LDH (a8), A / LDH A, (a8)
+            0xE0 | 0xF0 => {
+                let a8 = if !bus.bootrom_active() && self.regs.pc < 0x8000 {
+                    bus.read_rom(self.regs.pc)
+                } else {
+                    bus.read(self.regs.pc)
+                };
+                (0x10..=0x3F).contains(&a8)
+            }
+            // LD ($FF00+C), A / LD A, ($FF00+C)
+            0xE2 | 0xF2 => (0x10..=0x3F).contains(&self.regs.c()),
+            // LD (a16), A / LD A, (a16) / LD (a16), SP
+            0xEA | 0xFA | 0x08 => {
+                let hi_addr = self.regs.pc.wrapping_add(1);
+                let hi = if !bus.bootrom_active() && hi_addr < 0x8000 {
+                    bus.read_rom(hi_addr)
+                } else {
+                    bus.read(hi_addr)
+                };
+                hi == 0xFF
+            }
+            // BC / DE 間接アクセス
+            0x02 | 0x0A => self.regs.b() == 0xFF,
+            0x12 | 0x1A => self.regs.d() == 0xFF,
+            // HL 間接アクセスがありうる命令（CB (HL) 含む）
+            0x22 | 0x2A | 0x32 | 0x3A | 0x34 | 0x35 | 0x36 | 0x46 | 0x4E | 0x56 | 0x5E | 0x66
+            | 0x6E | 0x70..=0x75 | 0x77 | 0x7E | 0x86 | 0x8E | 0x96 | 0x9E | 0xA6 | 0xAE | 0xB6
+            | 0xBE | 0xCB => self.regs.h() == 0xFF,
+            // スタック操作命令
+            0xC0 | 0xC1 | 0xC4 | 0xC5 | 0xC7 | 0xC8 | 0xC9 | 0xCC | 0xCD | 0xCF | 0xD0 | 0xD1
+            | 0xD4 | 0xD5 | 0xD7 | 0xD8 | 0xD9 | 0xDC | 0xDF | 0xE1 | 0xE5 | 0xE7 | 0xEF | 0xF1
+            | 0xF5 | 0xF7 | 0xFF => self.regs.sp >= 0xFF00,
+            // それ以外のレジスタ・即値・分岐・制御命令はメモリ I/O を一切行わない
+            _ => false,
+        }
     }
 }

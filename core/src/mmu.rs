@@ -33,6 +33,16 @@ pub trait MemoryBus {
     fn read_rom(&self, addr: u16) -> u8 {
         self.read(addr)
     }
+    /// PPU レジスタ (`0xFF40..=0xFF4B`) の直通読み出し（`reg` は下位バイト `0x40..=0x4B`）。
+    #[inline(always)]
+    fn read_ppu_reg(&self, reg: u8) -> u8 {
+        self.read(0xFF00 | reg as u16)
+    }
+    /// PPU レジスタ (`0xFF42/0xFF43/0xFF47..=0xFF4B`) の直通書き込み（`reg` は下位バイト）。
+    #[inline(always)]
+    fn write_ppu_reg(&mut self, reg: u8, val: u8) {
+        self.write(0xFF00 | reg as u16, val);
+    }
     fn if_(&self) -> u8;
     fn set_if(&mut self, val: u8);
     fn ie(&self) -> u8;
@@ -483,6 +493,14 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     #[inline(always)]
     fn read_rom(&self, addr: u16) -> u8 {
         self.cart.read_rom(addr)
+    }
+    #[inline(always)]
+    fn read_ppu_reg(&self, reg: u8) -> u8 {
+        self.ppu.read(0xFF00 | reg as u16)
+    }
+    #[inline(always)]
+    fn write_ppu_reg(&mut self, reg: u8, val: u8) {
+        self.ppu.write(0xFF00 | reg as u16, val);
     }
     #[inline(always)]
     fn if_(&self) -> u8 {
