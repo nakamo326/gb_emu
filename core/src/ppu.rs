@@ -67,6 +67,13 @@ const EXPAND_2BPP: [u16; 256] = {
     lut
 };
 
+/// モード 3 の M-cycle 数
+const DRAWING_CYCLES: u8 = 43;
+/// モード 3 の開始から左端の画素が出るまでのドット数（SCX の端数を除く）。
+/// CPU の書き込みは M-cycle 単位でしか位置が決まらないため、[`Ppu::draw_before_write`] の補正値と合わせて、
+/// mealybug-tearoom-tests の実機画像との不一致が最も少なくなる値を選んでいる。
+const FIRST_PIXEL_DOTS: i32 = 11;
+
 /// DMG グリーン 4 色パレット
 const DMG_PALETTE: [u16; 4] = [
     encode_color(rgb555(0xE0, 0xF8, 0xD0)),
@@ -267,6 +274,14 @@ pub struct Ppu {
     window_line_counter: u8,
     /// このフレームで LY=WY になったか。以後 WY を変えても、次の VBlank まで Window は出続ける
     window_triggered: bool,
+    /// この行で描き終えた画素数。行の途中でレジスタが変わったときだけ、描画の終わりを待たずに進む
+    drawn: u8,
+    /// 途中まで描いた行の、左端で捨てる画素数。実機は行の最初にしか SCX の下位 3bit を見ない
+    line_fine_x: u8,
+    /// 途中まで描いた行で、すでに始まっている Window の WX
+    line_wx: Option<u8>,
+    /// この行で Window を描いたか
+    line_has_window: bool,
     cycle: u8,
     /// VBlank 割り込み要求フラグ
     pub vblank_irq: bool,
@@ -345,6 +360,10 @@ impl Ppu {
             sprite_buffer: heapless::Vec::new(),
             window_line_counter: 0,
             window_triggered: false,
+            drawn: 0,
+            line_fine_x: 0,
+            line_wx: None,
+            line_has_window: false,
             vblank_irq: false,
             stat_irq: false,
             stat_line: false,
@@ -380,6 +399,7 @@ impl Ppu {
         unsafe {
             core::ptr::write_bytes(dst, 0, 1);
             core::ptr::addr_of_mut!((*dst).mode).write(Mode::HBlank);
+            core::ptr::addr_of_mut!((*dst).line_wx).write(None);
             core::ptr::addr_of_mut!((*dst).cycle).write(114);
             core::ptr::addr_of_mut!((*dst).sprite_buffer).write(heapless::Vec::new());
             core::ptr::addr_of_mut!((*dst).dmg_bgp_cache).write(dmg0);
@@ -477,6 +497,9 @@ impl Ppu {
     }
 
     pub fn write(&mut self, addr: u16, val: u8) {
+        if self.write_splits_line(addr, val) {
+            self.draw_before_write(addr, val);
+        }
         match addr {
             0x8000..=0x9FFF => self.write_vram(addr, val),
             0xFE00..=0xFE9F => {
@@ -632,11 +655,117 @@ impl Ppu {
         }
     }
 
+    /// 描画中に `addr` へ `val` を書くと、画面の残りの部分が変わるか。
+    /// 真になる書き込みは、実行位置を正確に合わせてから [`Self::write`] へ渡すこと。
+    #[inline(always)]
+    pub fn write_splits_line(&self, addr: u16, val: u8) -> bool {
+        self.mode == Mode::Drawing && self.draw_register(addr).is_some_and(|old| old != val)
+    }
+
+    /// 行の途中で変えると、そこから右の画素だけに効くレジスタの値。
+    /// CGB のパレット RAM は、実機ではモード 3 中に書けないため含めない。
+    fn draw_register(&self, addr: u16) -> Option<u8> {
+        Some(match addr {
+            0xFF40 => self.lcdc,
+            0xFF42 => self.scy,
+            0xFF43 => self.scx,
+            0xFF47 => self.bgp,
+            0xFF48 => self.obp0,
+            0xFF49 => self.obp1,
+            0xFF4B => self.wx,
+            _ => return None,
+        })
+    }
+
+    /// この行の左端で捨てる画素数。
+    fn fine_x(&self) -> u8 {
+        if self.drawn > 0 { self.line_fine_x } else { self.scx & 7 }
+    }
+
+    /// 出力中の画素の位置。画面の左端に達する前は負になる。
+    fn output_x(&self) -> i32 {
+        let elapsed = (DRAWING_CYCLES - self.cycle) as i32 * 4;
+        let x = elapsed - FIRST_PIXEL_DOTS - self.fine_x() as i32;
+        let window_started = self.line_wx.is_some()
+            || self.drawn == 0
+                && self.lcdc & WINDOW_ENABLE != 0
+                && self.window_triggered
+                && x > self.wx as i32 - 7;
+        // Window の開始時は、タイルを読み直す間だけ出力が止まる
+        if window_started { x - 6 } else { x }
+    }
+
+    /// `addr` が `val` に変わる前に、もう変わらない左側を今の設定で描いておく。
+    #[cold]
+    #[inline(never)]
+    fn draw_before_write(&mut self, addr: u16, val: u8) {
+        let x = self.output_x();
+        // 次のタイルの番号やデータを読み終えているかで、変化が現れるタイルが決まる
+        let from_next_tile = |offset: i32| {
+            let fine_x = self.fine_x() as i32;
+            ((x + fine_x + offset) & !7) + 8 - fine_x
+        };
+        let lcdc = self.lcdc ^ val;
+        let x = match addr {
+            0xFF40 if lcdc & (BG_TILE_MAP | WINDOW_TILE_MAP) != 0 => from_next_tile(0),
+            0xFF40 if lcdc & TILE_DATA_ADDRESSING_MODE != 0 => from_next_tile(-3),
+            0xFF40 if lcdc & WINDOW_ENABLE != 0 => x,
+            0xFF40 => x - 7,
+            0xFF42 => from_next_tile(-3),
+            0xFF43 => from_next_tile(0),
+            0xFF4B => x + 4,
+            _ => x,
+        };
+        self.draw_until(x.clamp(0, LCD_WIDTH as i32) as u8);
+    }
+
+    /// 今の設定で、行の途中の `end` 画素目までを描く。
+    fn draw_until(&mut self, end: u8) {
+        let start = self.drawn;
+        if end <= start {
+            return;
+        }
+        if start == 0 {
+            self.line_fine_x = self.scx & 7;
+        }
+        self.check_window_trigger();
+        // 始まっていない Window の WX を通り過ぎていれば、この行ではもう始まらない
+        let wx = match self.line_wx {
+            Some(wx) => wx,
+            None if start > 0 && self.wx < start + 7 => u8::MAX,
+            None => self.wx,
+        };
+        // 1 行分を描いてから、描き終えていた部分を戻す
+        let line_start = LINE_PAD + LCD_WIDTH * self.ly as usize;
+        let done: [u16; LCD_WIDTH] = self.buffer[line_start..][..LCD_WIDTH].try_into().unwrap();
+        let window = self.render_line(self.line_fine_x as usize, wx as usize);
+        self.buffer[line_start..][..start as usize].copy_from_slice(&done[..start as usize]);
+
+        let window_started = window && wx < end.saturating_add(7);
+        self.line_wx = window_started.then_some(wx);
+        self.line_has_window |= window_started;
+        self.drawn = end;
+    }
+
     /// 現在の走査線を描き終える。
     fn finish_line(&mut self) {
-        if self.render_line((self.scx & 7) as usize, self.wx as usize) {
+        let window = if self.drawn == 0 {
+            self.check_window_trigger();
+            self.render_line(self.fine_x() as usize, self.wx as usize)
+        } else {
+            self.draw_until(LCD_WIDTH as u8);
+            self.reset_line()
+        };
+        if window {
             self.window_line_counter += 1;
         }
+    }
+
+    /// 途中まで描いた行の状態を捨て、その行で Window を描いていたかを返す。
+    fn reset_line(&mut self) -> bool {
+        self.drawn = 0;
+        self.line_wx = None;
+        core::mem::take(&mut self.line_has_window)
     }
 
     /// 現在の走査線を、左端で `fine_x` 画素を捨て、Window を `wx` から始めるものとして描画する。
@@ -804,11 +933,17 @@ impl Ppu {
 
     fn write_lcdc(&mut self, val: u8) {
         let toggled = (self.lcdc ^ val) & PPU_ENABLE != 0;
+        let sprites_enabled = !self.lcdc & val & SPRITE_ENABLE != 0;
         self.lcdc = val;
         if !toggled {
+            if sprites_enabled && self.mode == Mode::Drawing {
+                // 走査のときに無効だったため、まだ集めていない
+                self.collect_sprites();
+            }
             return;
         }
         self.ly = 0;
+        self.reset_line();
         self.window_line_counter = 0;
         self.window_triggered = false;
         self.off_lines = 0;
@@ -976,10 +1111,9 @@ impl Ppu {
                 self.collect_sprites();
                 self.starting = false;
                 self.mode = Mode::Drawing;
-                self.cycle = 43;
+                self.cycle = DRAWING_CYCLES;
             }
             Mode::Drawing => {
-                self.check_window_trigger();
                 self.finish_line();
                 self.mode = Mode::HBlank;
                 self.cycle = 51;
@@ -1586,6 +1720,58 @@ mod tests {
             count += core::mem::take(&mut ppu.stat_irq) as u32;
         }
         count
+    }
+
+    /// 模様のない BG と Window を並べ、行の途中で `writes` (モード 3 の開始からの M-cycle, 番地, 値) を行う。
+    /// 戻り値は、画素の色が変わる x。
+    fn color_edges(lcdc: u8, writes: &[(u32, u16, u8)]) -> Vec<usize> {
+        let mut ppu = Ppu::new();
+        // BG マップ 0 はタイル 0 (色 0)、マップ 1 はタイル 1 (色 3)
+        for i in 0..16 {
+            ppu.write(0x8010 + i, 0xFF);
+        }
+        for i in 0..0x400 {
+            ppu.write(0x9C00 + i, 1);
+        }
+        ppu.write(0xFF47, 0xE4);
+        ppu.write(0xFF4B, 87);
+        ppu.write(0xFF40, 0x91 | lcdc);
+        advance_one_by_one(&mut ppu, 114 + 20);
+        let mut now = 0;
+        for &(at, addr, val) in writes {
+            advance_one_by_one(&mut ppu, at - now);
+            now = at;
+            assert!(ppu.write_splits_line(addr, val));
+            ppu.write(addr, val);
+        }
+        advance_one_by_one(&mut ppu, 114 - now);
+        let line = &ppu.pixel_buffer()[LCD_WIDTH..2 * LCD_WIDTH];
+        (1..LCD_WIDTH).filter(|&x| line[x] != line[x - 1]).collect()
+    }
+
+    fn advance_one_by_one(ppu: &mut Ppu, m_cycles: u32) {
+        (0..m_cycles).for_each(|_| _ = ppu.emulate_cycle());
+    }
+
+    #[test]
+    fn register_changes_split_the_line() {
+        // パレットは出力中の画素から変わる
+        assert_eq!(color_edges(0, &[(20, 0xFF47, 0xFF)]), [69]);
+        assert_eq!(color_edges(0, &[(10, 0xFF47, 0xFF), (20, 0xFF47, 0xE4)]), [29, 69]);
+        // 左端の画素が出る前なら行全体、右端より後なら次の行から変わる
+        assert_eq!(color_edges(0, &[(2, 0xFF47, 0xFF)]), []);
+        assert_eq!(color_edges(0, &[(42, 0xFF47, 0xFF)]), [157]);
+        // タイルマップは、読み終えたタイルの次から変わる
+        assert_eq!(color_edges(0, &[(20, 0xFF40, 0x99)]), [72]);
+    }
+
+    #[test]
+    fn window_changes_in_the_middle_of_a_line() {
+        let window = WINDOW_ENABLE | WINDOW_TILE_MAP;
+        assert_eq!(color_edges(window, &[(10, 0xFF4B, 107)]), [100], "始まる前なら動く");
+        assert_eq!(color_edges(window, &[(35, 0xFF4B, 47)]), [80], "始まった後は動かない");
+        assert_eq!(color_edges(window, &[(15, 0xFF4B, 17)]), [], "通り過ぎた位置からは始まらない");
+        assert_eq!(color_edges(window, &[(35, 0xFF40, 0xD1)]), [80, 123], "無効にすると BG に戻る");
     }
 
     #[test]

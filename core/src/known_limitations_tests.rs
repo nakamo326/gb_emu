@@ -7,7 +7,7 @@
 //! | 制限 | 不合格になる主な ROM |
 //! |---|---|
 //! | モード 3 の長さが固定 | gambatte `sprites` / `window`、mooneye `intr_2_mode0_timing` |
-//! | 1 行をまとめて描画し、行の途中のレジスタ変更を反映しない | mealybug-tearoom-tests、cgb-acid-hell |
+//! | 行の途中のレジスタ変更は M-cycle (4 画素) 単位で反映し、タイル取得の途中の状態は再現しない | mealybug-tearoom-tests、cgb-acid-hell |
 //! | OAM DMA は内容を一度にコピーし、転送中も OAM 以外を正しく読める | gambatte `oamdma`、strikethrough |
 //! | CGB パレット RAM をモード 3 中も読み書きできる | gambatte `cgbpal_m3` |
 //!
@@ -69,20 +69,6 @@ fn mode3_length_is_constant() {
     assert_eq!(mode3_length(0x01, 7, 0, 0), base, "SCX");
     assert_eq!(mode3_length(0x21, 0, 87, 0), base, "Window");
     assert_eq!(mode3_length(0x03, 0, 0, 10), base, "スプライト");
-}
-
-/// 実機では、行の左側は変更前、右側は変更後の色になる。
-#[test]
-fn register_changes_in_the_middle_of_a_line_are_not_visible() {
-    let mut m = mmu();
-    m.write(0xFF47, 0x00);
-    m.write(0xFF40, LCD_ON | 0x01);
-    advance(&mut m, M_CYCLES_PER_LINE + 40);
-    assert_eq!(m.read(0xFF41) & 3, 3);
-    m.write(0xFF47, 0xFF);
-    advance(&mut m, M_CYCLES_PER_LINE);
-    let line = &m.ppu.pixel_buffer()[160..320];
-    assert!(line.iter().all(|&p| p == line[0]));
 }
 
 /// 実機では、転送元と同じバスを CPU が読むと転送中のバイトが見え、転送元を途中で書き換えると

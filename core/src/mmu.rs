@@ -466,6 +466,9 @@ impl<C: CartridgeBus> Mmu<C> {
             return true;
         }
         if addr >= 0xFF00 {
+            if self.ppu.write_splits_line(addr, val) {
+                return false;
+            }
             let stable = match addr {
                 // LCDC は LCD の ON/OFF が変わらない限り、次の描画で参照されるだけ
                 0xFF40 => (self.ppu.lcdc() ^ val) & 0x80 == 0,
