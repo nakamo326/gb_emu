@@ -806,6 +806,14 @@ impl Ppu {
         if self.lcdc & SPRITE_ENABLE == 0 || self.sprite_buffer.is_empty() {
             return;
         }
+        if self.cgb_mode {
+            self.render_sprites_inner::<true>();
+        } else {
+            self.render_sprites_inner::<false>();
+        }
+    }
+
+    fn render_sprites_inner<const CGB: bool>(&mut self) {
         let sprite_height: u8 = if self.lcdc & SPRITE_SIZE != 0 { 16 } else { 8 };
         let line_base = LCD_WIDTH * self.ly as usize;
         let bg_master_prio = self.lcdc & BG_WINDOW_ENABLE != 0;
@@ -827,9 +835,7 @@ impl Ppu {
             let x_flip = s.flags & 0x20 != 0;
             let oam_bg_priority = s.flags & 0x80 != 0;
 
-            let cgb_palette_num = (s.flags & 0x07) as usize;
-            let vram_bank = if self.cgb_mode { ((s.flags >> 3) & 0x01) as usize } else { 0 };
-
+            let vram_bank = if CGB { ((s.flags >> 3) & 0x01) as usize } else { 0 };
             let row = self.ly.wrapping_sub(screen_y);
             let tile_row = if y_flip { sprite_height - 1 - row } else { row };
 
@@ -840,49 +846,57 @@ impl Ppu {
             };
             let effective_row = (tile_row & 7) as usize;
             let taddr = (((tile_num as usize) << 4) | (effective_row << 1)) & 0x1FFE;
-            let lo = self.vram[vram_bank][taddr];
-            let hi = self.vram[vram_bank][taddr + 1];
-            if (lo | hi) == 0 {
+            let mut lo = self.vram[vram_bank][taddr];
+            let mut hi = self.vram[vram_bank][taddr + 1];
+            let mut opaque = lo | hi;
+            if opaque == 0 {
                 continue; // この行は全ピクセル透明
             }
 
-            let pal: &[u16; 4] = if self.cgb_mode {
-                &self.obj_pal_cache[cgb_palette_num]
+            // 画面左右端のクリッピングを 8bit マスクへ畳み込み（bit7 = col 0 .. bit0 = col 7）、
+            // 不透明ピクセルだけを `leading_zeros()` (ARM `CLZ` 1 命令) で直接走査する。
+            let col_start = 8u8.saturating_sub(s.x);
+            let col_end = (168 - s.x).min(8);
+            let clip = (0xFFu8 >> col_start) & (0xFFu8 << (8 - col_end));
+            if x_flip {
+                lo = lo.reverse_bits();
+                hi = hi.reverse_bits();
+                opaque = opaque.reverse_bits();
+            }
+            let mut mask = ((opaque & clip) as u32) << 24;
+            if mask == 0 {
+                continue;
+            }
+
+            let pal: &[u16; 4] = if CGB {
+                &self.obj_pal_cache[(s.flags & 0x07) as usize]
             } else if s.flags & 0x10 != 0 {
                 &self.dmg_obp1_cache
             } else {
                 &self.dmg_obp0_cache
             };
 
-            let packed = (EXPAND_2BPP[lo as usize] | (EXPAND_2BPP[hi as usize] << 1)) as usize;
-            let col_start = 8u8.saturating_sub(s.x);
-            let col_end = (168 - s.x).min(8);
-            for col in col_start..col_end {
-                let px_u = screen_x.wrapping_add(col) as usize;
+            let check_bg = if CGB { bg_master_prio } else { oam_bg_priority };
+            while mask != 0 {
+                let col = mask.leading_zeros() as usize;
+                mask ^= 0x8000_0000 >> col;
+                let px_u = screen_x.wrapping_add(col as u8) as usize;
                 let word = px_u >> 5;
                 let bit = 1u32 << (px_u & 31);
                 if (resolved[word] & bit) != 0 {
                     continue;
                 }
-                let shift = if x_flip { (col as usize) << 1 } else { (7 - col as usize) << 1 };
-                let pixel = (packed >> shift) & 3;
-                if pixel == 0 {
-                    continue;
-                }
                 resolved[word] |= bit;
 
-                let bg_px = bg_px_buf[px_u];
-                let bg_opaque = (bg_px & 0x03) != 0;
-
-                let hidden = if self.cgb_mode {
-                    bg_master_prio && (oam_bg_priority || (bg_px & 0x80 != 0)) && bg_opaque
-                } else {
-                    oam_bg_priority && bg_opaque
-                };
-                if hidden {
-                    continue;
+                if check_bg {
+                    let bg_px = bg_px_buf[px_u];
+                    if (bg_px & 0x03) != 0 && (!CGB || oam_bg_priority || (bg_px & 0x80 != 0)) {
+                        continue;
+                    }
                 }
 
+                let shift = 7 - col;
+                let pixel = (((lo >> shift) & 1) | (((hi >> shift) & 1) << 1)) as usize;
                 line_buf[px_u] = pal[pixel];
             }
         }
@@ -1699,6 +1713,87 @@ mod tests {
         }
         assert_eq!(ppu.buffer[158], DMG_PALETTE[0]);
         assert_eq!(ppu.buffer[159], obp0_c3);
+    }
+
+    #[test]
+    fn render_sprites_clz_matches_reference_all_x_flip_and_priority() {
+        // 透明画素を含む非対称パターン (lo=0xA4, hi=0x52 -> px: 1,2,1,0,0,3,2,0)
+        let lo: u8 = 0xA4;
+        let hi: u8 = 0x52;
+        for &cgb in &[false, true] {
+            for &bg_master in &[false, true] {
+                for &x_flip in &[false, true] {
+                    for &oam_prio in &[false, true] {
+                        let mut ppu = Ppu::new();
+                        ppu.cgb_mode = cgb;
+                        let lcdc = PPU_ENABLE
+                            | SPRITE_ENABLE
+                            | if bg_master { BG_WINDOW_ENABLE } else { 0 };
+                        ppu.write(0xFF40, lcdc);
+                        ppu.write(0xFF48, 0xE4);
+                        if cgb {
+                            ppu.write(0xFF6A, 0x80);
+                            for &rgb in &[0x0000u16, 0x001F, 0x03E0, 0x7C00] {
+                                ppu.write(0xFF6B, (rgb & 0xFF) as u8);
+                                ppu.write(0xFF6B, (rgb >> 8) as u8);
+                            }
+                        }
+                        ppu.vram[0][16] = lo;
+                        ppu.vram[0][17] = hi;
+                        let pal = if cgb { ppu.obj_pal_cache[0] } else { ppu.dmg_obp0_cache };
+                        let flags = (if x_flip { 0x20 } else { 0 })
+                            | (if oam_prio { 0x80 } else { 0 });
+
+                        for x in [0u8, 1, 2, 7, 8, 31, 32, 80, 159, 160, 166, 167, 168] {
+                            ppu.ly = 0;
+                            ppu.buffer[..LCD_WIDTH].fill(0x1234);
+                            let mut bg_px = [0u8; LCD_WIDTH];
+                            for px in 0..LCD_WIDTH {
+                                bg_px[px] = ((px & 3) as u8) | if (px & 4) != 0 { 0x80 } else { 0 };
+                            }
+                            ppu.bg_pixel_buffer = bg_px;
+                            ppu.oam.fill(0);
+                            ppu.oam[0..4].copy_from_slice(&[16, x, 1, flags]);
+                            ppu.rebuild_oam_active_lines(8);
+                            ppu.collect_sprites();
+                            ppu.render_sprites();
+
+                            // リファレンス: 8px 愚直ループ
+                            let mut expected = [0x1234u16; LCD_WIDTH];
+                            if x > 0 && x < 168 {
+                                let screen_x = x.wrapping_sub(8);
+                                for col in 0u8..8 {
+                                    let px = screen_x.wrapping_add(col);
+                                    if px >= LCD_WIDTH as u8 {
+                                        continue;
+                                    }
+                                    let shift = if x_flip { col } else { 7 - col };
+                                    let pixel = (((lo >> shift) & 1) | (((hi >> shift) & 1) << 1)) as usize;
+                                    if pixel == 0 {
+                                        continue;
+                                    }
+                                    let bp = bg_px[px as usize];
+                                    let bg_opaque = (bp & 3) != 0;
+                                    let hidden = if cgb {
+                                        bg_master && (oam_prio || (bp & 0x80) != 0) && bg_opaque
+                                    } else {
+                                        oam_prio && bg_opaque
+                                    };
+                                    if !hidden {
+                                        expected[px as usize] = pal[pixel];
+                                    }
+                                }
+                            }
+                            assert_eq!(
+                                &ppu.buffer[..LCD_WIDTH],
+                                &expected[..],
+                                "cgb={cgb} bg_master={bg_master} x_flip={x_flip} oam_prio={oam_prio} x={x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// LCDC bit4=0（符号付きタイルアドレッシング 0x8800 基準）でブランチレス展開
