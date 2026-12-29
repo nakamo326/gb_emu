@@ -109,15 +109,15 @@ GBA の総 RAM は約 466KB（フレームバッファ 76.8KB 別）。Teensy 4.
 | # | フェーズ | 項目 | 主な対象ファイル | 期待効果 | 状態 |
 |---|---|---|---|---|---|
 | 0 | 準備 | ヘッドレスベンチマーク (`perf_bench.rs`) 整備・ベースライン計測 | `gba/examples/perf_bench.rs` | 外部 ROM 不要で CPU/PPU/Full の定量計測＋チェックサム検証を確立 | ✅ 完了 |
-| 1 | 準備 | リファレンス一致テストスイート整備（`step()` vs `run_frame()`、PPU 全モード/エフェクト、CPU 網羅） | `gba/tests/reference.rs` | 全最適化でのレジスタ・メモリ・38,400px 画面完全一致を自動保証 | ⏳ 次着手 |
-| 2 | Phase 1: バス＆ループ | `Bus` ネイティブ 16/32bit 直読・直書 (`read8`×4 撤廃、`#[cold]` 分離) ＋ DMA バルク転送 | `gba/src/bus.rs`, `gba/src/dma.rs` | CPU ARM 1.8〜2.5 倍、Thumb 1.3〜1.6 倍、DMA 大幅高速化 | ⏳ 未着手 |
-| 3 | Phase 1: バス＆ループ | `Gba::run_frame` イベント駆動バッチ実行（PPU/Timer 次イベント境界計算、HALT ワープ、`dma_pending`/`timer_active` マスク） | `gba/src/gba.rs`, `gba/src/ppu.rs`, `gba/src/timer.rs`, `gba/src/dma.rs` | `Gba::step` 毎命令オーバーヘッド (43%) をほぼゼロ化。HALT あり 2〜3 倍、ビジー 1.6〜1.9 倍 | ⏳ 未着手 |
-| 4 | Phase 2: PPU | パレット `[u16; 512]` ミラーキャッシュ ＋ フレームバッファ行直接書き出し | `gba/src/ppu.rs`, `gba/src/bus.rs` | 毎ピクセルの 2 バイト読出結合と 76.8KB 中間コピーを排除 | ⏳ 未着手 |
-| 5 | Phase 2: PPU | `render_scanline` ブレンド・ウィンドウ無効時ファストパス（Painter's algorithm 直接上書き） | `gba/src/ppu.rs` | 4BG 中間バッファ (1.9KB) と 240×4×5 コンポジット探索を完全排除。PPU 2〜3 倍 | ⏳ 未着手 |
-| 6 | Phase 2: PPU | `render_text_bg` の 8px タイル単位描画 ＋ 4bpp `u32` 一括ロード＆全透明即スキップ | `gba/src/ppu.rs` | スクリーンエントリ読出 1/8 化、空タイル即スキップ。Mode 0 さらに 2〜3 倍 | ⏳ 未着手 |
-| 7 | Phase 2: PPU | `render_objs` 高速化（X クリップ事前計算、非アフィン/アフィン分離、アフィン増分化、OAM 走査マスク） | `gba/src/ppu.rs` | 128 OAM 空走査削減、毎ピクセル分岐・乗算排除 | ⏳ 未着手 |
-| 8 | Phase 2: PPU | `render_affine_bg` / `render_bitmap` 高速化 ＋ ブレンド/ウィンドウありパスのスパン事前計算 | `gba/src/ppu.rs` | Mode 2/3/4/5 およびエフェクト有効画面を 2〜3 倍高速化 | ⏳ 未着手 |
-| 9 | Phase 3: CPU | 命令フェッチ直通ページキャッシュ ＋ Thumb / ARM モード分離タイトループ（`pc` ローカル変数化） | `gba/src/cpu/mod.rs`, `gba/src/bus.rs` | 毎命令のバスディスパッチ・`thumb()` 分岐・`regs[15]` 二重書込・`HLE_IRQ_RETURN` 判定を排除 | ⏳ 未着手 |
+| 1 | 準備 | リファレンス一致テストスイート整備（`step()` vs `run_frame()`、PPU 全モード/エフェクト、CPU 網羅） | `gba/tests/reference.rs` | 全最適化でのレジスタ・メモリ・38,400px 画面完全一致を自動保証 | ✅ 完了 |
+| 2 | Phase 1: バス＆ループ | `Bus` ネイティブ 16/32bit 直読・直書 (`read8`×4 撤廃、`#[cold]` 分離) ＋ DMA バルク転送 | `gba/src/bus.rs`, `gba/src/dma.rs` | CPU ARM 1.8〜2.5 倍、Thumb 1.3〜1.6 倍、DMA 大幅高速化 | ✅ 完了 |
+| 3 | Phase 1: バス＆ループ | `Gba::run_frame` イベント駆動バッチ実行（PPU/Timer 次イベント境界計算、HALT ワープ、`dma_pending`/`timer_active` マスク） | `gba/src/gba.rs`, `gba/src/ppu.rs`, `gba/src/timer.rs`, `gba/src/dma.rs` | `Gba::step` 毎命令オーバーヘッド (43%) をほぼゼロ化。HALT あり 2〜3 倍、ビジー 1.6〜1.9 倍 | ✅ 完了 |
+| 4 | Phase 2: PPU | パレット `[u16; 512]` ミラーキャッシュ ＋ フレームバッファ行直接書き出し | `gba/src/ppu.rs`, `gba/src/bus.rs` | 毎ピクセルの 2 バイト読出結合と 76.8KB 中間コピーを排除 | ✅ 完了 |
+| 5 | Phase 2: PPU | `render_scanline` ブレンド・ウィンドウ無効時ファストパス（Painter's algorithm 直接上書き） | `gba/src/ppu.rs` | 4BG 中間バッファ (1.9KB) と 240×4×5 コンポジット探索を完全排除。PPU 2〜3 倍 | ✅ 完了 |
+| 6 | Phase 2: PPU | `render_text_bg` の 8px タイル単位描画 ＋ 4bpp `u32` 一括ロード＆全透明即スキップ | `gba/src/ppu.rs` | スクリーンエントリ読出 1/8 化、空タイル即スキップ。Mode 0 さらに 2〜3 倍 | ✅ 完了 |
+| 7 | Phase 2: PPU | `render_objs` 高速化（X クリップ事前計算、非アフィン/アフィン分離、アフィン増分化、OAM 走査マスク） | `gba/src/ppu.rs` | 128 OAM 空走査削減、毎ピクセル分岐・乗算排除 | ✅ 完了 |
+| 8 | Phase 2: PPU | `render_affine_bg` / `render_bitmap` 高速化 ＋ ブレンド/ウィンドウありパスのスパン事前計算 | `gba/src/ppu.rs` | Mode 2/3/4/5 およびエフェクト有効画面を 2〜3 倍高速化 | ✅ 完了 |
+| 9 | Phase 3: CPU | 命令フェッチ直通ページキャッシュ ＋ Thumb / ARM モード分離タイトループ（`pc` ローカル変数化） | `gba/src/cpu/mod.rs`, `gba/src/bus.rs` | 毎命令のバスディスパッチ・`thumb()` 分岐・`regs[15]` 二重書込・`HLE_IRQ_RETURN` 判定を排除 | ⏳ 次着手 |
 | 10 | Phase 3: CPU | `check_cond` 32B ビットマスク LUT + `AL` 高速パス ＋ CPSR フラグ一括更新 ＋ `LDM/STM/PUSH/POP` `trailing_zeros` 化 | `gba/src/cpu/mod.rs`, `arm.rs`, `thumb.rs` | 条件判定・フラグ更新・ブロック転送のオーバーヘッド削減 | ⏳ 未着手 |
 | 11 | Phase 3: CPU | Thumb 10bit LUT (`op >> 6`, 1024 エントリ) テーブル駆動デコード化 | `gba/src/cpu/thumb.rs` | 多段 `match` 解消、命令ディスパッチ 1 回化（DTCM 1〜4KB 以内に抑制） | ⏳ 未着手 |
 | 12 | Phase 3: CPU | ARM 12bit LUT (`4096` エントリ) テーブル駆動デコード化 | `gba/src/cpu/arm.rs` | 13 段 `if-else` チェーン撤廃、`S` ビット・即値/レジスタシフト特殊化 | ⏳ 未着手 |
@@ -182,3 +182,9 @@ GBA の総 RAM は約 466KB（フレームバッファ 76.8KB 別）。Teensy 4.
 | 段階 | Thumb MIPS | ARM MIPS | PPU Mode0 (2BG+32OBJ) | PPU Mode2 (Affine) | Full HALT+IRQ | Full Thumb Busy | Full ARM+Mode2 Busy | 備考 |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | **#0 Baseline** | 41.4 | 19.4 | 552.0 fps | 716.4 fps | 415.1 fps | 146.2 fps | 147.4 fps | 初期リファレンス実装 |
+| **#2 Bus/DMA** | 88.4 | 42.2 | 453.7 fps | 645.3 fps | 395.1 fps | 220.3 fps | 223.6 fps | ネイティブ16/32bit直読直書、CPU 2.1〜2.2x |
+| **#3 Event Batch** | 85.4 | 44.4 | 546.1 fps | 712.3 fps | 561.6 fps | 367.9 fps | 330.1 fps | イベント駆動バッチ + HALTワープ、ループ負荷 43%→~0% |
+| **#5 Painter Fast** | 70.9 | 39.0 | 1105.0 fps | 1510.0 fps | 1034.4 fps | 504.0 fps | 403.0 fps | #4パレットキャッシュ + #5 Painter直接描画 (Mode3 4399fps) |
+| **#6 Tile 8px** | 94.4 | 44.7 | 1930.7 fps | 1498.4 fps | 2091.7 fps | 722.7 fps | 440.7 fps | 8pxタイル描画 + u32空行スキップ (75%empty 5215fps) |
+| **#7 OBJ Fast** | 91.6 | 40.4 | 2200.1 fps | 1648.1 fps | 2301.8 fps | 638.5 fps | 412.5 fps | OAM早期スキップ・Xクリップ・非アフィン/アフィン分離 |
+| **#8 PPU Full** | 89.4 | 43.0 | **2419.3 fps** | **1573.8 fps** | **2505.3 fps** | **751.6 fps** | **427.4 fps** | BG事前ソート・ウィンドウ水平スパン (blend+win 980fps, Mode3 5445fps) |
