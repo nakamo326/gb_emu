@@ -1,5 +1,6 @@
 //! ARM7TDMI と周辺（DMA・タイマー・PPU・HLE BIOS）の動作テスト。
 //! 命令は手アセンブルしたオペコードを IWRAM に置いて実行する。
+#![cfg(feature = "alloc")]
 
 use gba_core::cpu::{FLAG_C, FLAG_N, FLAG_T, FLAG_V, FLAG_Z, MODE_IRQ, MODE_SYS};
 use gba_core::gba::Gba;

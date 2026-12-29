@@ -5,6 +5,7 @@
 //! - メモリバス境界（ミラー・非アライン・VRAM/Palette/OAM バイト書込・オープンバス・DMA）テスト
 //! - PPU 全モード（Mode 0〜5・4bpp/8bpp・512x512・アフィン・OBJ・ウィンドウ・ブレンド）の
 //!   決定論的フレームバッファ検証テスト
+#![cfg(feature = "alloc")]
 
 use gba_core::gba::Gba;
 use gba_core::ppu::{HEIGHT, Ppu, ScanlineSink, WIDTH, encode_color};
@@ -919,4 +920,90 @@ fn ppu_golden_hashes_all_modes_and_effects() {
     assert_eq!(h_m4_p1.1, 0x09db_55a8_304f_4625, "Mode4 page1 RGB565 mismatch");
     assert_eq!(h_m5_p1.1, 0x0bbf_33cb_0dc0_a585, "Mode5 page1 RGB565 mismatch");
     assert_eq!(h_blank.1, 0x7fdc_5b7a_b6c2_8525, "Forced blank RGB565 mismatch");
+}
+
+#[test]
+fn swi_lz77_and_rl_zero_alloc_streaming() {
+    // テスト用 LZ77 ストリームを構築:
+    // 1) 0..4100 のうち先頭 4096 バイトは 1 バイトずつリテラル（リングバッファ全体を満たす）
+    // 2) 続く 16 バイトは disp=4096（リング折り返し最大距離）で先頭 16 バイトを再参照
+    // 3) 続く 10 バイトは disp=1（RLE オーバーラップ）で直前バイトを 10 回繰り返し
+    // 4) 最後の 1 バイトはリテラル 0xEE（合計 4123 バイト = 奇数長）
+    let mut expected_lz = Vec::new();
+    for i in 0..4096usize {
+        expected_lz.push(((i * 37 + 11) & 0xFF) as u8);
+    }
+    for i in 0..16usize {
+        expected_lz.push(expected_lz[i]);
+    }
+    let last_byte = *expected_lz.last().unwrap();
+    for _ in 0..10 {
+        expected_lz.push(last_byte);
+    }
+    expected_lz.push(0xEE);
+    assert_eq!(expected_lz.len(), 4123);
+
+    let mut lz_stream = Vec::new();
+    let hdr = 0x10u32 | ((expected_lz.len() as u32) << 8);
+    lz_stream.extend_from_slice(&hdr.to_le_bytes());
+    // 4096 リテラル = 512 ブロック × (flags=0x00 + 8 bytes)
+    for chunk in expected_lz[..4096].chunks_exact(8) {
+        lz_stream.push(0x00);
+        lz_stream.extend_from_slice(chunk);
+    }
+    // 最後のフラグバイト:
+    // bit7=1 (compressed: len=16 -> n=13, disp=4096 -> d=4095=0xFFF)
+    // bit6=1 (compressed: len=10 -> n=7, disp=1 -> d=0=0x000)
+    // bit5=0 (literal 0xEE)
+    lz_stream.push(0xC0);
+    lz_stream.push((13 << 4) | 0x0F);
+    lz_stream.push(0xFF);
+    lz_stream.push((7 << 4) | 0x00);
+    lz_stream.push(0x00);
+    lz_stream.push(0xEE);
+
+    // テスト用 RL ストリームを構築（合計 19 バイト = 奇数長）:
+    // - 非圧縮 4 バイト: [0x11, 0x22, 0x33, 0x44]
+    // - 圧縮 12 バイト: 0xAA × 12 (flag = 0x80 | (12 - 3) = 0x89)
+    // - 非圧縮 3 バイト: [0x55, 0x66, 0x77]
+    let expected_rl: Vec<u8> = vec![
+        0x11, 0x22, 0x33, 0x44, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+        0xAA, 0x55, 0x66, 0x77,
+    ];
+    let mut rl_stream = Vec::new();
+    let rl_hdr = 0x30u32 | ((expected_rl.len() as u32) << 8);
+    rl_stream.extend_from_slice(&rl_hdr.to_le_bytes());
+    rl_stream.push(3); // 4 literals
+    rl_stream.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    rl_stream.push(0x80 | 9); // 12 repeated 0xAA
+    rl_stream.push(0xAA);
+    rl_stream.push(2); // 3 literals
+    rl_stream.extend_from_slice(&[0x55, 0x66, 0x77]);
+
+    let mut rom = vec![0u8; 0x4000];
+    rom[0x100..0x100 + lz_stream.len()].copy_from_slice(&lz_stream);
+    rom[0x2000..0x2000 + rl_stream.len()].copy_from_slice(&rl_stream);
+
+    let mut gba = Gba::new(rom, None);
+    // VRAM (0x0600_0000) へ LZ77UnCompVram (SWI 0x12) で伸長し、16bit 書込安全性と内容を検証
+    gba.bus.write32(IWRAM, 0xEF12_0000); // SWI 0x12 (ARM)
+    gba.bus.write32(IWRAM + 4, 0xEF15_0000); // SWI 0x15 (RLUnCompVram)
+    gba.cpu.regs[15] = IWRAM;
+    gba.cpu.regs[0] = 0x0800_0100;
+    gba.cpu.regs[1] = 0x0600_0000;
+    gba.cpu.step(&mut gba.bus);
+
+    assert_eq!(&gba.bus.ppu.vram[..expected_lz.len()], &expected_lz[..]);
+    // 奇数末尾のパディング上位バイトは 0
+    assert_eq!(gba.bus.ppu.vram[expected_lz.len()], 0);
+
+    // 続けて VRAM + 0x2000 へ RLUnCompVram (SWI 0x15)
+    gba.cpu.regs[0] = 0x0800_2000;
+    gba.cpu.regs[1] = 0x0600_2000;
+    gba.cpu.step(&mut gba.bus);
+    assert_eq!(
+        &gba.bus.ppu.vram[0x2000..0x2000 + expected_rl.len()],
+        &expected_rl[..]
+    );
+    assert_eq!(gba.bus.ppu.vram[0x2000 + expected_rl.len()], 0);
 }

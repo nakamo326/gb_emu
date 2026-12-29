@@ -4,9 +4,12 @@
 //! `run_frame()` → `framebuffer()` 描画 → `set_keys()` を毎フレーム回す。
 //! タイミングは PPU のサイクルカウントが基準（1 フレーム = 280896 サイクル）。
 
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 use crate::bus::Bus;
+#[cfg(not(feature = "alloc"))]
+pub use crate::bus::GbaMemory;
 use crate::cpu::Cpu;
 use crate::cpu::swi::BIOS_IRQ_FLAGS;
 use crate::ppu::{Ppu, PpuEvents, ScanlineSink};
@@ -22,10 +25,25 @@ pub struct Gba {
 
 impl Gba {
     /// bios が None の場合は HLE BIOS で動作する（PC は ROM エントリから開始）。
+    #[cfg(feature = "alloc")]
     pub fn new(rom: Vec<u8>, bios: Option<Vec<u8>>) -> Self {
         let hle = bios.is_none();
-        let mut cpu = Cpu::new();
         let bus = Bus::new(rom, bios);
+        Self::from_bus(bus, hle)
+    }
+
+    /// ヒープ割当なし (`--no-default-features`) で外部配置バッファ（DTCM/OCRAM2/PSRAM）から起動する。
+    ///
+    /// `bios` が `None` の場合は HLE BIOS で動作する。
+    #[cfg(not(feature = "alloc"))]
+    pub fn new_static(rom: &'static [u8], bios: Option<&'static [u8]>, mem: GbaMemory) -> Self {
+        let hle = bios.is_none();
+        let bus = Bus::new_static(rom, bios, mem);
+        Self::from_bus(bus, hle)
+    }
+
+    fn from_bus(bus: Bus, hle: bool) -> Self {
+        let mut cpu = Cpu::new();
         if hle {
             cpu.hle_bios = true;
             cpu.apply_post_bios_state();
@@ -217,7 +235,7 @@ impl Gba {
     /// 240x160 のフレームバッファ（デフォルトは RGB555、`rgb565-output` 有効時は RGB565）。
     #[cfg(not(feature = "scanline-only"))]
     pub fn framebuffer(&self) -> &[u16] {
-        &self.bus.ppu.framebuffer
+        &self.bus.ppu.framebuffer[..]
     }
 
     /// 押下中キーのビットマスク (bit0:A 1:B 2:Select 3:Start 4:→ 5:← 6:↑ 7:↓ 8:R 9:L)

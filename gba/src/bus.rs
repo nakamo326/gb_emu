@@ -12,25 +12,77 @@
 //! | 0x08000000-0x0DFFFFFF | ROM (最大 32MB) |
 //! | 0x0E000000- | SRAM 64KB (8bit バス) |
 
+#[cfg(feature = "alloc")]
 use alloc::boxed::Box;
+#[cfg(feature = "alloc")]
 use alloc::vec;
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 use crate::dma::Dma;
+#[cfg(not(feature = "alloc"))]
+use crate::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
+#[cfg(all(not(feature = "alloc"), not(feature = "scanline-only")))]
+use crate::ppu::{HEIGHT, WIDTH};
 use crate::ppu::Ppu;
 use crate::timer::Timers;
 
 pub const BIOS_SIZE: usize = 0x4000;
-const EWRAM_SIZE: usize = 0x4_0000;
-const IWRAM_SIZE: usize = 0x8000;
-const SRAM_SIZE: usize = 0x1_0000;
+pub const EWRAM_SIZE: usize = 0x4_0000;
+pub const IWRAM_SIZE: usize = 0x8000;
+pub const SRAM_SIZE: usize = 0x1_0000;
+
+#[cfg(feature = "alloc")]
+type RamBuf<const N: usize> = Box<[u8; N]>;
+#[cfg(not(feature = "alloc"))]
+type RamBuf<const N: usize> = &'static mut [u8; N];
+
+#[cfg(feature = "alloc")]
+type SramBuf = Box<[u8]>;
+#[cfg(not(feature = "alloc"))]
+type SramBuf = &'static mut [u8; SRAM_SIZE];
+
+#[cfg(feature = "alloc")]
+type RomBuf = Vec<u8>;
+#[cfg(not(feature = "alloc"))]
+type RomBuf = &'static [u8];
+
+#[cfg(feature = "alloc")]
+type BiosBuf = Vec<u8>;
+#[cfg(not(feature = "alloc"))]
+type BiosBuf = &'static [u8];
+
+/// ヒープ割当なし (`--no-default-features`) で GBA を起動するための外部メモリバッファ群。
+///
+/// Teensy 4.1 等のマルチ階層 SRAM を想定し、領域ごとに異なるリンカセクションへ配置できる:
+/// - **DTCM (ゼロウェイト, 計 130 KB)**: `iwram` (32KB) + `vram` (96KB) + `palette` (1KB) + `oam` (1KB)
+/// - **OCRAM2 (`.dmamem`, 計 320 KB)**: `ewram` (256KB) + `sram` (64KB)
+/// - **PSRAM / Flash (`&'static [u8]`)**: `rom` (最大 32MB)
+#[cfg(not(feature = "alloc"))]
+pub struct GbaMemory {
+    /// 内蔵 32KB Work RAM（DTCM 配置推奨）
+    pub iwram: &'static mut [u8; IWRAM_SIZE],
+    /// 96KB Video RAM（DTCM 配置推奨）
+    pub vram: &'static mut [u8; VRAM_SIZE],
+    /// 1KB パレット RAM（DTCM 配置推奨）
+    pub palette: &'static mut [u8; PALETTE_SIZE],
+    /// 1KB OAM（DTCM 配置推奨）
+    pub oam: &'static mut [u8; OAM_SIZE],
+    /// 256KB External Work RAM（OCRAM2 配置推奨）
+    pub ewram: &'static mut [u8; EWRAM_SIZE],
+    /// 64KB セーブ SRAM（OCRAM2 配置推奨、初期値 0xFF 推奨）
+    pub sram: &'static mut [u8; SRAM_SIZE],
+    /// 240x160 フレームバッファ（`scanline-only` 無効時のみ必要、76.8KB）
+    #[cfg(not(feature = "scanline-only"))]
+    pub framebuffer: &'static mut [u16; WIDTH * HEIGHT],
+}
 
 pub struct Bus {
-    pub bios: Option<Vec<u8>>,
-    ewram: Box<[u8; EWRAM_SIZE]>,
-    iwram: Box<[u8; IWRAM_SIZE]>,
-    pub rom: Vec<u8>,
-    pub sram: Box<[u8]>,
+    pub bios: Option<BiosBuf>,
+    ewram: RamBuf<EWRAM_SIZE>,
+    iwram: RamBuf<IWRAM_SIZE>,
+    pub rom: RomBuf,
+    pub sram: SramBuf,
     /// SRAM に書き込みがあった（ホストのセーブファイル永続化判定用）
     pub sram_dirty: bool,
 
@@ -83,15 +135,47 @@ fn write_le32(mem: &mut [u8], off: usize, val: u32) {
 }
 
 impl Bus {
+    #[cfg(feature = "alloc")]
     pub fn new(rom: Vec<u8>, bios: Option<Vec<u8>>) -> Self {
+        Self::from_parts(
+            rom,
+            bios,
+            vec![0u8; EWRAM_SIZE].into_boxed_slice().try_into().unwrap(),
+            vec![0u8; IWRAM_SIZE].into_boxed_slice().try_into().unwrap(),
+            vec![0xFFu8; SRAM_SIZE].into_boxed_slice(),
+            Ppu::new(),
+        )
+    }
+
+    /// ヒープ割当なしで外部配置バッファからメモリバスを初期化する。
+    #[cfg(not(feature = "alloc"))]
+    pub fn new_static(rom: &'static [u8], bios: Option<&'static [u8]>, mem: GbaMemory) -> Self {
+        let ppu = Ppu::new_static(
+            mem.vram,
+            mem.palette,
+            mem.oam,
+            #[cfg(not(feature = "scanline-only"))]
+            mem.framebuffer,
+        );
+        Self::from_parts(rom, bios, mem.ewram, mem.iwram, mem.sram, ppu)
+    }
+
+    fn from_parts(
+        rom: RomBuf,
+        bios: Option<BiosBuf>,
+        ewram: RamBuf<EWRAM_SIZE>,
+        iwram: RamBuf<IWRAM_SIZE>,
+        sram: SramBuf,
+        ppu: Ppu,
+    ) -> Self {
         Self {
             bios,
-            ewram: vec![0u8; EWRAM_SIZE].into_boxed_slice().try_into().unwrap(),
-            iwram: vec![0u8; IWRAM_SIZE].into_boxed_slice().try_into().unwrap(),
+            ewram,
+            iwram,
             rom,
-            sram: vec![0xFF; SRAM_SIZE].into_boxed_slice(),
+            sram,
             sram_dirty: false,
-            ppu: Ppu::new(),
+            ppu,
             dma: Dma::new(),
             timers: Timers::new(),
             keys: 0,
@@ -283,10 +367,10 @@ impl Bus {
                 }
             }
             0x4 => self.io_read16(addr),
-            0x5 => read_le16(&self.ppu.palette, addr as usize & 0x3FE),
-            0x6 => read_le16(&self.ppu.vram, vram_index(addr)),
-            0x7 => read_le16(&self.ppu.oam, addr as usize & 0x3FE),
-            0xE | 0xF => read_le16(&self.sram, addr as usize & (SRAM_SIZE - 2)),
+            0x5 => read_le16(&*self.ppu.palette, addr as usize & 0x3FE),
+            0x6 => read_le16(&*self.ppu.vram, vram_index(addr)),
+            0x7 => read_le16(&*self.ppu.oam, addr as usize & 0x3FE),
+            0xE | 0xF => read_le16(&*self.sram, addr as usize & (SRAM_SIZE - 2)),
             _ => 0,
         }
     }
@@ -342,10 +426,10 @@ impl Bus {
                 }
             }
             0x4 => self.io_read16(addr) as u32 | (self.io_read16(addr + 2) as u32) << 16,
-            0x5 => read_le32(&self.ppu.palette, addr as usize & 0x3FC),
-            0x6 => read_le32(&self.ppu.vram, vram_index(addr)),
-            0x7 => read_le32(&self.ppu.oam, addr as usize & 0x3FC),
-            0xE | 0xF => read_le32(&self.sram, addr as usize & (SRAM_SIZE - 4)),
+            0x5 => read_le32(&*self.ppu.palette, addr as usize & 0x3FC),
+            0x6 => read_le32(&*self.ppu.vram, vram_index(addr)),
+            0x7 => read_le32(&*self.ppu.oam, addr as usize & 0x3FC),
+            0xE | 0xF => read_le32(&*self.sram, addr as usize & (SRAM_SIZE - 4)),
             _ => 0,
         }
     }
@@ -415,10 +499,10 @@ impl Bus {
         match addr >> 24 {
             0x4 => self.io_write16(addr, val, 0xFFFF),
             0x5 => self.ppu.write_palette16(addr as usize, val),
-            0x6 => write_le16(&mut self.ppu.vram, vram_index(addr), val),
-            0x7 => write_le16(&mut self.ppu.oam, addr as usize & 0x3FE, val),
+            0x6 => write_le16(&mut *self.ppu.vram, vram_index(addr), val),
+            0x7 => write_le16(&mut *self.ppu.oam, addr as usize & 0x3FE, val),
             0xE | 0xF => {
-                write_le16(&mut self.sram, addr as usize & (SRAM_SIZE - 2), val);
+                write_le16(&mut *self.sram, addr as usize & (SRAM_SIZE - 2), val);
                 self.sram_dirty = true;
             }
             _ => {}
@@ -457,10 +541,10 @@ impl Bus {
                 self.io_write16(addr + 2, (val >> 16) as u16, 0xFFFF);
             }
             0x5 => self.ppu.write_palette32(addr as usize, val),
-            0x6 => write_le32(&mut self.ppu.vram, vram_index(addr), val),
-            0x7 => write_le32(&mut self.ppu.oam, addr as usize & 0x3FC, val),
+            0x6 => write_le32(&mut *self.ppu.vram, vram_index(addr), val),
+            0x7 => write_le32(&mut *self.ppu.oam, addr as usize & 0x3FC, val),
             0xE | 0xF => {
-                write_le32(&mut self.sram, addr as usize & (SRAM_SIZE - 4), val);
+                write_le32(&mut *self.sram, addr as usize & (SRAM_SIZE - 4), val);
                 self.sram_dirty = true;
             }
             _ => {}
@@ -638,33 +722,33 @@ impl Bus {
         let dst_reg = dst >> 24;
         let ok = match (src_reg, dst_reg) {
             (0x8..=0xD, 0x2) => copy_slices(
-                &self.rom,
+                &self.rom[..],
                 src as usize & 0x1FF_FFFF,
                 &mut *self.ewram,
                 dst as usize & (EWRAM_SIZE - 1),
                 bytes,
             ),
             (0x8..=0xD, 0x3) => copy_slices(
-                &self.rom,
+                &self.rom[..],
                 src as usize & 0x1FF_FFFF,
                 &mut *self.iwram,
                 dst as usize & (IWRAM_SIZE - 1),
                 bytes,
             ),
             (0x8..=0xD, 0x5) => copy_slices(
-                &self.rom,
+                &self.rom[..],
                 src as usize & 0x1FF_FFFF,
-                &mut self.ppu.palette,
+                &mut *self.ppu.palette,
                 dst as usize & 0x3FF,
                 bytes,
             ),
             (0x8..=0xD, 0x6) => vram_range(dst, bytes).is_some_and(|off| {
-                copy_slices(&self.rom, src as usize & 0x1FF_FFFF, &mut self.ppu.vram, off, bytes)
+                copy_slices(&self.rom[..], src as usize & 0x1FF_FFFF, &mut *self.ppu.vram, off, bytes)
             }),
             (0x8..=0xD, 0x7) => copy_slices(
-                &self.rom,
+                &self.rom[..],
                 src as usize & 0x1FF_FFFF,
-                &mut self.ppu.oam,
+                &mut *self.ppu.oam,
                 dst as usize & 0x3FF,
                 bytes,
             ),
@@ -678,17 +762,17 @@ impl Bus {
             (0x2, 0x5) => copy_slices(
                 &*self.ewram,
                 src as usize & (EWRAM_SIZE - 1),
-                &mut self.ppu.palette,
+                &mut *self.ppu.palette,
                 dst as usize & 0x3FF,
                 bytes,
             ),
             (0x2, 0x6) => vram_range(dst, bytes).is_some_and(|off| {
-                copy_slices(&*self.ewram, src as usize & (EWRAM_SIZE - 1), &mut self.ppu.vram, off, bytes)
+                copy_slices(&*self.ewram, src as usize & (EWRAM_SIZE - 1), &mut *self.ppu.vram, off, bytes)
             }),
             (0x2, 0x7) => copy_slices(
                 &*self.ewram,
                 src as usize & (EWRAM_SIZE - 1),
-                &mut self.ppu.oam,
+                &mut *self.ppu.oam,
                 dst as usize & 0x3FF,
                 bytes,
             ),
@@ -702,17 +786,17 @@ impl Bus {
             (0x3, 0x5) => copy_slices(
                 &*self.iwram,
                 src as usize & (IWRAM_SIZE - 1),
-                &mut self.ppu.palette,
+                &mut *self.ppu.palette,
                 dst as usize & 0x3FF,
                 bytes,
             ),
             (0x3, 0x6) => vram_range(dst, bytes).is_some_and(|off| {
-                copy_slices(&*self.iwram, src as usize & (IWRAM_SIZE - 1), &mut self.ppu.vram, off, bytes)
+                copy_slices(&*self.iwram, src as usize & (IWRAM_SIZE - 1), &mut *self.ppu.vram, off, bytes)
             }),
             (0x3, 0x7) => copy_slices(
                 &*self.iwram,
                 src as usize & (IWRAM_SIZE - 1),
-                &mut self.ppu.oam,
+                &mut *self.ppu.oam,
                 dst as usize & 0x3FF,
                 bytes,
             ),

@@ -4,11 +4,26 @@
 //! HBlank 開始時に現在ラインを一括描画するスキャンライン方式。
 //! 未実装: モザイク、HBlank Interval Free、サイクル単位のフェッチタイミング。
 
+#[cfg(feature = "alloc")]
 use alloc::boxed::Box;
+#[cfg(feature = "alloc")]
 use alloc::vec;
 
 pub const WIDTH: usize = 240;
 pub const HEIGHT: usize = 160;
+pub const VRAM_SIZE: usize = 0x1_8000;
+pub const PALETTE_SIZE: usize = 0x400;
+pub const OAM_SIZE: usize = 0x400;
+
+#[cfg(feature = "alloc")]
+type RamBuf<const N: usize> = Box<[u8; N]>;
+#[cfg(not(feature = "alloc"))]
+type RamBuf<const N: usize> = &'static mut [u8; N];
+
+#[cfg(all(feature = "alloc", not(feature = "scanline-only")))]
+type FbBuf = Box<[u16]>;
+#[cfg(all(not(feature = "alloc"), not(feature = "scanline-only")))]
+type FbBuf = &'static mut [u16; WIDTH * HEIGHT];
 
 const CYCLES_PER_LINE: u32 = 1232;
 /// GBATEK: H-Blank フラグはサイクル 1006 で立つ
@@ -55,16 +70,16 @@ pub struct PpuEvents {
 }
 
 pub struct Ppu {
-    pub vram: Box<[u8]>,
-    pub palette: Box<[u8]>,
+    pub vram: RamBuf<VRAM_SIZE>,
+    pub palette: RamBuf<PALETTE_SIZE>,
     /// パレット RAM の 16bit ミラーキャッシュ（RGB555, & 0x7FFF 済み）。描画時の 2 バイト結合を排除する
     pal_u16: [u16; 512],
     /// `rgb565-output` 有効時の事前変換済み RGB565 パレットキャッシュ（ファストパス 0 コスト描画用）
     #[cfg(feature = "rgb565-output")]
     pal_out: [u16; 512],
-    pub oam: Box<[u8]>,
+    pub oam: RamBuf<OAM_SIZE>,
     #[cfg(not(feature = "scanline-only"))]
-    pub framebuffer: Box<[u16]>,
+    pub framebuffer: FbBuf,
 
     dispcnt: u16,
     dispstat: u16,
@@ -97,16 +112,51 @@ pub struct Ppu {
 }
 
 impl Ppu {
+    #[cfg(feature = "alloc")]
     pub fn new() -> Self {
+        Self::from_buffers(
+            vec![0; VRAM_SIZE].into_boxed_slice().try_into().unwrap(),
+            vec![0; PALETTE_SIZE].into_boxed_slice().try_into().unwrap(),
+            vec![0; OAM_SIZE].into_boxed_slice().try_into().unwrap(),
+            #[cfg(not(feature = "scanline-only"))]
+            vec![0; WIDTH * HEIGHT].into_boxed_slice(),
+        )
+    }
+
+    /// ヒープ割当なしで外部配置バッファ（DTCM 推奨）から PPU を初期化する。
+    #[cfg(not(feature = "alloc"))]
+    pub fn new_static(
+        vram: &'static mut [u8; VRAM_SIZE],
+        palette: &'static mut [u8; PALETTE_SIZE],
+        oam: &'static mut [u8; OAM_SIZE],
+        #[cfg(not(feature = "scanline-only"))] framebuffer: &'static mut [u16; WIDTH * HEIGHT],
+    ) -> Self {
+        let mut ppu = Self::from_buffers(
+            vram,
+            palette,
+            oam,
+            #[cfg(not(feature = "scanline-only"))]
+            framebuffer,
+        );
+        ppu.sync_palette_cache();
+        ppu
+    }
+
+    fn from_buffers(
+        vram: RamBuf<VRAM_SIZE>,
+        palette: RamBuf<PALETTE_SIZE>,
+        oam: RamBuf<OAM_SIZE>,
+        #[cfg(not(feature = "scanline-only"))] framebuffer: FbBuf,
+    ) -> Self {
         Self {
-            vram: vec![0; 0x1_8000].into_boxed_slice(),
-            palette: vec![0; 0x400].into_boxed_slice(),
+            vram,
+            palette,
             pal_u16: [0; 512],
             #[cfg(feature = "rgb565-output")]
             pal_out: [0; 512],
-            oam: vec![0; 0x400].into_boxed_slice(),
+            oam,
             #[cfg(not(feature = "scanline-only"))]
-            framebuffer: vec![0; WIDTH * HEIGHT].into_boxed_slice(),
+            framebuffer,
             dispcnt: 0x80, // 起動直後は forced blank
             dispstat: 0,
             vcount: 0,
@@ -356,8 +406,8 @@ impl Ppu {
         let pal_painter = &self.pal_u16;
 
         let view = PpuRenderView {
-            vram: &self.vram,
-            oam: &self.oam,
+            vram: &self.vram[..],
+            oam: &self.oam[..],
             pal_u16: &self.pal_u16,
             pal_painter,
             dispcnt: self.dispcnt,
@@ -391,8 +441,8 @@ impl Ppu {
         let pal_painter = &self.pal_u16;
 
         let view = PpuRenderView {
-            vram: &self.vram,
-            oam: &self.oam,
+            vram: &self.vram[..],
+            oam: &self.oam[..],
             pal_u16: &self.pal_u16,
             pal_painter,
             dispcnt: self.dispcnt,
