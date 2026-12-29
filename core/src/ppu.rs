@@ -417,6 +417,15 @@ impl Ppu {
         }
     }
 
+    /// HDMA の転送先となる、選択中バンクの 16 バイト。
+    /// Mode 3 中と VRAM 末尾を超えた `offset` は書き込みが無視されるため `None`。
+    pub fn vram_block_mut(&mut self, offset: u16) -> Option<&mut [u8; 16]> {
+        if self.mode == Mode::Drawing {
+            return None;
+        }
+        self.vram[(self.vbk & 1) as usize].get_mut(offset as usize..)?.first_chunk_mut()
+    }
+
     pub fn read(&self, addr: u16) -> u8 {
         match addr {
             0x8000..=0x9FFF => self.read_vram(addr),

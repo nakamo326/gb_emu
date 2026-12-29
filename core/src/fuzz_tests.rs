@@ -283,3 +283,57 @@ fn apu_advance_matches_emulate_cycle_on_random_writes() {
         }
     }
 }
+
+/// HDMA のブロック一括転送が、1 バイトずつの読み出し・書き込みと一致すること。
+/// `step()` と `run_frame()` は同じ転送処理を共有するため、両者の突き合わせでは誤りを検出できない。
+#[test]
+fn hdma_block_copy_matches_bytewise_transfer() {
+    let mut rng = Rng(0xD1A5);
+    let rom: Vec<u8> = (0..ROM_BANKS * 0x4000).map(|_| rng.byte()).collect();
+    for case in 0..4000 {
+        let ram: Vec<u8> = (0..0x2000).map(|_| rng.byte()).collect();
+        let cart = |bank| BankedCart { rom: rom.clone(), ram: ram.clone(), bank };
+        let bank = 1 + rng.below(3) as usize;
+        let mut expected = Mmu::new(Bootrom::disabled(), cart(bank));
+        let mut actual = Mmu::new(Bootrom::disabled(), cart(bank));
+
+        let lcd_cycles = rng.below(114); // LCD OFF / Mode 2 / Mode 3 / Mode 0 のいずれかで転送する
+        let (vbk, svbk) = (rng.byte(), rng.byte());
+        // 転送元は全アドレス空間、転送先は VRAM 末尾を超える場合も含む
+        let (src, dst) = (rng.next() as u16 & 0xFFF0, rng.next() as u16 & 0x1FF0);
+        let blocks = 1 + if rng.below(4) == 0 { rng.below(128) } else { rng.below(8) } as u16;
+        let seed = rng.next() as u64 | 1;
+        for m in [&mut expected, &mut actual] {
+            m.set_cgb_mode(true);
+            let mut fill = Rng(seed);
+            for v in 0..8 {
+                m.write(0xFF70, v);
+                m.write(0xFF4F, v);
+                for _ in 0..64 {
+                    m.write(0x8000 + fill.below(0x2000) as u16, fill.byte());
+                    m.write(0xC000 + fill.below(0x2000) as u16, fill.byte());
+                }
+            }
+            m.write(0xFF4F, vbk);
+            m.write(0xFF70, svbk);
+            if lcd_cycles > 0 {
+                m.write(0xFF40, 0x80);
+                (0..lcd_cycles).for_each(|_| _ = m.ppu.emulate_cycle());
+            }
+        }
+
+        for i in 0..blocks * 16 {
+            let byte = expected.read(src.wrapping_add(i));
+            expected.ppu.write(0x8000 | (dst + i), byte);
+        }
+        for (reg, val) in [(0xFF51, src >> 8), (0xFF52, src), (0xFF53, dst >> 8), (0xFF54, dst)] {
+            actual.write(reg, val as u8);
+        }
+        actual.write(0xFF55, blocks as u8 - 1);
+
+        assert!(
+            expected.ppu.memory_snapshot() == actual.ppu.memory_snapshot(),
+            "case={case} src={src:#06x} dst={dst:#06x} blocks={blocks} lcd={lcd_cycles}"
+        );
+    }
+}

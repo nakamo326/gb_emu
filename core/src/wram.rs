@@ -101,6 +101,14 @@ impl WRam {
         self.write(addr, val as u8);
     }
 
+    /// 16 バイト境界の `addr` (`0xC000..=0xFDFF`) から始まる 16 バイト（HDMA の 1 ブロック）。
+    #[inline(always)]
+    pub fn block(&self, addr: u16) -> &[u8; 16] {
+        let base = if (addr & 0x1000) == 0 { 0 } else { self.bank1_offset };
+        let off = (base | (addr as usize & 0x0FF0)) & 0x7FF0;
+        self.data[off..off + 16].try_into().unwrap()
+    }
+
     /// 256 バイト境界 (`addr & 0xFF == 0`) から 160 バイト分の OAM DMA ソーススライスを返す。
     #[inline(always)]
     pub fn oam_dma_slice(&self, src_base: u16) -> &[u8] {

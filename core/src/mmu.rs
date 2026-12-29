@@ -234,18 +234,34 @@ impl<C: CartridgeBus> Mmu<C> {
         self.cart.cancel_prefetch();
     }
 
+    /// HDMA の 1 ブロック (16 バイト) を VRAM オフセット `dst` へ転送する。`src` / `dst` は 16 バイト境界。
+    fn copy_hdma_block(&mut self, src: u16, dst: u16) {
+        let Some(vram) = self.ppu.vram_block_mut(dst) else {
+            return;
+        };
+        match src {
+            0x0100..=0x7FFF => {
+                for (i, byte) in vram.iter_mut().enumerate() {
+                    *byte = self.cart.read_rom(src + i as u16);
+                }
+            }
+            0xC000..=0xFDFF => *vram = *self.wram.block(src),
+            _ => {
+                let block: [u8; 16] = core::array::from_fn(|i| self.read(src + i as u16));
+                if let Some(vram) = self.ppu.vram_block_mut(dst) {
+                    *vram = block;
+                }
+            }
+        }
+    }
+
     /// HBlank タイミングで 16 バイトブロックを VRAM に転送する（HBlank DMA）。
     /// PPU の hblank_trigger が立っているタイミングで GameBoy::step から呼ぶ。
     pub fn step_hblank_dma(&mut self) {
         if !self.hdma_hblank_mode || self.hdma_remaining == 0 {
             return;
         }
-        let src = self.hdma_src;
-        let dst = 0x8000 | self.hdma_dst;
-        for i in 0..16u16 {
-            let byte = self.read(src + i);
-            self.ppu.write(dst + i, byte);
-        }
+        self.copy_hdma_block(self.hdma_src, self.hdma_dst);
         self.hdma_src = self.hdma_src.wrapping_add(16);
         self.hdma_dst = (self.hdma_dst.wrapping_add(16)) & 0x1FF0;
         self.hdma_remaining -= 1;
@@ -484,12 +500,10 @@ impl<C: CartridgeBus> Mmu<C> {
                         // 汎用 DMA: 全ブロックを即時転送
                         let blocks = (val & 0x7F) as u16 + 1;
                         for b in 0..blocks {
-                            let src = self.hdma_src.wrapping_add(b * 16);
-                            let dst = 0x8000 | (self.hdma_dst + b * 16);
-                            for i in 0..16u16 {
-                                let byte = self.read(src + i);
-                                self.ppu.write(dst + i, byte);
-                            }
+                            self.copy_hdma_block(
+                                self.hdma_src.wrapping_add(b * 16),
+                                self.hdma_dst + b * 16,
+                            );
                         }
                         self.hdma_src = self.hdma_src.wrapping_add(blocks * 16);
                         self.hdma_dst = (self.hdma_dst.wrapping_add(blocks * 16)) & 0x1FF0;
