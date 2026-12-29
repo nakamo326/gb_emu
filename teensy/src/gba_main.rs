@@ -1,0 +1,222 @@
+//! Teensy 4.1 (i.MX RT1062, Cortex-M7 @ 600 MHz) 向け GBA エミュレータランナー (`gba-teensy`)。
+//!
+//! ビルド: `cd teensy && make GBA_ROM=/path/to/game.gba gba-build`
+//! 書き込み: `cd teensy && make GBA_ROM=/path/to/game.gba gba-flash`
+//!
+//! ## メモリ配置 (Teensy 4.1 FlexRAM / OCRAM2 / Flash)
+//! - **ITCM (128 KB)**: `.text`（`gba-core` + HAL/DMA ドライバ）
+//! - **DTCM (384 KB, ゼロウェイト)**:
+//!   `IWRAM` (32 KB) + `VRAM` (96 KB) + `PALETTE` (1 KB) + `OAM` (1 KB) + `LINE_BUF` (960 B) + `Gba` (2.7 KB) + スタック (160 KB)
+//! - **OCRAM2 (512 KB, `.uninit`)**:
+//!   `EWRAM` (256 KB) + `SRAM` (64 KB)
+//! - **Flash XIP (7.9 MB)**:
+//!   埋め込み ROM (`include_bytes!`, 最大 ~7 MB; 8〜16 MB 級 ROM は将来の PSRAM + SD ロードで拡張予定)
+#![no_std]
+#![no_main]
+
+mod display {
+    #[allow(dead_code)]
+    pub mod panel;
+}
+mod gba_display;
+mod input;
+
+use core::mem::MaybeUninit;
+use core::ptr::addr_of_mut;
+
+use teensy4_bsp as bsp;
+use teensy4_panic as _;
+
+use bsp::board;
+#[allow(unused_imports)]
+use bsp::interrupt;
+
+use gb_core::input::InputSource;
+use gba_core::bus::{EWRAM_SIZE, GbaMemory, IWRAM_SIZE, SRAM_SIZE};
+use gba_core::gba::Gba;
+use gba_core::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
+
+use display::panel::St7789;
+use gba_display::GbaDmaDisplay;
+use input::GpioInput;
+
+// --- USB シリアルログ ---
+struct UsbPollerCell(core::cell::UnsafeCell<Option<imxrt_log::Poller>>);
+unsafe impl Sync for UsbPollerCell {}
+static USB_POLLER: UsbPollerCell = UsbPollerCell(core::cell::UnsafeCell::new(None));
+
+#[bsp::rt::interrupt]
+fn USB_OTG1() {
+    unsafe {
+        if let Some(poller) = (*USB_POLLER.0.get()).as_mut() {
+            poller.poll();
+        }
+    }
+}
+
+// --- GBA 静的メモリ領域 ---
+// DTCM (ゼロウェイト, 計 130 KB): 最頻出の IWRAM・VRAM・Palette・OAM
+static mut GBA_IWRAM: [u8; IWRAM_SIZE] = [0; IWRAM_SIZE];
+static mut GBA_VRAM: [u8; VRAM_SIZE] = [0; VRAM_SIZE];
+static mut GBA_PALETTE: [u8; PALETTE_SIZE] = [0; PALETTE_SIZE];
+static mut GBA_OAM: [u8; OAM_SIZE] = [0; OAM_SIZE];
+
+// OCRAM2 (.uninit セクション, 計 320 KB): 容量の大きい EWRAM・SRAM
+#[unsafe(link_section = ".uninit")]
+static mut GBA_EWRAM: MaybeUninit<[u8; EWRAM_SIZE]> = MaybeUninit::uninit();
+#[unsafe(link_section = ".uninit")]
+static mut GBA_SRAM: MaybeUninit<[u8; SRAM_SIZE]> = MaybeUninit::uninit();
+
+// 埋め込み GBA ROM (Flash XIP, 最大 ~7 MB)
+static ROM: &[u8] = include_bytes!(env!("GBA_ROM_PATH"));
+
+#[bsp::rt::entry]
+fn main() -> ! {
+    let board::Resources {
+        usb,
+        mut gpt1,
+        lpspi4,
+        flexpwm1,
+        mut gpio1,
+        mut gpio2,
+        mut gpio3,
+        mut gpio4,
+        mut dma,
+        pins,
+        ..
+    } = board::t41(board::instances());
+
+    let mut cp = cortex_m::Peripherals::take().unwrap();
+
+    // L1 I/D キャッシュ有効化（Flash XIP の ROM フェッチおよび OCRAM2 EWRAM アクセスを高速化）。
+    // DMA ソース (LINE_BUF) は非キャッシュの DTCM にあるためコヒーレンシ問題は起きない。
+    cp.SCB.enable_icache();
+    cp.SCB.enable_dcache(&mut cp.CPUID);
+    cp.DCB.enable_trace();
+    cp.DWT.enable_cycle_counter();
+
+    // GPT1: 1 MHz (1 µs/tick) ウォールクロックタイマー
+    gpt1.disable();
+    gpt1.set_clock_source(bsp::hal::gpt::ClockSource::PeripheralClock);
+    gpt1.set_divider(1);
+    gpt1.set_mode(bsp::hal::gpt::Mode::FreeRunning);
+    gpt1.set_wait_mode_enable(true);
+    gpt1.enable();
+
+    // USB シリアルログ
+    let poller = imxrt_log::log::usbd(usb, imxrt_log::Interrupts::Enabled).unwrap();
+    unsafe {
+        *USB_POLLER.0.get() = Some(poller);
+        cortex_m::peripheral::NVIC::unmask(bsp::interrupt::USB_OTG1);
+    }
+
+    // ST7789 ディスプレイ (LPSPI4, CS=GND 固定, MODE 3)
+    // 240×160×16bit = 614.4 kbit を 60 fps (16.74 ms) 内に収めるため SCKDIV=1 (44 MHz, 転送 14.0 ms) を設定。
+    // ブレッドボード配線等で不安定な場合は SCKDIV=2 (33 MHz, 転送 18.6 ms) へ下げること。
+    let mut spi = bsp::hal::lpspi::Lpspi::without_pins(lpspi4);
+    spi.disabled(|spi| spi.set_clock_hz(board::LPSPI_FREQUENCY, 24_000_000));
+    spi.set_mode(bsp::hal::lpspi::MODE_3);
+    unsafe {
+        const LPSPI4_BASE: u32 = 0x403A_0000;
+        let cr = (LPSPI4_BASE + 0x10) as *mut u32;
+        let ccr = (LPSPI4_BASE + 0x40) as *mut u32;
+        let tcr = (LPSPI4_BASE + 0x60) as *mut u32;
+        const SCKDIV: u32 = 1; // 132 / (1 + 2) = 44 MHz (33 MHz に戻すなら 2)
+        const DLY: u32 = 1;
+
+        let men = core::ptr::read_volatile(cr) & 1;
+        core::ptr::write_volatile(cr, core::ptr::read_volatile(cr) & !1);
+        core::ptr::write_volatile(ccr, (DLY << 24) | (DLY << 16) | (DLY << 8) | SCKDIV);
+        core::ptr::write_volatile(cr, core::ptr::read_volatile(cr) | men);
+        core::ptr::write_volatile(tcr, (1 << 31) | (1 << 30) | (1 << 19) | 7);
+    }
+
+    let mut spi_sdo = pins.p11;
+    let mut spi_sck = pins.p13;
+    bsp::hal::iomuxc::lpspi::prepare(&mut spi_sdo);
+    bsp::hal::iomuxc::lpspi::prepare(&mut spi_sck);
+
+    // バックライト PWM (P8 = 100% 点灯)
+    let (mut pwm1, (_, _, _, mut sm3)) = flexpwm1;
+    sm3.set_debug_enable(true);
+    sm3.set_wait_enable(true);
+    sm3.set_clock_select(bsp::hal::flexpwm::ClockSelect::Ipg);
+    sm3.set_prescaler(bsp::hal::flexpwm::Prescaler::Prescaler8);
+    sm3.set_pair_operation(bsp::hal::flexpwm::PairOperation::Independent);
+    sm3.set_load_mode(bsp::hal::flexpwm::LoadMode::reload_full());
+    sm3.set_load_frequency(1);
+    sm3.set_initial_count(&pwm1, 0);
+    sm3.set_value(bsp::hal::flexpwm::FULL_RELOAD_VALUE_REGISTER, 1000);
+    let bl_pwm = bsp::hal::flexpwm::Output::new_a(pins.p8);
+    bl_pwm.set_turn_on(&sm3, 0);
+    bl_pwm.set_turn_off(&sm3, 1001);
+    bl_pwm.set_output_enable(&mut pwm1, true);
+    sm3.set_load_ok(&mut pwm1);
+    sm3.set_running(&mut pwm1, true);
+
+    let dc = gpio2.output(pins.p9);
+    let dma_channel = dma[0].take().unwrap();
+    let mut display = GbaDmaDisplay::<St7789, _, _>::new(spi, dc, dma_channel);
+
+    // ボタン入力 (既存 2×4 マトリクス: 十字 + A/B/Select/Start。L/R は将来拡張)
+    let mut input = GpioInput::new(
+        &mut gpio1, &mut gpio2, &mut gpio3, &mut gpio4, pins.p27, pins.p28, pins.p29, pins.p30,
+        pins.p31, pins.p32,
+    );
+
+    // OCRAM2 (.uninit) の EWRAM (0 初期化) / SRAM (0xFF 初期化) を起動時に確定させる
+    let mem = unsafe {
+        let ewram_ptr = (*addr_of_mut!(GBA_EWRAM)).as_mut_ptr();
+        core::ptr::write_bytes(ewram_ptr, 0, 1);
+        let sram_ptr = (*addr_of_mut!(GBA_SRAM)).as_mut_ptr();
+        core::ptr::write_bytes(sram_ptr, 0xFF, 1);
+        GbaMemory {
+            iwram: &mut *addr_of_mut!(GBA_IWRAM),
+            vram: &mut *addr_of_mut!(GBA_VRAM),
+            palette: &mut *addr_of_mut!(GBA_PALETTE),
+            oam: &mut *addr_of_mut!(GBA_OAM),
+            ewram: &mut *ewram_ptr,
+            sram: &mut *sram_ptr,
+        }
+    };
+
+    log::info!(
+        "gba-teensy: ROM {} bytes, Gba struct {} B",
+        ROM.len(),
+        core::mem::size_of::<Gba>()
+    );
+    let mut gba = Gba::new_static(ROM, None, mem);
+
+    // 59.7275 Hz = 280,896 / 16,777,216 s ≈ 16,743 µs/frame
+    const FRAME_US: u32 = 16_743;
+    let mut next_deadline = gpt1.count().wrapping_add(FRAME_US);
+
+    loop {
+        let frame_start = gpt1.count();
+
+        // ボタン入力を GBA KEYINPUT ビットマスクへ変換
+        let st = input.poll();
+        let keys = (st.a as u16)
+            | ((st.b as u16) << 1)
+            | ((st.select as u16) << 2)
+            | ((st.start as u16) << 3)
+            | ((st.right as u16) << 4)
+            | ((st.left as u16) << 5)
+            | ((st.up as u16) << 6)
+            | ((st.down as u16) << 7);
+        gba.set_keys(keys);
+
+        gba.run_frame_with_sink(&mut display);
+
+        let work_us = gpt1.count().wrapping_sub(frame_start);
+        display.finish_frame(work_us, FRAME_US);
+
+        let now = gpt1.count();
+        if (now.wrapping_sub(next_deadline) as i32) >= 0 {
+            next_deadline = now.wrapping_add(FRAME_US);
+        } else {
+            while (gpt1.count().wrapping_sub(next_deadline) as i32) < 0 {}
+            next_deadline = next_deadline.wrapping_add(FRAME_US);
+        }
+    }
+}
