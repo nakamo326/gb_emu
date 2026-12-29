@@ -289,6 +289,7 @@ impl<C: CartridgeBus> Mmu<C> {
         self.key1 = 0x00; // KEY1: 通常速度・切替準備なし
         self.write(0xFF4F, 0x00); // VBK: VRAM バンク 0
         self.write(0xFF70, 0x01); // SVBK: WRAM バンク 1
+        self.ppu.set_boot_position(144, 73);
         // タイマー
         self.timer.set_counter(0x7A8); // DIV = 0x1E。位相は gambatte の div テストに合わせた
         self.write(0xFF05, 0x00);
@@ -325,6 +326,7 @@ impl<C: CartridgeBus> Mmu<C> {
         self.write(0xFF47, 0xFC); // BGP
         self.write(0xFF48, 0xFF); // OBP0
         self.write(0xFF49, 0xFF); // OBP1
+        self.ppu.set_boot_position(0, 15);
         // タイマー
         self.timer.set_counter(0x2AF3); // DIV = 0xAB。位相は mooneye の boot_div に合わせた
         self.write(0xFF05, 0x00); // TIMA

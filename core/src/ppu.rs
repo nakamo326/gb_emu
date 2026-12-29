@@ -782,6 +782,15 @@ impl Ppu {
         }
     }
 
+    /// BootROM が制御を渡した時点の走査位置（VBlank 中）にする。
+    /// `ly` = 0 は 153 行目の後半を表す。`cycle` は次の行までの残り M-cycle 数。
+    pub fn set_boot_position(&mut self, ly: u8, cycle: u8) {
+        self.mode = Mode::VBlank;
+        self.ly = ly;
+        self.cycle = cycle;
+        self.compare_lyc();
+    }
+
     fn write_lcdc(&mut self, val: u8) {
         let toggled = (self.lcdc ^ val) & PPU_ENABLE != 0;
         self.lcdc = val;
