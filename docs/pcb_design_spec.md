@@ -113,7 +113,7 @@
   - `Pin 40, 41 (VDDI)`・`Pin 42 (VCI)` → `3.3V`（`100nF` + `1µF` パスコン直近配置）
   - `Pin 43, 48–50 (GND)` および未使用入力（`Pin 11–32`, `Pin 35`）→ `GND`、`Pin 33 (SDO)`, `Pin 39 (TE)`, `Pin 44–47 (Touch)` → NC
 - **ファームウェア側の小修正予定**:
-  - [teensy/src/display/panel.rs](file:///wsl.localhost/Ubuntu/home/nakamo/workspace/gb_emu/teensy/src/display/panel.rs) の `St7789` を `WIDTH=320, HEIGHT=240`＋横向き `MADCTL`（`0x60` または `0xA0`）に変更（ピンアサイン変更なし）。
+  - [teensy/src/display/panel.rs](../teensy/src/display/panel.rs) の `St7789` を `WIDTH=320, HEIGHT=240`＋横向き `MADCTL`（`0x60` または `0xA0`）に変更（ピンアサイン変更なし）。
 
 ### 3.2 オーディオ（`MAX98357AETE+T`, TQFN-16, `C910544`）
 - `Pin 1 (DIN)` ← Teensy **`P2 (SAI2_TX_DATA)`**
@@ -126,7 +126,7 @@
 - `Pin 9 (OUTP)`, `Pin 10 (OUTN)` → フェライトビーズ（または 0Ω）経由で **JST-PH 2pin スピーカーコネクタ**（8Ω 1W スピーカー接続、太め差動配線）
 
 ### 3.3 実 GB カートリッジ＆レベル変換（`SN74LVC16T245DGGR` ×2, `C148170`）
-- ピン割り当て・プルアップ/プルダウン・パスコンは [real_cart_wiring.md](file:///wsl.localhost/Ubuntu/home/nakamo/workspace/gb_emu/docs/real_cart_wiring.md) に 100% 準拠：
+- ピン割り当て・プルアップ/プルダウン・パスコンは [real_cart_wiring.md](real_cart_wiring.md) に 100% 準拠：
   - `U1`: A0–A15（1DIR=2DIR=3.3V、1/OE=2/OE=GND）
   - `U2`: Bank1 = D0–D7（**1DIR = Teensy `P34 (/RD)` 直結**）、Bank2 = `/RD, /WR, /CS, /RESET`（2DIR=3.3V、未使用 2A5–2A8=GND、2B5–2B8=47kΩ to GND）
   - プルアップ/プルダウン: 制御線 10kΩ ×8、データ/アドレス/未使用 47kΩ ×52（JLCPCB Basic `C25819` 0603 単体、または 4 連抵抗アレイ）
@@ -136,13 +136,13 @@
   - **中段配置（`X=44.0, Y=31.5`）＋ソケット内空洞活用**: `U1/U2`（高さ 1.2mm）を Teensy 4.1 ピンソケット（高さ 5〜8.5mm）内側の空洞（`Y=57.5`）へ格納することで、`J_CART` を基板中段まで下げ、カートリッジのはみ出し量を約 45mm → **約 26mm（約 60% 基板内収納）** まで短縮。スロット上側（`Y=0..21mm`）は部品ゼロの完全フラット構造。
 
 ### 3.4 ボタンマトリクス（2×4 = 8 ボタン）
-- [teensy_button_wiring.md](file:///wsl.localhost/Ubuntu/home/nakamo/workspace/gb_emu/docs/teensy_button_wiring.md) に 100% 準拠（`P27=SEL_DIR, P28=SEL_ACT, P29–P32=IN0–IN3`）。
+- [teensy_button_wiring.md](teensy_button_wiring.md) に 100% 準拠（`P27=SEL_DIR, P28=SEL_ACT, P29–P32=IN0–IN3`）。
 - 表面（Top）に **Alps `SKQG`（5.2×5.2mm 4ピン SMD 低背タクト、KiCad 公式 `SW_SPST_SKQG_WithoutStem`）×8** を手はんだ配置（裏面部品と貫通干渉なし）。
 - 各スイッチ直列のショットキーダイオード ×8（`1N5819WS` `C191023`、アノード=IN 側、カソード=SEL 側）は **裏面（Bottom）に PCBA 実装**。
 
 ---
 
-## 4. 基板物理レイアウト計画（78 × 100 mm）
+## 4. 基板物理レイアウト計画（80 × 100 mm）
 
 ```text
    表面 (Top: 表示 & 操作面)                 裏面 (Bottom: PCBA + 実装面)
