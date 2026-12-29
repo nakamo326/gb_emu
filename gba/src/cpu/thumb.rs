@@ -571,11 +571,16 @@ impl Cpu {
     fn thumb_ldmia(&mut self, bus: &mut Bus, op: u32) {
         let rb = (op >> 8 & 7) as usize;
         let list = op & 0xFF;
-        let n = list.count_ones();
-        if n == 0 {
+        let mut addr = self.regs[rb];
+        if list == 0 {
+            // ARM7TDMI 仕様: 空リストの LDMIA は PC をロードし、rb += 0x40
+            self.regs[15] = bus.read32(addr) & !1;
+            self.branched = true;
+            self.regs[rb] = addr.wrapping_add(0x40);
+            self.extra_cycles += 1;
             return;
         }
-        let mut addr = self.regs[rb];
+        let n = list.count_ones();
         // LDMIA: ライトバックはロード前（rb がリストにあればロード値が勝つ）
         self.regs[rb] = addr.wrapping_add(4 * n);
         let mut m = list;
@@ -591,11 +596,15 @@ impl Cpu {
     fn thumb_stmia(&mut self, bus: &mut Bus, op: u32) {
         let rb = (op >> 8 & 7) as usize;
         let list = op & 0xFF;
-        let n = list.count_ones();
-        if n == 0 {
+        let base = self.regs[rb];
+        if list == 0 {
+            // ARM7TDMI 仕様: 空リストの STMIA は PC+6 (= regs[15]+2) を格納し、rb += 0x40
+            bus.write32(base, self.regs[15].wrapping_add(2));
+            self.regs[rb] = base.wrapping_add(0x40);
+            self.extra_cycles += 1;
             return;
         }
-        let base = self.regs[rb];
+        let n = list.count_ones();
         let mut addr = base;
         let new_base = base.wrapping_add(4 * n);
         let first = list.trailing_zeros() as usize;

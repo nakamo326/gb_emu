@@ -267,11 +267,17 @@ impl Cpu {
                 } else {
                     self.set_nz(r);
                 }
+                if (op >> 12 & 0xF) == 15 {
+                    self.restore_cpsr();
+                }
             }
             ArmOp::CmpImm => {
                 let rn = (op >> 16 & 0xF) as usize;
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.sub_flags(self.regs[rn], op2, true);
+                if (op >> 12 & 0xF) == 15 {
+                    self.restore_cpsr();
+                }
             }
             ArmOp::AddReg => {
                 let rn = (op >> 16 & 0xF) as usize;
@@ -358,11 +364,17 @@ impl Cpu {
                     &mut carry,
                 );
                 self.set_nzc(self.regs[rn] & op2, carry);
+                if (op >> 12 & 0xF) == 15 {
+                    self.restore_cpsr();
+                }
             }
             ArmOp::CmpReg => {
                 let rn = (op >> 16 & 0xF) as usize;
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.sub_flags(self.regs[rn], op2, true);
+                if (op >> 12 & 0xF) == 15 {
+                    self.restore_cpsr();
+                }
             }
             ArmOp::DpGeneric => self.arm_data_processing(op),
             ArmOp::LdrImm => {
@@ -573,6 +585,8 @@ impl Cpu {
                     self.restore_cpsr();
                 }
             }
+        } else if rd == 15 && s {
+            self.restore_cpsr();
         }
     }
 
@@ -768,11 +782,27 @@ impl Cpu {
         let wb = op & 1 << 21 != 0;
         let rn = (op >> 16 & 0xF) as usize;
         let list = op & 0xFFFF;
-        let n = list.count_ones();
-        if n == 0 {
+        let base = self.regs[rn];
+        if list == 0 {
+            // ARM7TDMI 仕様: 空リストの LDM は PC をロードし、wb 時は rn ± 0x40
+            let (addr, new_base) = if up {
+                (if pre { base.wrapping_add(4) } else { base }, base.wrapping_add(0x40))
+            } else {
+                let low = base.wrapping_sub(0x40);
+                (if pre { low } else { low.wrapping_add(4) }, low)
+            };
+            self.regs[15] = bus.read32(addr);
+            self.branched = true;
+            if s {
+                self.restore_cpsr();
+            }
+            if wb {
+                self.regs[rn] = new_base;
+            }
+            self.extra_cycles += 2;
             return;
         }
-        let base = self.regs[rn];
+        let n = list.count_ones();
         let (mut addr, new_base) = if up {
             (if pre { base.wrapping_add(4) } else { base }, base.wrapping_add(4 * n))
         } else {
@@ -819,11 +849,23 @@ impl Cpu {
         let wb = op & 1 << 21 != 0;
         let rn = (op >> 16 & 0xF) as usize;
         let list = op & 0xFFFF;
-        let n = list.count_ones();
-        if n == 0 {
+        let base = self.regs[rn];
+        if list == 0 {
+            // ARM7TDMI 仕様: 空リストの STM は PC+12 (= regs[15]+4) を格納し、wb 時は rn ± 0x40
+            let (addr, new_base) = if up {
+                (if pre { base.wrapping_add(4) } else { base }, base.wrapping_add(0x40))
+            } else {
+                let low = base.wrapping_sub(0x40);
+                (if pre { low } else { low.wrapping_add(4) }, low)
+            };
+            bus.write32(addr, self.regs[15].wrapping_add(4));
+            if wb {
+                self.regs[rn] = new_base;
+            }
+            self.extra_cycles += 2;
             return;
         }
-        let base = self.regs[rn];
+        let n = list.count_ones();
         let (mut addr, new_base) = if up {
             (if pre { base.wrapping_add(4) } else { base }, base.wrapping_add(4 * n))
         } else {
@@ -846,9 +888,9 @@ impl Cpu {
                 m &= m - 1;
                 let v = if r == 15 {
                     self.regs[15].wrapping_add(4) // PC+12
-                } else if r == rn {
-                    // ベースがリスト先頭なら旧値、それ以外は書き戻し後の値が格納される
-                    if r == first { base } else { new_base }
+                } else if r == rn && !s {
+                    // ベースがリスト先頭なら旧値、それ以外は wb ありなら書き戻し後の値が格納される
+                    if r == first || !wb { base } else { new_base }
                 } else if s {
                     self.user_reg(r)
                 } else {

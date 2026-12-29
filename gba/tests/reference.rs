@@ -641,11 +641,18 @@ fn bus_native_width_mirrors_alignment_and_special_writes() {
     let b1 = gba.bus.rom[0x201] as u32;
     assert_eq!(gba.bus.read32(0x0800_0200), b0 | (b1 << 8) | (0x0101 << 16));
 
-    // 6. SRAM 8/16/32bit & dirty フラグ
+    // 6. SRAM 8bit バス (16/32bit 読出は 1 バイト複製、16/32bit 書込は回転した 1 バイトのみ) & dirty フラグ
     assert!(!gba.bus.sram_dirty);
     gba.bus.write32(0x0E00_0010, 0x0102_0304);
     assert!(gba.bus.sram_dirty);
-    assert_eq!(gba.bus.read32(0x0E01_0010), 0x0102_0304);
+    assert_eq!(gba.bus.read8(0x0E01_0010), 0x04);
+    assert_eq!(gba.bus.read8(0x0E01_0011), 0xFF);
+    assert_eq!(gba.bus.read16(0x0E01_0010), 0x0404);
+    assert_eq!(gba.bus.read32(0x0E01_0010), 0x0404_0404);
+    gba.bus.write32(0x0E00_0011, 0x0102_0304);
+    assert_eq!(gba.bus.read8(0x0E00_0011), 0x03);
+    gba.bus.write16(0x0E00_0013, 0xAABB);
+    assert_eq!(gba.bus.read8(0x0E00_0013), 0xAA);
 }
 
 #[test]

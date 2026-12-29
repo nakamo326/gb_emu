@@ -328,14 +328,13 @@ impl Bus {
 
     #[inline]
     pub fn read16(&mut self, addr: u32) -> u16 {
-        let addr = addr & !1;
         match addr >> 24 {
             0x8..=0xD => {
                 let a = addr as usize & 0x1FF_FFFE;
                 if let Some(c) = self.rom.get(a..a + 2) {
                     u16::from_le_bytes([c[0], c[1]])
                 } else {
-                    self.read_rom_oob16(addr)
+                    self.read_rom_oob16(addr & !1)
                 }
             }
             0x3 => {
@@ -356,8 +355,9 @@ impl Bus {
     }
 
     #[cold]
-    fn read16_slow(&mut self, addr: u32) -> u16 {
-        match addr >> 24 {
+    fn read16_slow(&mut self, raw_addr: u32) -> u16 {
+        let addr = raw_addr & !1;
+        match raw_addr >> 24 {
             0x0 => {
                 let a = addr as usize;
                 match &self.bios {
@@ -370,21 +370,24 @@ impl Bus {
             0x5 => read_le16(&*self.ppu.palette, addr as usize & 0x3FE),
             0x6 => read_le16(&*self.ppu.vram, vram_index(addr)),
             0x7 => read_le16(&*self.ppu.oam, addr as usize & 0x3FE),
-            0xE | 0xF => read_le16(&*self.sram, addr as usize & (SRAM_SIZE - 2)),
+            // SRAM は 8bit バス: 1 バイトを読み 2 バイトに複製して返す
+            0xE | 0xF => {
+                let b = self.sram[raw_addr as usize & (SRAM_SIZE - 1)] as u16;
+                b | (b << 8)
+            }
             _ => 0,
         }
     }
 
     #[inline]
     pub fn read32(&mut self, addr: u32) -> u32 {
-        let addr = addr & !3;
         match addr >> 24 {
             0x8..=0xD => {
                 let a = addr as usize & 0x1FF_FFFC;
                 if let Some(c) = self.rom.get(a..a + 4) {
                     u32::from_le_bytes([c[0], c[1], c[2], c[3]])
                 } else {
-                    self.read_rom_oob32(addr)
+                    self.read_rom_oob32(addr & !3)
                 }
             }
             0x3 => {
@@ -415,8 +418,9 @@ impl Bus {
     }
 
     #[cold]
-    fn read32_slow(&mut self, addr: u32) -> u32 {
-        match addr >> 24 {
+    fn read32_slow(&mut self, raw_addr: u32) -> u32 {
+        let addr = raw_addr & !3;
+        match raw_addr >> 24 {
             0x0 => {
                 let a = addr as usize;
                 match &self.bios {
@@ -429,7 +433,8 @@ impl Bus {
             0x5 => read_le32(&*self.ppu.palette, addr as usize & 0x3FC),
             0x6 => read_le32(&*self.ppu.vram, vram_index(addr)),
             0x7 => read_le32(&*self.ppu.oam, addr as usize & 0x3FC),
-            0xE | 0xF => read_le32(&*self.sram, addr as usize & (SRAM_SIZE - 4)),
+            // SRAM は 8bit バス: 1 バイトを読み 4 バイトに複製して返す
+            0xE | 0xF => (self.sram[raw_addr as usize & (SRAM_SIZE - 1)] as u32) * 0x0101_0101,
             _ => 0,
         }
     }
@@ -476,7 +481,6 @@ impl Bus {
 
     #[inline]
     pub fn write16(&mut self, addr: u32, val: u16) {
-        let addr = addr & !1;
         match addr >> 24 {
             0x3 => {
                 let a = addr as usize & (IWRAM_SIZE - 2);
@@ -495,14 +499,16 @@ impl Bus {
     }
 
     #[cold]
-    fn write16_slow(&mut self, addr: u32, val: u16) {
-        match addr >> 24 {
+    fn write16_slow(&mut self, raw_addr: u32, val: u16) {
+        let addr = raw_addr & !1;
+        match raw_addr >> 24 {
             0x4 => self.io_write16(addr, val, 0xFFFF),
             0x5 => self.ppu.write_palette16(addr as usize, val),
             0x6 => write_le16(&mut *self.ppu.vram, vram_index(addr), val),
             0x7 => write_le16(&mut *self.ppu.oam, addr as usize & 0x3FE, val),
+            // SRAM は 8bit バス: raw_addr の下位 1bit で選択した 1 バイトだけを非アラインアドレスへ書く
             0xE | 0xF => {
-                write_le16(&mut *self.sram, addr as usize & (SRAM_SIZE - 2), val);
+                self.sram[raw_addr as usize & (SRAM_SIZE - 1)] = (val >> ((raw_addr & 1) * 8)) as u8;
                 self.sram_dirty = true;
             }
             _ => {}
@@ -511,7 +517,6 @@ impl Bus {
 
     #[inline]
     pub fn write32(&mut self, addr: u32, val: u32) {
-        let addr = addr & !3;
         match addr >> 24 {
             0x3 => {
                 let a = addr as usize & (IWRAM_SIZE - 4);
@@ -534,8 +539,9 @@ impl Bus {
     }
 
     #[cold]
-    fn write32_slow(&mut self, addr: u32, val: u32) {
-        match addr >> 24 {
+    fn write32_slow(&mut self, raw_addr: u32, val: u32) {
+        let addr = raw_addr & !3;
+        match raw_addr >> 24 {
             0x4 => {
                 self.io_write16(addr, val as u16, 0xFFFF);
                 self.io_write16(addr + 2, (val >> 16) as u16, 0xFFFF);
@@ -543,8 +549,9 @@ impl Bus {
             0x5 => self.ppu.write_palette32(addr as usize, val),
             0x6 => write_le32(&mut *self.ppu.vram, vram_index(addr), val),
             0x7 => write_le32(&mut *self.ppu.oam, addr as usize & 0x3FC, val),
+            // SRAM は 8bit バス: raw_addr の下位 2bit で選択した 1 バイトだけを非アラインアドレスへ書く
             0xE | 0xF => {
-                write_le32(&mut *self.sram, addr as usize & (SRAM_SIZE - 4), val);
+                self.sram[raw_addr as usize & (SRAM_SIZE - 1)] = (val >> ((raw_addr & 3) * 8)) as u8;
                 self.sram_dirty = true;
             }
             _ => {}
