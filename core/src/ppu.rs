@@ -913,6 +913,11 @@ impl Ppu {
         (&self.vram, &self.oam)
     }
 
+    #[cfg(all(test, not(feature = "rgb565-output")))]
+    pub(crate) fn fill_screen(&mut self, color: u16) {
+        self.buffer.fill(color);
+    }
+
     /// 現在の LCDC 値。
     pub fn lcdc(&self) -> u8 {
         self.lcdc

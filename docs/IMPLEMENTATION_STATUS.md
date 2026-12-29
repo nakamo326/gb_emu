@@ -19,6 +19,7 @@
 | OAM DMA | ✅ 完了 | 0xFF46 書き込みで 160 バイト転送 |
 | APU（音声） | ✅ 完了 | CH1–4・Frame Sequencer・SDL2 AudioQueue |
 | blargg cpu_instrs | ✅ 全 pass | 全11テスト |
+| dmg-acid2 / cgb-acid2 | ✅ 全画素一致 | `cargo test` で自動比較（`core/src/acid2_tests.rs`） |
 | MBC3 RTC | ❌ 未実装 | ポケモン金銀等の時計機能 |
 | シリアル通信 | ⚠️ 最小限 | テスト ROM 出力のみ・転送タイミング未実装 |
 

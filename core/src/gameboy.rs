@@ -91,6 +91,11 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         }
     }
 
+    #[cfg(all(test, not(feature = "rgb565-output")))]
+    pub(crate) fn mmu_mut(&mut self) -> &mut Mmu<C> {
+        &mut self.mmu
+    }
+
     /// MMU への不変参照（test-harness の出力監視等に使用）。
     pub fn mmu(&self) -> &Mmu<C> {
         &self.mmu
