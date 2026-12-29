@@ -27,8 +27,8 @@ const SRAM_SIZE: usize = 0x1_0000;
 
 pub struct Bus {
     pub bios: Option<Vec<u8>>,
-    ewram: Box<[u8]>,
-    iwram: Box<[u8]>,
+    ewram: Box<[u8; EWRAM_SIZE]>,
+    iwram: Box<[u8; IWRAM_SIZE]>,
     pub rom: Vec<u8>,
     pub sram: Box<[u8]>,
     /// SRAM に書き込みがあった（ホストのセーブファイル永続化判定用）
@@ -52,12 +52,38 @@ pub struct Bus {
     sound_regs: [u8; 0x50],
 }
 
+#[inline(always)]
+fn read_le16(mem: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([mem[off], mem[off + 1]])
+}
+
+#[inline(always)]
+fn read_le32(mem: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([mem[off], mem[off + 1], mem[off + 2], mem[off + 3]])
+}
+
+#[inline(always)]
+fn write_le16(mem: &mut [u8], off: usize, val: u16) {
+    let b = val.to_le_bytes();
+    mem[off] = b[0];
+    mem[off + 1] = b[1];
+}
+
+#[inline(always)]
+fn write_le32(mem: &mut [u8], off: usize, val: u32) {
+    let b = val.to_le_bytes();
+    mem[off] = b[0];
+    mem[off + 1] = b[1];
+    mem[off + 2] = b[2];
+    mem[off + 3] = b[3];
+}
+
 impl Bus {
     pub fn new(rom: Vec<u8>, bios: Option<Vec<u8>>) -> Self {
         Self {
             bios,
-            ewram: vec![0; EWRAM_SIZE].into_boxed_slice(),
-            iwram: vec![0; IWRAM_SIZE].into_boxed_slice(),
+            ewram: vec![0u8; EWRAM_SIZE].into_boxed_slice().try_into().unwrap(),
+            iwram: vec![0u8; IWRAM_SIZE].into_boxed_slice().try_into().unwrap(),
             rom,
             sram: vec![0xFF; SRAM_SIZE].into_boxed_slice(),
             sram_dirty: false,
@@ -78,11 +104,11 @@ impl Bus {
 
     /// HLE BIOS の RegisterRamReset 用アクセサ
     pub(crate) fn ewram_mut(&mut self) -> &mut [u8] {
-        &mut self.ewram
+        &mut *self.ewram
     }
 
     pub(crate) fn iwram_mut(&mut self) -> &mut [u8] {
-        &mut self.iwram
+        &mut *self.iwram
     }
 
     /// キー状態を更新し、KEYCNT の条件を満たせば割り込みを要求する。
@@ -101,17 +127,39 @@ impl Bus {
         }
     }
 
+    #[inline]
     pub fn read8(&mut self, addr: u32) -> u8 {
+        match addr >> 24 {
+            0x8..=0xD => {
+                let a = addr as usize & 0x1FF_FFFF;
+                if a < self.rom.len() {
+                    self.rom[a]
+                } else {
+                    self.read_rom_oob8(addr)
+                }
+            }
+            0x3 => self.iwram[addr as usize & (IWRAM_SIZE - 1)],
+            0x2 => self.ewram[addr as usize & (EWRAM_SIZE - 1)],
+            _ => self.read8_slow(addr),
+        }
+    }
+
+    #[cold]
+    fn read_rom_oob8(&self, addr: u32) -> u8 {
+        // ROM 範囲外はオープンバス: アドレスの半語値が読める
+        ((addr >> 1) >> ((addr & 1) * 8)) as u8
+    }
+
+    #[cold]
+    fn read8_slow(&mut self, addr: u32) -> u8 {
         match addr >> 24 {
             0x0 => {
                 let a = addr as usize;
                 match &self.bios {
-                    Some(b) if a < BIOS_SIZE => b[a],
+                    Some(b) if a < BIOS_SIZE && a < b.len() => b[a],
                     _ => 0,
                 }
             }
-            0x2 => self.ewram[addr as usize & (EWRAM_SIZE - 1)],
-            0x3 => self.iwram[addr as usize & (IWRAM_SIZE - 1)],
             0x4 => {
                 let half = self.io_read16(addr & !1);
                 (half >> ((addr & 1) * 8)) as u8
@@ -119,37 +167,131 @@ impl Bus {
             0x5 => self.ppu.palette[addr as usize & 0x3FF],
             0x6 => self.ppu.vram[vram_index(addr)],
             0x7 => self.ppu.oam[addr as usize & 0x3FF],
-            0x8..=0xD => {
-                let a = addr as usize & 0x1FF_FFFF;
-                if a < self.rom.len() {
-                    self.rom[a]
-                } else {
-                    // ROM 範囲外はオープンバス: アドレスの半語値が読める
-                    ((addr >> 1) >> ((addr & 1) * 8)) as u8
-                }
-            }
             0xE | 0xF => self.sram[addr as usize & (SRAM_SIZE - 1)],
             _ => 0,
         }
     }
 
+    #[inline]
     pub fn read16(&mut self, addr: u32) -> u16 {
         let addr = addr & !1;
-        if addr >> 24 == 0x4 {
-            return self.io_read16(addr);
+        match addr >> 24 {
+            0x8..=0xD => {
+                let a = addr as usize & 0x1FF_FFFE;
+                if let Some(c) = self.rom.get(a..a + 2) {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    self.read_rom_oob16(addr)
+                }
+            }
+            0x3 => {
+                let a = addr as usize & (IWRAM_SIZE - 2);
+                u16::from_le_bytes([self.iwram[a], self.iwram[a + 1]])
+            }
+            0x2 => {
+                let a = addr as usize & (EWRAM_SIZE - 2);
+                u16::from_le_bytes([self.ewram[a], self.ewram[a + 1]])
+            }
+            _ => self.read16_slow(addr),
         }
+    }
+
+    #[cold]
+    fn read_rom_oob16(&mut self, addr: u32) -> u16 {
         self.read8(addr) as u16 | (self.read8(addr + 1) as u16) << 8
     }
 
+    #[cold]
+    fn read16_slow(&mut self, addr: u32) -> u16 {
+        match addr >> 24 {
+            0x0 => {
+                let a = addr as usize;
+                match &self.bios {
+                    Some(b) if a + 2 <= BIOS_SIZE && a + 2 <= b.len() => read_le16(b, a),
+                    Some(_) => self.read8(addr) as u16 | (self.read8(addr + 1) as u16) << 8,
+                    None => 0,
+                }
+            }
+            0x4 => self.io_read16(addr),
+            0x5 => read_le16(&self.ppu.palette, addr as usize & 0x3FE),
+            0x6 => read_le16(&self.ppu.vram, vram_index(addr)),
+            0x7 => read_le16(&self.ppu.oam, addr as usize & 0x3FE),
+            0xE | 0xF => read_le16(&self.sram, addr as usize & (SRAM_SIZE - 2)),
+            _ => 0,
+        }
+    }
+
+    #[inline]
     pub fn read32(&mut self, addr: u32) -> u32 {
         let addr = addr & !3;
+        match addr >> 24 {
+            0x8..=0xD => {
+                let a = addr as usize & 0x1FF_FFFC;
+                if let Some(c) = self.rom.get(a..a + 4) {
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                } else {
+                    self.read_rom_oob32(addr)
+                }
+            }
+            0x3 => {
+                let a = addr as usize & (IWRAM_SIZE - 4);
+                u32::from_le_bytes([
+                    self.iwram[a],
+                    self.iwram[a + 1],
+                    self.iwram[a + 2],
+                    self.iwram[a + 3],
+                ])
+            }
+            0x2 => {
+                let a = addr as usize & (EWRAM_SIZE - 4);
+                u32::from_le_bytes([
+                    self.ewram[a],
+                    self.ewram[a + 1],
+                    self.ewram[a + 2],
+                    self.ewram[a + 3],
+                ])
+            }
+            _ => self.read32_slow(addr),
+        }
+    }
+
+    #[cold]
+    fn read_rom_oob32(&mut self, addr: u32) -> u32 {
         self.read16(addr) as u32 | (self.read16(addr + 2) as u32) << 16
     }
 
+    #[cold]
+    fn read32_slow(&mut self, addr: u32) -> u32 {
+        match addr >> 24 {
+            0x0 => {
+                let a = addr as usize;
+                match &self.bios {
+                    Some(b) if a + 4 <= BIOS_SIZE && a + 4 <= b.len() => read_le32(b, a),
+                    Some(_) => self.read16(addr) as u32 | (self.read16(addr + 2) as u32) << 16,
+                    None => 0,
+                }
+            }
+            0x4 => self.io_read16(addr) as u32 | (self.io_read16(addr + 2) as u32) << 16,
+            0x5 => read_le32(&self.ppu.palette, addr as usize & 0x3FC),
+            0x6 => read_le32(&self.ppu.vram, vram_index(addr)),
+            0x7 => read_le32(&self.ppu.oam, addr as usize & 0x3FC),
+            0xE | 0xF => read_le32(&self.sram, addr as usize & (SRAM_SIZE - 4)),
+            _ => 0,
+        }
+    }
+
+    #[inline]
     pub fn write8(&mut self, addr: u32, val: u8) {
         match addr >> 24 {
-            0x2 => self.ewram[addr as usize & (EWRAM_SIZE - 1)] = val,
             0x3 => self.iwram[addr as usize & (IWRAM_SIZE - 1)] = val,
+            0x2 => self.ewram[addr as usize & (EWRAM_SIZE - 1)] = val,
+            _ => self.write8_slow(addr, val),
+        }
+    }
+
+    #[cold]
+    fn write8_slow(&mut self, addr: u32, val: u8) {
+        match addr >> 24 {
             0x4 => {
                 let shift = (addr & 1) * 8;
                 self.io_write16(addr & !1, (val as u16) << shift, 0xFF << shift);
@@ -179,36 +321,81 @@ impl Bus {
         }
     }
 
+    #[inline]
     pub fn write16(&mut self, addr: u32, val: u16) {
         let addr = addr & !1;
         match addr >> 24 {
-            0x4 => self.io_write16(addr, val, 0xFFFF),
-            0x5 => {
-                let a = addr as usize & 0x3FE;
-                self.ppu.palette[a] = val as u8;
-                self.ppu.palette[a + 1] = (val >> 8) as u8;
+            0x3 => {
+                let a = addr as usize & (IWRAM_SIZE - 2);
+                let b = val.to_le_bytes();
+                self.iwram[a] = b[0];
+                self.iwram[a + 1] = b[1];
             }
-            0x6 => {
-                let a = vram_index(addr);
-                self.ppu.vram[a] = val as u8;
-                self.ppu.vram[a + 1] = (val >> 8) as u8;
+            0x2 => {
+                let a = addr as usize & (EWRAM_SIZE - 2);
+                let b = val.to_le_bytes();
+                self.ewram[a] = b[0];
+                self.ewram[a + 1] = b[1];
             }
-            0x7 => {
-                let a = addr as usize & 0x3FE;
-                self.ppu.oam[a] = val as u8;
-                self.ppu.oam[a + 1] = (val >> 8) as u8;
-            }
-            _ => {
-                self.write8(addr, val as u8);
-                self.write8(addr + 1, (val >> 8) as u8);
-            }
+            _ => self.write16_slow(addr, val),
         }
     }
 
+    #[cold]
+    fn write16_slow(&mut self, addr: u32, val: u16) {
+        match addr >> 24 {
+            0x4 => self.io_write16(addr, val, 0xFFFF),
+            0x5 => write_le16(&mut self.ppu.palette, addr as usize & 0x3FE, val),
+            0x6 => write_le16(&mut self.ppu.vram, vram_index(addr), val),
+            0x7 => write_le16(&mut self.ppu.oam, addr as usize & 0x3FE, val),
+            0xE | 0xF => {
+                write_le16(&mut self.sram, addr as usize & (SRAM_SIZE - 2), val);
+                self.sram_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
     pub fn write32(&mut self, addr: u32, val: u32) {
         let addr = addr & !3;
-        self.write16(addr, val as u16);
-        self.write16(addr + 2, (val >> 16) as u16);
+        match addr >> 24 {
+            0x3 => {
+                let a = addr as usize & (IWRAM_SIZE - 4);
+                let b = val.to_le_bytes();
+                self.iwram[a] = b[0];
+                self.iwram[a + 1] = b[1];
+                self.iwram[a + 2] = b[2];
+                self.iwram[a + 3] = b[3];
+            }
+            0x2 => {
+                let a = addr as usize & (EWRAM_SIZE - 4);
+                let b = val.to_le_bytes();
+                self.ewram[a] = b[0];
+                self.ewram[a + 1] = b[1];
+                self.ewram[a + 2] = b[2];
+                self.ewram[a + 3] = b[3];
+            }
+            _ => self.write32_slow(addr, val),
+        }
+    }
+
+    #[cold]
+    fn write32_slow(&mut self, addr: u32, val: u32) {
+        match addr >> 24 {
+            0x4 => {
+                self.io_write16(addr, val as u16, 0xFFFF);
+                self.io_write16(addr + 2, (val >> 16) as u16, 0xFFFF);
+            }
+            0x5 => write_le32(&mut self.ppu.palette, addr as usize & 0x3FC, val),
+            0x6 => write_le32(&mut self.ppu.vram, vram_index(addr), val),
+            0x7 => write_le32(&mut self.ppu.oam, addr as usize & 0x3FC, val),
+            0xE | 0xF => {
+                write_le32(&mut self.sram, addr as usize & (SRAM_SIZE - 4), val);
+                self.sram_dirty = true;
+            }
+            _ => {}
+        }
     }
 
     fn io_read16(&mut self, addr: u32) -> u16 {
@@ -273,33 +460,55 @@ impl Bus {
     }
 
     /// vblank/hblank イベントで該当タイミングの DMA チャンネルを起動する。
+    #[inline]
     pub fn dma_trigger(&mut self, timing: u16) {
         self.dma.trigger(timing);
     }
 
     /// pending になっている DMA を優先度順にすべて実行する。
+    #[inline(always)]
     pub fn dma_service(&mut self) {
+        if self.dma.pending_mask != 0 {
+            self.dma_service_slow();
+        }
+    }
+
+    #[cold]
+    fn dma_service_slow(&mut self) {
         // 転送中のバスアクセスと DMA レジスタの二重借用を避けるため、
         // チャンネル状態をコピーして実行し、結果を書き戻す
         while let Some(idx) = self.dma.next_pending() {
+            self.dma.clear_pending(idx);
             let mut ch = self.dma.ch[idx];
-            ch.pending = false;
             let ctrl = ch.cnt;
             let unit: u32 = if ctrl & 0x0400 != 0 { 4 } else { 2 };
             let dst_step = step_of((ctrl >> 5) & 3, unit);
             let src_step = step_of((ctrl >> 7) & 3, unit);
             let mut src = ch.src & !(unit - 1);
             let mut dst = ch.dst & !(unit - 1);
-            for _ in 0..ch.remaining {
-                if unit == 4 {
+            let bytes = ch.remaining as usize * unit as usize;
+
+            if src_step == unit as i32
+                && dst_step == unit as i32
+                && bytes >= 8
+                && self.try_dma_bulk_copy(src, dst, bytes)
+            {
+                src = src.wrapping_add(bytes as u32);
+                dst = dst.wrapping_add(bytes as u32);
+            } else if unit == 4 {
+                for _ in 0..ch.remaining {
                     let v = self.read32(src);
                     self.write32(dst, v);
-                } else {
+                    src = src.wrapping_add_signed(src_step);
+                    dst = dst.wrapping_add_signed(dst_step);
+                }
+            } else {
+                for _ in 0..ch.remaining {
                     let v = self.read16(src);
                     self.write16(dst, v);
+                    src = src.wrapping_add_signed(src_step);
+                    dst = dst.wrapping_add_signed(dst_step);
                 }
-                src = src.wrapping_add_signed(src_step);
-                dst = dst.wrapping_add_signed(dst_step);
             }
             ch.src = src;
             ch.dst = dst;
@@ -319,6 +528,108 @@ impl Bus {
             self.dma.ch[idx] = ch;
         }
     }
+
+    /// 異領域間の連続インクリメント DMA 転送を `copy_from_slice` で一括実行する。
+    /// 領域またぎ・ミラーまたぎ・同一領域コピーの場合は false を返して通常ループへ委譲する。
+    fn try_dma_bulk_copy(&mut self, src: u32, dst: u32, bytes: usize) -> bool {
+        fn copy_slices(src: &[u8], s_off: usize, dst: &mut [u8], d_off: usize, bytes: usize) -> bool {
+            let (Some(s), Some(d)) = (src.get(s_off..s_off + bytes), dst.get_mut(d_off..d_off + bytes)) else {
+                return false;
+            };
+            d.copy_from_slice(s);
+            true
+        }
+        fn vram_range(dst: u32, bytes: usize) -> Option<usize> {
+            let raw = dst as usize & 0x1_FFFF;
+            let off = if raw < 0x1_8000 { raw } else { raw - 0x8000 };
+            (off + bytes <= 0x1_8000).then_some(off)
+        }
+
+        let src_reg = src >> 24;
+        let dst_reg = dst >> 24;
+        match (src_reg, dst_reg) {
+            (0x8..=0xD, 0x2) => copy_slices(
+                &self.rom,
+                src as usize & 0x1FF_FFFF,
+                &mut *self.ewram,
+                dst as usize & (EWRAM_SIZE - 1),
+                bytes,
+            ),
+            (0x8..=0xD, 0x3) => copy_slices(
+                &self.rom,
+                src as usize & 0x1FF_FFFF,
+                &mut *self.iwram,
+                dst as usize & (IWRAM_SIZE - 1),
+                bytes,
+            ),
+            (0x8..=0xD, 0x5) => copy_slices(
+                &self.rom,
+                src as usize & 0x1FF_FFFF,
+                &mut self.ppu.palette,
+                dst as usize & 0x3FF,
+                bytes,
+            ),
+            (0x8..=0xD, 0x6) => vram_range(dst, bytes).is_some_and(|off| {
+                copy_slices(&self.rom, src as usize & 0x1FF_FFFF, &mut self.ppu.vram, off, bytes)
+            }),
+            (0x8..=0xD, 0x7) => copy_slices(
+                &self.rom,
+                src as usize & 0x1FF_FFFF,
+                &mut self.ppu.oam,
+                dst as usize & 0x3FF,
+                bytes,
+            ),
+            (0x2, 0x3) => copy_slices(
+                &*self.ewram,
+                src as usize & (EWRAM_SIZE - 1),
+                &mut *self.iwram,
+                dst as usize & (IWRAM_SIZE - 1),
+                bytes,
+            ),
+            (0x2, 0x5) => copy_slices(
+                &*self.ewram,
+                src as usize & (EWRAM_SIZE - 1),
+                &mut self.ppu.palette,
+                dst as usize & 0x3FF,
+                bytes,
+            ),
+            (0x2, 0x6) => vram_range(dst, bytes).is_some_and(|off| {
+                copy_slices(&*self.ewram, src as usize & (EWRAM_SIZE - 1), &mut self.ppu.vram, off, bytes)
+            }),
+            (0x2, 0x7) => copy_slices(
+                &*self.ewram,
+                src as usize & (EWRAM_SIZE - 1),
+                &mut self.ppu.oam,
+                dst as usize & 0x3FF,
+                bytes,
+            ),
+            (0x3, 0x2) => copy_slices(
+                &*self.iwram,
+                src as usize & (IWRAM_SIZE - 1),
+                &mut *self.ewram,
+                dst as usize & (EWRAM_SIZE - 1),
+                bytes,
+            ),
+            (0x3, 0x5) => copy_slices(
+                &*self.iwram,
+                src as usize & (IWRAM_SIZE - 1),
+                &mut self.ppu.palette,
+                dst as usize & 0x3FF,
+                bytes,
+            ),
+            (0x3, 0x6) => vram_range(dst, bytes).is_some_and(|off| {
+                copy_slices(&*self.iwram, src as usize & (IWRAM_SIZE - 1), &mut self.ppu.vram, off, bytes)
+            }),
+            (0x3, 0x7) => copy_slices(
+                &*self.iwram,
+                src as usize & (IWRAM_SIZE - 1),
+                &mut self.ppu.oam,
+                dst as usize & 0x3FF,
+                bytes,
+            ),
+            _ => false,
+        }
+    }
 }
 
 /// DMA のアドレス増分 (0:inc 1:dec 2:fixed 3:inc-reload)
@@ -331,6 +642,7 @@ fn step_of(mode: u16, unit: u32) -> i32 {
 }
 
 /// VRAM は 128KB 空間に 96KB が「64K+32K+32K(後半 32K は前半 32K のミラー)」で載る
+#[inline(always)]
 fn vram_index(addr: u32) -> usize {
     let a = addr as usize & 0x1_FFFF;
     if a >= 0x1_8000 { a - 0x8000 } else { a }

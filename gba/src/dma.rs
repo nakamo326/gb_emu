@@ -20,11 +20,13 @@ pub struct Channel {
 
 pub struct Dma {
     pub ch: [Channel; 4],
+    /// pending 状態のチャンネルビットマスク（bit0..3 = ch0..3）。通常時の空走査を O(1) 化する
+    pub pending_mask: u8,
 }
 
 impl Dma {
     pub fn new() -> Self {
-        Self { ch: [Channel::default(); 4] }
+        Self { ch: [Channel::default(); 4], pending_mask: 0 }
     }
 
     /// カウント 0 は最大値扱い（ch0-2: 0x4000, ch3: 0x10000）
@@ -35,17 +37,30 @@ impl Dma {
     }
 
     /// 指定タイミング (1:vblank, 2:hblank) の有効チャンネルを起動する。
+    #[inline]
     pub fn trigger(&mut self, timing: u16) {
-        for ch in &mut self.ch {
+        for (idx, ch) in self.ch.iter_mut().enumerate() {
             if ch.cnt & 0x8000 != 0 && (ch.cnt >> 12) & 3 == timing {
                 ch.pending = true;
+                self.pending_mask |= 1 << idx;
             }
         }
     }
 
     /// 優先度順（ch0 が最優先）で pending のチャンネル番号を返す。
+    #[inline(always)]
     pub fn next_pending(&self) -> Option<usize> {
-        self.ch.iter().position(|c| c.pending)
+        if self.pending_mask == 0 {
+            None
+        } else {
+            Some(self.pending_mask.trailing_zeros() as usize)
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear_pending(&mut self, idx: usize) {
+        self.ch[idx].pending = false;
+        self.pending_mask &= !(1 << idx);
     }
 
     pub fn read_io(&self, off: usize) -> u16 {
@@ -74,10 +89,12 @@ impl Dma {
                     ch.remaining = Self::count_of(idx, ch.count);
                     if (ch.cnt >> 12) & 3 == 0 {
                         ch.pending = true;
+                        self.pending_mask |= 1 << idx;
                     }
                 }
                 if ch.cnt & 0x8000 == 0 {
                     ch.pending = false;
+                    self.pending_mask &= !(1 << idx);
                 }
             }
             _ => {}
