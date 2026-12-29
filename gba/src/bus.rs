@@ -48,6 +48,10 @@ pub struct Bus {
     postflg: u8,
     /// HALTCNT 書き込みで立つ。CPU 側が halt へ移行して消費する
     pub halt_request: bool,
+    /// イベント駆動バッチ実行中にタイマーへ未反映の経過サイクル数
+    pub(crate) pending_cycles: u32,
+    /// バッチ実行中に即時同期が必要な I/O 書き込み（DMA/Timer/IRQ/HALT）が起きたフラグ
+    pub(crate) batch_break: bool,
     /// APU 未実装のためサウンドレジスタ (0x60-0xAF) は RAM バッキングで代用
     sound_regs: [u8; 0x50],
 }
@@ -98,7 +102,19 @@ impl Bus {
             waitcnt: 0,
             postflg: 0,
             halt_request: false,
+            pending_cycles: 0,
+            batch_break: false,
             sound_regs: [0; 0x50],
+        }
+    }
+
+    /// バッチ実行中に溜まった未同期サイクルをタイマーへ反映する。
+    #[inline(always)]
+    pub(crate) fn flush_timers(&mut self) {
+        let cyc = self.pending_cycles;
+        if cyc != 0 {
+            self.pending_cycles = 0;
+            self.if_ |= self.timers.step(cyc);
         }
     }
 
@@ -407,7 +423,10 @@ impl Bus {
                 self.sound_regs[i] as u16 | (self.sound_regs[i + 1] as u16) << 8
             }
             0x0B0..=0x0DE => self.dma.read_io(off),
-            0x100..=0x10E => self.timers.read_io(off),
+            0x100..=0x10E => {
+                self.flush_timers();
+                self.timers.read_io(off)
+            }
             0x130 => !self.keys & 0x3FF,
             0x132 => self.keycnt,
             0x200 => self.ie,
@@ -434,16 +453,32 @@ impl Bus {
                     self.sound_regs[i + 1] = (val >> 8) as u8;
                 }
             }
-            0x0B0..=0x0DE => self.dma.write_io(off, val, mask),
-            0x100..=0x10E => self.timers.write_io(off, val, mask),
+            0x0B0..=0x0DE => {
+                self.dma.write_io(off, val, mask);
+                if self.dma.pending_mask != 0 {
+                    self.batch_break = true;
+                }
+            }
+            0x100..=0x10E => {
+                self.flush_timers();
+                self.timers.write_io(off, val, mask);
+                self.batch_break = true;
+            }
             0x132 => self.keycnt = self.keycnt & !mask | val & mask,
-            0x200 => self.ie = (self.ie & !mask | val & mask) & 0x3FFF,
+            0x200 => {
+                self.ie = (self.ie & !mask | val & mask) & 0x3FFF;
+                self.batch_break = true;
+            }
             // IF は書いたビットをクリア（acknowledge）
-            0x202 => self.if_ &= !(val & mask),
+            0x202 => {
+                self.if_ &= !(val & mask);
+                self.batch_break = true;
+            }
             0x204 => self.waitcnt = self.waitcnt & !mask | val & mask,
             0x208 => {
                 if mask & 0x00FF != 0 {
                     self.ime = val & 1 != 0;
+                    self.batch_break = true;
                 }
             }
             0x300 => {
@@ -453,6 +488,7 @@ impl Bus {
                 // HALTCNT (0x301): bit7=0 Halt / 1 Stop。Stop も Halt として扱う
                 if mask & 0xFF00 != 0 {
                     self.halt_request = true;
+                    self.batch_break = true;
                 }
             }
             _ => {}

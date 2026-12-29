@@ -10,17 +10,55 @@ struct Timer {
     acc: u32,
 }
 
+const PRESCALE_SHIFT: [u32; 4] = [0, 6, 8, 10];
+
 pub struct Timers {
     t: [Timer; 4],
+    /// 有効なタイマーのビットマスク (bit0..3)。全停止時は O(1) スキップする
+    pub active_mask: u8,
 }
 
 impl Timers {
     pub fn new() -> Self {
-        Self { t: [Timer::default(); 4] }
+        Self { t: [Timer::default(); 4], active_mask: 0 }
+    }
+
+    /// 次のタイマーオーバーフロー（IRQ またはカスケード発火）までの残りサイクル数を返す。
+    /// 有効な非カスケードタイマーが無ければ `u32::MAX`。
+    #[inline]
+    pub fn cycles_to_next_overflow(&self) -> u32 {
+        if self.active_mask == 0 {
+            return u32::MAX;
+        }
+        let mut min_cyc = u32::MAX;
+        for i in 0..4 {
+            if self.active_mask & (1 << i) == 0 {
+                continue;
+            }
+            let t = &self.t[i];
+            if i > 0 && t.ctrl & 0x04 != 0 {
+                continue; // カスケードは前段オーバーフローで駆動
+            }
+            let shift = PRESCALE_SHIFT[(t.ctrl & 3) as usize];
+            let space = 0x1_0000u32 - t.counter as u32;
+            let cyc = (space << shift) - t.acc;
+            if cyc < min_cyc {
+                min_cyc = cyc;
+            }
+        }
+        min_cyc
     }
 
     /// cycles 分進め、発生した IRQ の IF ビット（bit3-6）を返す。
+    #[inline]
     pub fn step(&mut self, cycles: u32) -> u16 {
+        if self.active_mask == 0 {
+            return 0;
+        }
+        self.step_active(cycles)
+    }
+
+    fn step_active(&mut self, cycles: u32) -> u16 {
         let mut irq = 0u16;
         let mut prev_overflows = 0u32;
         for i in 0..4 {
@@ -32,12 +70,7 @@ impl Timers {
             let ticks = if t.ctrl & 0x04 != 0 && i > 0 {
                 prev_overflows
             } else {
-                let shift = match t.ctrl & 3 {
-                    0 => 0,
-                    1 => 6,
-                    2 => 8,
-                    _ => 10,
-                };
+                let shift = PRESCALE_SHIFT[(t.ctrl & 3) as usize];
                 t.acc += cycles;
                 let n = t.acc >> shift;
                 t.acc -= n << shift;
@@ -79,6 +112,11 @@ impl Timers {
             if old & 0x80 == 0 && t.ctrl & 0x80 != 0 {
                 t.counter = t.reload;
                 t.acc = 0;
+            }
+            if t.ctrl & 0x80 != 0 {
+                self.active_mask |= 1 << idx;
+            } else {
+                self.active_mask &= !(1 << idx);
             }
         }
     }

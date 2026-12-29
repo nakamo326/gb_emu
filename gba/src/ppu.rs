@@ -107,6 +107,21 @@ impl Ppu {
         self.dispcnt & 7 >= 3
     }
 
+    /// 次の PPU イベント（HBlank 開始またはライン終端）までの残りサイクル数。
+    /// この値未満であれば `Ppu::step` はイベントを起こさず `DISPSTAT`/`VCOUNT` も変化しない。
+    #[inline(always)]
+    pub fn cycles_to_next_event(&self) -> u32 {
+        let target = if !self.in_hblank { HBLANK_START } else { CYCLES_PER_LINE };
+        target.saturating_sub(self.line_cycles).max(1)
+    }
+
+    /// 次イベントに到達しないことが保証されたサイクル数だけ内部カウンタを進める。
+    #[inline(always)]
+    pub(crate) fn advance_no_event(&mut self, cycles: u32) {
+        debug_assert!(cycles < self.cycles_to_next_event());
+        self.line_cycles += cycles;
+    }
+
     pub fn step(&mut self, cycles: u32) -> PpuEvents {
         let mut ev = PpuEvents::default();
         self.line_cycles += cycles;

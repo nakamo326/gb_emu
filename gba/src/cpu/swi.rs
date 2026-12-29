@@ -87,6 +87,7 @@ fn register_ram_reset(cpu: &mut Cpu, bus: &mut Bus) {
 fn intr_wait(cpu: &mut Cpu, bus: &mut Bus, discard_old: bool, mask: u16) {
     // BIOS 実装と同じく IME を強制的に有効化する
     bus.ime = true;
+    bus.batch_break = true;
     let flags = bus.read16(BIOS_IRQ_FLAGS);
     if !discard_old && flags & mask != 0 {
         bus.write16(BIOS_IRQ_FLAGS, flags & !mask);
