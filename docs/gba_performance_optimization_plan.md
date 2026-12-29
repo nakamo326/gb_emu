@@ -243,12 +243,40 @@ RUSTFLAGS="-C target-cpu=cortex-m7" cargo build -p gba-core --lib --release \
 
 ## 7. 公開テストスイート自動検証 (`gba/tests/suite.rs`)
 
-MIT License の公開 GBA テストスイート [jsmolka/gba-tests](https://github.com/jsmolka/gba-tests) (`a7113b6`) の 7 ROM を `gba/testdata/jsmolka/` に同梱し、`run_frame()` と `step()` の両方で結果レジスタおよび全 38,400 px 画面一致を `cargo test -p gba-core` で自動検証している：
+MIT License の公開 GBA テストスイート 2 種（計 10 ROM）を同梱し、`run_frame()` と `step()` の両方で結果レジスタ・テキスト出力・全 38,400 px 画面一致を `cargo test -p gba-core` で自動検証している：
 
-- `arm.gba` (ARM 命令全般 500+ ケース): ✅ PASS
-- `thumb.gba` (Thumb 命令全般 233 ケース): ✅ PASS
-- `memory.gba` (メモリミラー・VRAM/Palette/OAM バイト書込): ✅ PASS
-- `sram.gba` (SRAM 8bit バス 9 ケース): ✅ PASS
-- `ppu_hello.gba` / `ppu_shades.gba` / `ppu_stripes.gba` (Mode 0 / Mode 4 画面検証): ✅ PASS
+- **[jsmolka/gba-tests](https://github.com/jsmolka/gba-tests)** (`a7113b6`, `gba/testdata/jsmolka/`):
+  - `arm.gba` (ARM 命令全般 500+ ケース): ✅ PASS
+  - `thumb.gba` (Thumb 命令全般 233 ケース): ✅ PASS
+  - `memory.gba` (メモリミラー・VRAM/Palette/OAM バイト書込): ✅ PASS
+  - `sram.gba` (SRAM 8bit バス 9 ケース): ✅ PASS
+  - `ppu_hello.gba` / `ppu_shades.gba` / `ppu_stripes.gba` (Mode 0 / Mode 4 画面検証): ✅ PASS
+- **[destoer/gba_tests](https://github.com/destoer/gba_tests)** (`d714cda`, `gba/testdata/destoer/`):
+  - `cond_invalid.gba` (ARM 無効条件コード `0xF` 全 16 フラグ組合せ): ✅ PASS
+  - `if_ack.gba` (VBlank `IF` 検出と 1 書込クリア): ✅ PASS
+  - `window_midframe.gba` (フレーム途中 `WIN0V` 動的書換＋VBlank ラッチ、`expected.png` と全 38,400 px 0 ミスマッチ一致): ✅ PASS
+
+---
+
+## 8. Teensy 4.1 実機ランナー (`teensy` / `gba-teensy`)
+
+既存の `gb-teensy` 構成を壊さず、`--bin gba-teensy --features gba` として GBA 向け実機バイナリを追加し、`imxrt-rt` 実機リンカスクリプトでのリリース ELF リンクを検証済み：
+
+```bash
+cd teensy
+make GBA_ROM=/path/to/game.gba gba-build   # ビルド（省略時は同梱 ppu_shades.gba）
+make GBA_ROM=/path/to/game.gba gba-flash   # .hex 生成＆Teensy 4.1 へ書き込み
+```
+
+### `gba-teensy` 実 ELF セクション実測 (`readelf -SW` / `size -A`)
+
+| セクション | 配置メモリ | 実測サイズ | 上限 | 余裕 |
+|---|---|---:|---:|---:|
+| `.text` (`0x0000_0000`) | **ITCM (ゼロウェイト)** | **101,164 B (98.8 KB)** | 128 KB | **+29.2 KB** |
+| `.stack` + `.vector_table` + `.data` + `.bss` (`0x2000_0000`) | **DTCM (ゼロウェイト)** | **312,968 B (305.6 KB)** | 384 KB | **+78.4 KB** |
+| `.uninit` (`0x2020_0000`, `EWRAM` 256KB + `SRAM` 64KB) | **OCRAM2** | **327,680 B (320.0 KB)** | 512 KB | **+192.0 KB** |
+| `.boot` + `.rodata` (`0x6000_0000`, ROM 含む) | **QSPI Flash (XIP)** | **19,500 B (19.0 KB)** | 7,936 KB | **+7.7 MB** |
+| `.heap` | — | **0 B** | — | 完全ゼロ `alloc` |
+
 
 
