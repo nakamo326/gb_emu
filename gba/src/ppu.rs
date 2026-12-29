@@ -280,11 +280,6 @@ impl Ppu {
         }
     }
 
-    #[inline(always)]
-    fn pal_color(&self, idx: usize) -> u16 {
-        self.pal_u16[idx]
-    }
-
     fn render_scanline(&mut self) {
         let ly = self.vcount as usize;
         let dispcnt = self.dispcnt;
@@ -553,122 +548,193 @@ impl Ppu {
             min_x: WIDTH,
             max_x: 0,
         };
+        let oam = &*self.oam;
+        let vram = &*self.vram;
+        let pal_u16 = &self.pal_u16;
+        let map_1d = self.dispcnt & 0x40 != 0;
+        let bitmap_mode = self.bitmap_mode();
+        let ly_i32 = ly as i32;
+
         // OAM インデックス昇順に走査し、同一ピクセルは優先度値が小さい方
         // （同値なら先勝ち = 若いインデックス）を採用する
-        for i in 0..128 {
-            let attr0 = self.oam[i * 8] as u16 | (self.oam[i * 8 + 1] as u16) << 8;
-            let attr1 = self.oam[i * 8 + 2] as u16 | (self.oam[i * 8 + 3] as u16) << 8;
-            let attr2 = self.oam[i * 8 + 4] as u16 | (self.oam[i * 8 + 5] as u16) << 8;
-
-            let affine = attr0 & 0x100 != 0;
-            if !affine && attr0 & 0x200 != 0 {
-                continue; // 非表示
+        for i in 0..128usize {
+            let base = i * 8;
+            let attr0 = u16::from_le_bytes([oam[base], oam[base + 1]]);
+            // 非表示 (!affine && bit9) を 1 比較で即スキップ
+            if (attr0 & 0x0300) == 0x0200 {
+                continue;
             }
-            let mode = attr0 >> 10 & 3;
-            if mode == 3 {
+            let mode = (attr0 >> 10) & 3;
+            let shape = (attr0 >> 14) as usize;
+            if mode == 3 || shape == 3 {
                 continue; // 禁止値
             }
-            let shape = (attr0 >> 14) as usize;
+            let attr1 = u16::from_le_bytes([oam[base + 2], oam[base + 3]]);
             let size = (attr1 >> 14) as usize;
             let (w, h) = OBJ_SIZES[shape][size];
+            let affine = attr0 & 0x100 != 0;
             let (bw, bh) = if affine && attr0 & 0x200 != 0 { (w * 2, h * 2) } else { (w, h) };
 
             let mut top = (attr0 & 0xFF) as i32;
             if top + bh > 256 {
                 top -= 256;
             }
-            let row = ly as i32 - top;
-            if row < 0 || row >= bh {
+            let row = ly_i32 - top;
+            if (row as u32) >= (bh as u32) {
                 continue;
             }
+
             let mut left = (attr1 & 0x1FF) as i32;
             if left >= 256 {
                 left -= 512;
             }
+            if left >= WIDTH as i32 || left + bw <= 0 {
+                continue; // 水平画面外
+            }
+            let col_start = (-left).max(0);
+            let col_end = bw.min(WIDTH as i32 - left);
+            let sx_start = (left + col_start) as usize;
+            let sx_end = (left + col_end) as usize;
 
+            let attr2 = u16::from_le_bytes([oam[base + 4], oam[base + 5]]);
             let bpp8 = attr0 & 0x2000 != 0;
             let base_tile = (attr2 & 0x3FF) as usize;
-            let obj_prio = (attr2 >> 10 & 3) as u8;
+            let obj_prio = ((attr2 >> 10) & 3) as u8;
             let pal_bank = (attr2 >> 12) as usize;
-            let map_1d = self.dispcnt & 0x40 != 0;
-            // 1 行あたりのタイル番号の増分（タイル番号は常に 32 バイト単位）
-            let row_stride = if map_1d { w as usize / 8 * if bpp8 { 2 } else { 1 } } else { 32 };
+            let row_stride = if map_1d { (w as usize >> 3) << (bpp8 as usize) } else { 32 };
+            let is_semi = mode == 1;
+            let mut drew_any = false;
 
-            // アフィンパラメータ（OAM 内に 8 バイト間隔で格納されている）
-            let params = if affine {
-                let g = (attr1 >> 9 & 0x1F) as usize * 32;
-                let p = |k: usize| {
-                    (self.oam[g + k * 8 + 6] as u16 | (self.oam[g + k * 8 + 7] as u16) << 8) as i16 as i32
-                };
-                Some((p(0), p(1), p(2), p(3)))
-            } else {
-                None
-            };
+            if !affine {
+                let ty = (if attr1 & 0x2000 != 0 { h - 1 - row } else { row }) as usize;
+                let h_flip = attr1 & 0x1000 != 0;
+                let tile_row_base = base_tile + (ty >> 3) * row_stride;
 
-            for col in 0..bw {
-                let sx = left + col;
-                if !(0..WIDTH as i32).contains(&sx) {
-                    continue;
-                }
-                let sx = sx as usize;
-                if mode != 2 && color[sx] != TRANSPARENT && prio[sx] <= obj_prio {
-                    continue;
-                }
-
-                let (tx, ty) = match params {
-                    Some((pa, pb, pc, pd)) => {
-                        let lx = col - bw / 2;
-                        let lyy = row - bh / 2;
-                        let tx = ((pa * lx + pb * lyy) >> 8) + w / 2;
-                        let ty = ((pc * lx + pd * lyy) >> 8) + h / 2;
-                        if tx < 0 || tx >= w || ty < 0 || ty >= h {
+                if !bpp8 {
+                    let ty_off = (ty & 7) * 4;
+                    let pal = &pal_u16[256 + pal_bank * 16..][..16];
+                    if mode == 2 {
+                        for col in col_start..col_end {
+                            let sx = (left + col) as usize;
+                            let tx = (if h_flip { w - 1 - col } else { col }) as usize;
+                            let tile = tile_row_base + (tx >> 3);
+                            if bitmap_mode && tile < 512 {
+                                continue;
+                            }
+                            let b = vram[0x1_0000 + (tile & 0x3FF) * 32 + ty_off + ((tx & 7) >> 1)];
+                            let nib = (b >> ((tx & 1) * 4)) & 0xF;
+                            if nib != 0 {
+                                obj_win[sx] = true;
+                            }
+                        }
+                    } else {
+                        for col in col_start..col_end {
+                            let sx = (left + col) as usize;
+                            if prio[sx] <= obj_prio {
+                                continue;
+                            }
+                            let tx = (if h_flip { w - 1 - col } else { col }) as usize;
+                            let tile = tile_row_base + (tx >> 3);
+                            if bitmap_mode && tile < 512 {
+                                continue;
+                            }
+                            let b = vram[0x1_0000 + (tile & 0x3FF) * 32 + ty_off + ((tx & 7) >> 1)];
+                            let nib = ((b >> ((tx & 1) * 4)) & 0xF) as usize;
+                            if nib != 0 {
+                                color[sx] = pal[nib];
+                                prio[sx] = obj_prio;
+                                semi[sx] = is_semi;
+                                drew_any = true;
+                            }
+                        }
+                    }
+                } else {
+                    let ty_off = (ty & 7) * 8;
+                    for col in col_start..col_end {
+                        let sx = (left + col) as usize;
+                        if mode != 2 && prio[sx] <= obj_prio {
                             continue;
                         }
-                        (tx as usize, ty as usize)
+                        let tx = (if h_flip { w - 1 - col } else { col }) as usize;
+                        let tile = tile_row_base + (tx >> 3) * 2;
+                        if bitmap_mode && tile < 512 {
+                            continue;
+                        }
+                        let idx = vram[0x1_0000 + (tile & 0x3FF) * 32 + ty_off + (tx & 7)] as usize;
+                        if idx == 0 {
+                            continue;
+                        }
+                        if mode == 2 {
+                            obj_win[sx] = true;
+                        } else {
+                            color[sx] = pal_u16[256 + idx];
+                            prio[sx] = obj_prio;
+                            semi[sx] = is_semi;
+                            drew_any = true;
+                        }
                     }
-                    None => {
-                        let tx = if attr1 & 0x1000 != 0 { w - 1 - col } else { col };
-                        let ty = if attr1 & 0x2000 != 0 { h - 1 - row } else { row };
-                        (tx as usize, ty as usize)
-                    }
-                };
-
+                }
+            } else {
+                // アフィン OBJ: 開始座標のみ乗算で算出し、水平方向は PA/PC 加算のみで進める
+                let g = ((attr1 >> 9) & 0x1F) as usize * 32;
+                let pa = i16::from_le_bytes([oam[g + 6], oam[g + 7]]) as i32;
+                let pb = i16::from_le_bytes([oam[g + 14], oam[g + 15]]) as i32;
+                let pc = i16::from_le_bytes([oam[g + 22], oam[g + 23]]) as i32;
+                let pd = i16::from_le_bytes([oam[g + 30], oam[g + 31]]) as i32;
+                let lx0 = col_start - bw / 2;
+                let lyy = row - bh / 2;
+                let mut fx = pa * lx0 + pb * lyy + ((w / 2) << 8);
+                let mut fy = pc * lx0 + pd * lyy + ((h / 2) << 8);
+                let pal_base = if bpp8 { 256 } else { 256 + pal_bank * 16 };
                 let tile_step = if bpp8 { 2 } else { 1 };
-                let tile = base_tile + ty / 8 * row_stride + tx / 8 * tile_step;
-                // ビットマップモードではタイル 0-511 の領域が BG に使われるため参照不可
-                if self.bitmap_mode() && tile < 512 {
-                    continue;
-                }
-                let off = 0x1_0000 + (tile & 0x3FF) * 32
-                    + if bpp8 { (ty & 7) * 8 + (tx & 7) } else { (ty & 7) * 4 + (tx & 7) / 2 };
-                let idx = if bpp8 {
-                    self.vram[off] as usize
-                } else {
-                    let b = self.vram[off] as usize;
-                    let nib = if tx & 1 != 0 { b >> 4 } else { b & 0xF };
-                    if nib == 0 { 0 } else { pal_bank * 16 + nib }
-                };
-                if idx == 0 {
-                    continue;
-                }
-                if mode == 2 {
-                    obj_win[sx] = true;
-                } else {
-                    color[sx] = self.pal_color(256 + idx);
-                    prio[sx] = obj_prio;
-                    if mode == 1 {
-                        semi[sx] = true;
-                        meta.has_semi = true;
+
+                for sx in sx_start..sx_end {
+                    let tx_i = fx >> 8;
+                    let ty_i = fy >> 8;
+                    fx += pa;
+                    fy += pc;
+                    if (tx_i as u32) >= (w as u32) || (ty_i as u32) >= (h as u32) {
+                        continue;
+                    }
+                    if mode != 2 && prio[sx] <= obj_prio {
+                        continue;
+                    }
+                    let tx = tx_i as usize;
+                    let ty = ty_i as usize;
+                    let tile = base_tile + (ty >> 3) * row_stride + (tx >> 3) * tile_step;
+                    if bitmap_mode && tile < 512 {
+                        continue;
+                    }
+                    let idx = if bpp8 {
+                        vram[0x1_0000 + (tile & 0x3FF) * 32 + (ty & 7) * 8 + (tx & 7)] as usize
                     } else {
-                        semi[sx] = false;
+                        let b = vram[0x1_0000 + (tile & 0x3FF) * 32 + (ty & 7) * 4 + ((tx & 7) >> 1)];
+                        ((b >> ((tx & 1) * 4)) & 0xF) as usize
+                    };
+                    if idx == 0 {
+                        continue;
                     }
-                    meta.prio_mask |= 1 << obj_prio;
-                    if sx < meta.min_x {
-                        meta.min_x = sx;
+                    if mode == 2 {
+                        obj_win[sx] = true;
+                    } else {
+                        color[sx] = pal_u16[pal_base + idx];
+                        prio[sx] = obj_prio;
+                        semi[sx] = is_semi;
+                        drew_any = true;
                     }
-                    if sx + 1 > meta.max_x {
-                        meta.max_x = sx + 1;
-                    }
+                }
+            }
+
+            if drew_any {
+                meta.prio_mask |= 1 << obj_prio;
+                if is_semi {
+                    meta.has_semi = true;
+                }
+                if sx_start < meta.min_x {
+                    meta.min_x = sx_start;
+                }
+                if sx_end > meta.max_x {
+                    meta.max_x = sx_end;
                 }
             }
         }
