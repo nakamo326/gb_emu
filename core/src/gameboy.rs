@@ -126,9 +126,9 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         self.cpu.snapshot()
     }
 
-    /// `cpu_cycles` CPU M-cycle 分だけ Timer と PPU を一括進行し、経過した AV サイクル数と
+    /// `cpu_cycles` CPU M-cycle 分だけ Timer・Serial・PPU を一括進行し、経過した AV サイクル数と
     /// フレーム完成・終了フラグを返す。
-    /// `cpu_cycles` は次の Timer IRQ および次の PPU モード遷移を超えない値であること。
+    /// `cpu_cycles` は次の Timer / Serial IRQ および次の PPU モード遷移を超えない値であること。
     #[inline(always)]
     fn advance_timer_ppu(
         &mut self,
@@ -138,6 +138,9 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     ) -> (bool, bool) {
         if self.mmu.timer.advance(cpu_cycles) {
             self.mmu.if_ |= 0x04;
+        }
+        if self.mmu.serial.advance(cpu_cycles) {
+            self.mmu.if_ |= 0x08;
         }
 
         let av_cycles = if ds {
@@ -237,6 +240,9 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             if self.mmu.timer.emulate_cycle() {
                 self.mmu.if_ |= 0x04;
             }
+            if self.mmu.serial.advance(1) {
+                self.mmu.if_ |= 0x08;
+            }
 
             self.av_phase = !self.av_phase;
             if !(self.mmu.double_speed() && self.av_phase) {
@@ -285,10 +291,10 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         }
     }
 
-    /// 次の Timer / PPU イベントまでの CPU M-cycle 数を返す。
+    /// 次の Timer / Serial / PPU イベントまでの CPU M-cycle 数を返す。
     #[inline(always)]
     fn cycles_to_next_event(&self, ds: bool) -> u32 {
-        let to_timer = self.mmu.timer.cycles_to_irq();
+        let to_timer = self.mmu.timer.cycles_to_irq().min(self.mmu.serial.cycles_to_irq());
         let ppu_av = self.mmu.ppu.cycles_to_next_event();
         let to_ppu = if ds {
             if self.av_phase {
@@ -389,6 +395,9 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         // ダブルスピード時は実時間比 2 倍になり実機と一致する)
         if self.mmu.timer.emulate_cycle() {
             self.mmu.if_ |= 0x04;
+        }
+        if self.mmu.serial.advance(1) {
+            self.mmu.if_ |= 0x08;
         }
 
         // PPU/APU のクロックは実機ではダブルスピード切替の影響を受けない。

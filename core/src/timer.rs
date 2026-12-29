@@ -31,6 +31,11 @@ impl Timer {
         self.counter = m_cycles;
     }
 
+    /// システムカウンタの現在値 (M-cycle)。
+    pub fn counter(&self) -> u32 {
+        self.counter
+    }
+
     #[inline(always)]
     fn enabled(&self) -> bool {
         self.tac & 0x04 != 0
