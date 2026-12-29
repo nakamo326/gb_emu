@@ -26,7 +26,7 @@ GBA_HEX := target/$(TARGET)/release/gba-teensy.hex
 # 例: make GBA_ROM=/path/to/game.gba gba-flash
 GBA_ROM ?=
 
-.PHONY: build build-debug hex flash deploy clean gba-build gba-hex gba-flash
+.PHONY: build build-debug hex flash deploy clean gba-build gba-hex gba-flash log
 
 build:
 	GB_ROM="$(ROM)" RUSTC="$(RUSTC)" $(CARGO) build --bin gb-teensy --target $(TARGET) --release --features "$(FEATURES)"
@@ -64,6 +64,10 @@ gba-flash: gba-hex
 	fi; \
 	echo "$(TEENSY_CLI) --mcu=$(TEENSY_MCU) -w -v $$HEX_ARG"; \
 	$(TEENSY_CLI) --mcu=$(TEENSY_MCU) -w -v "$$HEX_ARG"
+
+# WSL2 から USB シリアルログを読む。オプションは python3 ../tools/serial_log.py --help
+log:
+	python3 ../tools/serial_log.py
 
 clean:
 	$(CARGO) clean
