@@ -400,7 +400,7 @@ impl<C: CartridgeBus> Mmu<C> {
                         // 汎用 DMA: 全ブロックを即時転送
                         let blocks = (val & 0x7F) as u16 + 1;
                         for b in 0..blocks {
-                            let src = self.hdma_src + b * 16;
+                            let src = self.hdma_src.wrapping_add(b * 16);
                             let dst = 0x8000 | (self.hdma_dst + b * 16);
                             for i in 0..16u16 {
                                 let byte = self.read(src + i);
