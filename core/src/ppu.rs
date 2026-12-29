@@ -1267,6 +1267,187 @@ impl Ppu {
 mod tests {
     use super::*;
 
+    /// 高速化の都合を一切持ち込まない、1 画素ずつ評価する参照レンダラ。
+    /// `line` には描画前の行内容（DMG の BG 無効時はそのまま残る）を渡す。
+    fn reference_line(ppu: &Ppu, line: &mut [u16]) {
+        let cgb = ppu.cgb_mode;
+        let bit = |m: u8| ppu.lcdc & m != 0;
+        let ly = ppu.ly;
+        let bg_on = cgb || bit(BG_WINDOW_ENABLE);
+        let win_x = ppu.wx.saturating_sub(7) as usize;
+        let win_on = bg_on && bit(WINDOW_ENABLE) && ly >= ppu.wy;
+        let height: u8 = if bit(SPRITE_SIZE) { 16 } else { 8 };
+
+        // 走査線上の先頭 10 枚 → 優先順（CGB かつ OPRI=0 は OAM 順、それ以外は X 座標順の安定ソート）
+        let mut sprites: Vec<[u8; 4]> = ppu
+            .oam
+            .chunks(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .filter(|s| (ly + 16) >= s[0] && (ly + 16) < s[0].saturating_add(height))
+            .take(10)
+            .collect();
+        if !(cgb && ppu.opri == 0) {
+            sprites.sort_by_key(|s| s[1]);
+        }
+
+        let tile_px = |bank: usize, addr: usize, col: usize| {
+            let (lo, hi) = (ppu.vram[bank][addr], ppu.vram[bank][addr + 1]);
+            ((lo >> (7 - col)) & 1) | (((hi >> (7 - col)) & 1) << 1)
+        };
+
+        for x in 0..LCD_WIDTH {
+            let (mut bg_px, mut bg_prio) = (0u8, false);
+            if bg_on {
+                let (map_bit, tx, ty) = if win_on && x >= win_x {
+                    (WINDOW_TILE_MAP, x - win_x, ppu.window_line_counter as usize)
+                } else {
+                    (BG_TILE_MAP, (x + ppu.scx as usize) & 255, ly.wrapping_add(ppu.scy) as usize)
+                };
+                let map = if bit(map_bit) { 0x1C00 } else { 0x1800 } + (ty >> 3) * 32 + (tx >> 3);
+                let tile = ppu.vram[0][map];
+                let attr = if cgb { ppu.vram[1][map] } else { 0 };
+                let base = if bit(TILE_DATA_ADDRESSING_MODE) {
+                    tile as usize * 16
+                } else {
+                    (0x1000 + (tile as i8 as isize) * 16) as usize
+                };
+                let row = if attr & 0x40 != 0 { 7 - (ty & 7) } else { ty & 7 };
+                let col = if attr & 0x20 != 0 { 7 - (tx & 7) } else { tx & 7 };
+                bg_px = tile_px((attr >> 3 & 1) as usize, base + row * 2, col);
+                bg_prio = attr & 0x80 != 0;
+                line[x] = if cgb {
+                    ppu.bg_pal_cache[(attr & 7) as usize][bg_px as usize]
+                } else {
+                    DMG_PALETTE[((ppu.bgp >> (bg_px * 2)) & 3) as usize]
+                };
+            }
+            if !bit(SPRITE_ENABLE) {
+                continue;
+            }
+            for s in &sprites {
+                let col = x as isize + 8 - s[1] as isize;
+                if !(0..8).contains(&col) {
+                    continue;
+                }
+                let mut row = ly + 16 - s[0];
+                if s[3] & 0x40 != 0 {
+                    row = height - 1 - row;
+                }
+                let tile = if height == 16 { (s[2] & 0xFE) | (row >> 3) } else { s[2] };
+                let col = if s[3] & 0x20 != 0 { 7 - col } else { col } as usize;
+                let bank = if cgb { (s[3] >> 3 & 1) as usize } else { 0 };
+                let px = tile_px(bank, tile as usize * 16 + (row as usize & 7) * 2, col);
+                if px == 0 {
+                    continue;
+                }
+                let behind = if cgb {
+                    bit(BG_WINDOW_ENABLE) && (s[3] & 0x80 != 0 || bg_prio)
+                } else {
+                    s[3] & 0x80 != 0
+                };
+                if !(behind && bg_px != 0) {
+                    line[x] = if cgb {
+                        ppu.obj_pal_cache[(s[3] & 7) as usize][px as usize]
+                    } else {
+                        let obp = if s[3] & 0x10 != 0 { ppu.obp1 } else { ppu.obp0 };
+                        DMG_PALETTE[((obp >> (px * 2)) & 3) as usize]
+                    };
+                }
+                break;
+            }
+        }
+    }
+
+    /// 乱数の VRAM / OAM / パレットと、行ごとに変わるスクロール・ウィンドウ・LCDC で
+    /// 全 144 行を描画し、フレーム全体が参照レンダラと一致することを検証する。
+    #[test]
+    fn frame_matches_per_pixel_reference_on_random_scenes() {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 24) as u32
+        };
+        for scene in 0..300 {
+            let mut ppu = Ppu::new();
+            ppu.cgb_mode = scene % 3 != 0;
+            for bank in 0..2 {
+                for a in (0..0x1800).step_by(2) {
+                    // 透明・単色・柄を混在させる
+                    let (lo, hi) = match rnd() % 4 {
+                        0 => (0, 0),
+                        1 => ((rnd() & 1) as u8 * 0xFF, (rnd() & 1) as u8 * 0xFF),
+                        _ => (rnd() as u8, rnd() as u8),
+                    };
+                    ppu.vram[bank][a] = lo;
+                    ppu.vram[bank][a + 1] = hi;
+                }
+                for a in 0x1800..0x2000 {
+                    ppu.vram[bank][a] = rnd() as u8;
+                }
+            }
+            // 一部の行へ密集させて 10 枚制限と重なりを起こす
+            let (yr, xr) = (1 + rnd() % 176, 1 + rnd() % 176);
+            for s in ppu.oam.chunks_mut(4) {
+                s.copy_from_slice(&[
+                    (rnd() % yr) as u8,
+                    (rnd() % xr) as u8,
+                    rnd() as u8,
+                    rnd() as u8,
+                ]);
+            }
+            for (spec, data) in [(0xFF68, 0xFF69), (0xFF6A, 0xFF6B)] {
+                ppu.write(spec, 0x80);
+                for _ in 0..64 {
+                    ppu.write(data, rnd() as u8);
+                }
+            }
+            ppu.write(0xFF6C, rnd() as u8);
+            for reg in [0xFF47, 0xFF48, 0xFF49, 0xFF4A, 0xFF4B] {
+                ppu.write(reg, rnd() as u8);
+            }
+            ppu.write(0xFF40, rnd() as u8 | PPU_ENABLE);
+            for px in ppu.buffer.iter_mut() {
+                *px = rnd() as u16;
+            }
+
+            let mut expected = ppu.pixel_buffer().to_vec();
+            for ly in 0..LCD_HEIGHT {
+                assert!(ppu.mode == Mode::OAMScan && ppu.ly as usize == ly);
+                ppu.step_mode();
+                // 描画パラメータは OAM 走査後の書込も反映される
+                match rnd() % 8 {
+                    0 => ppu.write(0xFF43, rnd() as u8),
+                    1 => ppu.write(0xFF42, rnd() as u8),
+                    2 => ppu.write(0xFF4B, rnd() as u8),
+                    3 => ppu.write(0xFF4A, rnd() as u8),
+                    4 => {
+                        let keep = PPU_ENABLE | SPRITE_SIZE;
+                        let v = (ppu.lcdc & keep) | (rnd() as u8 & !keep);
+                        // 走査時に収集済みのスプライトを途中で有効化しても実装は描かない (許容差)
+                        let v = if ppu.lcdc & SPRITE_ENABLE == 0 { v & !SPRITE_ENABLE } else { v };
+                        ppu.write(0xFF40, v);
+                    }
+                    _ => {}
+                }
+                let at = ly * LCD_WIDTH;
+                reference_line(&ppu, &mut expected[at..at + LCD_WIDTH]);
+                ppu.step_mode();
+                assert_eq!(
+                    &ppu.pixel_buffer()[at..at + LCD_WIDTH],
+                    &expected[at..at + LCD_WIDTH],
+                    "scene={scene} ly={ly} lcdc={:#04x} scx={} wx={} wy={}",
+                    ppu.lcdc, ppu.scx, ppu.wx, ppu.wy,
+                );
+                ppu.step_mode();
+            }
+            // 行の描画が隣の行を壊していないこと
+            assert!(ppu.pixel_buffer() == &expected[..], "scene={scene}: frame");
+        }
+    }
+
+
     /// `write_tile8`（無地ファストパス＋2px ペア LUT 展開・`WRITE_PX` 特殊化）が全 256×256 `(lo, hi)` ×
     /// `h_flip` × `prio_bit` についてナイーブ実装とビット完全一致することを網羅検証する。
     #[test]
