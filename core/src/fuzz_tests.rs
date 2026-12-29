@@ -231,14 +231,47 @@ fn env_or(key: &str, default: u64) -> u64 {
     std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// 過去の不一致には 200 万番台・900 万番台のシードでようやく見つかったものがあるので、既定でも多めに回す。
+/// 高速パスを大きく変えたときは FUZZ_BASE をずらして範囲をさらに広げる。最適化なしのビルドは遅いので絞る。
+const RELEASE_SEEDS: u64 = 5000;
+const DEBUG_SEEDS: u64 = 200;
+
+fn default_seeds() -> u64 {
+    if cfg!(debug_assertions) { DEBUG_SEEDS } else { RELEASE_SEEDS }
+}
+
+/// シードを全コアに分けて `run` に渡し、戻り値の合計を返す。
+fn sum_over_seeds(seeds: &[u64], run: impl Fn(u64) -> usize + Sync) -> usize {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut sum = 0;
+                    while let Some(&seed) = seeds.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        sum += run(seed);
+                    }
+                    sum
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .sum()
+    })
+}
+
 #[test]
 fn run_frame_matches_step_on_random_programs() {
     const FRAMES: usize = 4;
-    let (base, seeds) = (env_or("FUZZ_BASE", 1), env_or("FUZZ_SEEDS", 200));
-    let mut compared = 0;
-
+    let (base, count) = (env_or("FUZZ_BASE", 1), env_or("FUZZ_SEEDS", default_seeds()));
     // 過去に不一致を検出したシードは常に実行する
-    for seed in [2305066, 2405829, 9002197].into_iter().chain(base..base + seeds) {
+    let seeds: Vec<u64> = [2305066, 2405829, 9002197].into_iter().chain(base..base + count).collect();
+
+    let compared = sum_over_seeds(&seeds, |seed| {
+        let mut compared = 0;
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let rom = build_random_rom(&mut rng);
         let mut reference = new_gb(&rom);
@@ -265,9 +298,10 @@ fn run_frame_matches_step_on_random_programs() {
             assert!(fast.audio_mut().0 == reference.audio_mut().0, "{ctx}: audio");
             compared += 1;
         }
-    }
+        compared
+    });
     // 大半のシードで比較が成立していること（生成器が壊れて素通りするのを防ぐ）
-    assert!(compared as u64 >= seeds * FRAMES as u64 / 2, "only {compared} frames compared");
+    assert!(compared as u64 >= count * FRAMES as u64 / 2, "only {compared} frames compared");
 }
 
 #[test]
