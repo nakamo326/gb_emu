@@ -161,6 +161,19 @@ fn arm_stm_ldm() {
 }
 
 #[test]
+fn arm_stm_with_base_in_list() {
+    // STMIA r4, {r0, r4} は書き戻さないので、格納される r4 も元の値
+    // STMIA r4!, {r0, r4} は r4 がリスト先頭でないので、書き戻し後の値
+    for (op, stored) in [(0xE884_0011, 0x400), (0xE8A4_0011, 0x408)] {
+        let mut gba = setup(&[op]);
+        gba.cpu.regs[4] = IWRAM + 0x400;
+        step(&mut gba, 1);
+        assert_eq!(gba.bus.read32(IWRAM + 0x404), IWRAM + stored);
+        assert_eq!(gba.cpu.regs[4], IWRAM + stored);
+    }
+}
+
+#[test]
 fn arm_branch_link() {
     // BL +4 (0x03000000 → 0x0300000C)
     let mut gba = setup(&[0xEB00_0001]);
