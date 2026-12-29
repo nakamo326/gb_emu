@@ -472,7 +472,7 @@ impl<C: CartridgeBus> Mmu<C> {
             let stable = match addr {
                 // LCDC は LCD の ON/OFF が変わらない限り、次の描画で参照されるだけ
                 0xFF40 => (self.ppu.lcdc() ^ val) & 0x80 == 0,
-                0xFF41 => !self.ppu.stat_write_raises_irq(val),
+                0xFF41 => !self.ppu.stat_write_affects_events(val),
                 0xFF45 => !self.ppu.lyc_write_raises_irq(val),
                 _ => io_bit(&IO_WRITE_STABLE, addr),
             };

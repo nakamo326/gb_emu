@@ -17,8 +17,10 @@ with no FPGA, and drives an SPI LCD and I2S audio. The repository also contains 
 
 ## Accuracy
 
-The CPU and its memory accesses are timed to the M-cycle. The PPU draws a whole line at a time with a fixed mode 3
-length, so effects that change registers in the middle of a line are not reproduced.
+The CPU and its memory accesses are timed to the M-cycle. The length of mode 3
+follows the scroll position, the window, and the sprites, rounded to the M-cycle. The PPU draws a whole line at a time;
+if the scroll, a palette, or another drawing register changes in the middle of a line, it draws the part before the
+change first, so such effects are accurate to about 4 pixels.
 
 The core has two ways to run: `step()` advances one M-cycle at a time, and `run_frame()` executes whole instructions
 between hardware events so that it is fast enough for the Teensy. Tests run thousands of random programs on both and
