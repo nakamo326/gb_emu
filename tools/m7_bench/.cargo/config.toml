@@ -1,0 +1,7 @@
+[build]
+target = "thumbv7em-none-eabihf"
+
+[target.thumbv7em-none-eabihf]
+# -icount shift=0: 1 命令 = 仮想時間 1ns。ホスト負荷に依らず毎回同じ値になる。
+runner = "qemu-system-arm -M mps2-an500 -nographic -monitor none -serial none -semihosting -icount shift=0 -kernel"
+rustflags = ["-C", "target-cpu=cortex-m7", "-C", "link-arg=-Tlink.x"]
