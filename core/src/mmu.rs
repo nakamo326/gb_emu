@@ -411,6 +411,8 @@ impl<C: CartridgeBus> Mmu<C> {
             0xFF0F => self.if_ | 0xE0, // 上位3bitは常に1
             0xFF10..=0xFF3F => self.apu.read(addr),
             0xFF46 => self.oam_dma_src,
+            // CGB 専用レジスタは DMG には存在しない
+            0xFF4C..=0xFF7F if !self.cgb_mode => 0xFF,
             0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => self.ppu.read(addr),
             0xFF4D => self.key1 | 0x7E, // 未使用ビットは 1
             // HDMA: ソース/デスティネーションは書き込みのみ、読み出しは 0xFF
@@ -544,7 +546,7 @@ impl<C: CartridgeBus> Mmu<C> {
                     }
                 }
             }
-            0xFF70 => self.wram.write_svbk(val),
+            0xFF70 if self.cgb_mode => self.wram.write_svbk(val),
             0xFF50 => self.bootrom.write(addr, val),
             0xFFFF => self.ie = val,
             _ => {}
@@ -745,5 +747,29 @@ mod tests {
         let mut mmu = cgb_with_hdma_setup();
         mmu.write(0xFF55, 0x81);
         assert_eq!((transferred_blocks(&mmu), mmu.read(0xFF55)), (1, 0x00));
+    }
+
+    #[test]
+    fn cgb_register_fixed_bits_and_bank_0_alias() {
+        let mut mmu = cgb_with_hdma_setup();
+        mmu.write(0xFF68, 0x81);
+        mmu.write(0xFF6A, 0x02);
+        assert_eq!((mmu.read(0xFF68), mmu.read(0xFF6A)), (0xC1, 0x42));
+        mmu.write(0xFF70, 1);
+        mmu.write(0xD000, 0x55);
+        mmu.write(0xFF70, 2);
+        mmu.write(0xFF70, 0);
+        assert_eq!((mmu.read(0xFF70), mmu.read(0xD000)), (0xF8, 0x55));
+    }
+
+    #[test]
+    fn cgb_registers_do_not_exist_on_dmg() {
+        let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
+        mmu.write(0xD000, 0x12);
+        for reg in 0xFF4C..=0xFF7Fu16 {
+            mmu.write(reg, 0x83);
+            assert_eq!(mmu.read(reg), 0xFF, "{reg:#06x}");
+        }
+        assert_eq!(mmu.read(0xD000), 0x12, "SVBK で WRAM バンクが切り替わらないこと");
     }
 }

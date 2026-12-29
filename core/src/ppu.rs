@@ -456,24 +456,12 @@ impl Ppu {
             0xFF49 => self.obp1,
             0xFF4A => self.wy,
             0xFF4B => self.wx,
-            // CGB レジスタ（DMG モードでは 0xFF を返す）
+            // CGB レジスタ（DMG では MMU が 0xFF を返すのでここには来ない）
             0xFF4F => self.vbk | 0xFE, // 上位 7bit は 1 固定
-            0xFF68 => self.bcps | if self.cgb_mode { 0 } else { 0xFF },
-            0xFF69 => {
-                if self.cgb_mode {
-                    self.bg_palette_ram[(self.bcps & 0x3F) as usize]
-                } else {
-                    0xFF
-                }
-            }
-            0xFF6A => self.ocps | if self.cgb_mode { 0 } else { 0xFF },
-            0xFF6B => {
-                if self.cgb_mode {
-                    self.obj_palette_ram[(self.ocps & 0x3F) as usize]
-                } else {
-                    0xFF
-                }
-            }
+            0xFF68 => self.bcps | 0x40, // bit6 は 1 固定
+            0xFF69 => self.bg_palette_ram[(self.bcps & 0x3F) as usize],
+            0xFF6A => self.ocps | 0x40,
+            0xFF6B => self.obj_palette_ram[(self.ocps & 0x3F) as usize],
             0xFF6C => self.opri | 0xFE,
             _ => 0xFF,
         }
@@ -530,7 +518,7 @@ impl Ppu {
             }
             0xFF68 => {
                 if self.cgb_mode {
-                    self.bcps = val & 0xBF; // bit6 は書き込み可（オートインクリメント）
+                    self.bcps = val & 0xBF;
                 }
             }
             0xFF69 => {
