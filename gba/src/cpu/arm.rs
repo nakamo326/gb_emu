@@ -1,45 +1,499 @@
 //! ARM (32bit) 命令セットのデコードと実行。
 //!
-//! デコードはビットパターンのマッチ順に依存する: multiply / swap は
-//! halfword 転送パターン (bit7=1, bit4=1) の部分集合、MRS/MSR は
-//! データ処理の S=0 テスト命令のエンコーディングを流用しているため、
-//! 特殊な形を先に判定する。
+//! bits [27:20] (8bit) と bits [7:4] (4bit) を結合した 12bit (4,096 エントリ = 4KB) の
+//! 静的 LUT (`ARM_LUT`) により、従来の 13 段 if-else チェーンを排除し、
+//! 最頻出のデータ処理・ロード/ストア・ブロック転送・分岐を特化ディスパッチする。
 
 use super::{
     Cpu, FLAG_C, FLAG_T, MODE_SVC, MODE_USR, shift_by_immediate, shift_by_register,
 };
 use crate::bus::Bus;
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArmOp {
+    BxOrDp,
+    Multiply,
+    MultiplyLong,
+    SwapOrHalfword,
+    Halfword,
+    MrsOrDp,
+    MsrRegOrDp,
+    MsrImmOrDp,
+    // 即値データ処理 (I=1)
+    AndImm,
+    EorImm,
+    SubImm,
+    SubImmS,
+    AddImm,
+    AddImmS,
+    TstImm,
+    CmpImm,
+    OrrImm,
+    MovImm,
+    MovImmS,
+    // レジスタ即値シフトデータ処理 (I=0, bit4=0)
+    AndReg,
+    EorReg,
+    SubReg,
+    SubRegS,
+    AddReg,
+    AddRegS,
+    TstReg,
+    CmpReg,
+    OrrReg,
+    MovReg,
+    // 汎用データ処理（その他オペコード / レジスタシフト / 論理 S=1 等）
+    DpGeneric,
+    // シングル転送
+    LdrImm,
+    StrImm,
+    LdrbImm,
+    StrbImm,
+    SingleTransferReg,
+    // ブロック転送 / 分岐 / SWI
+    Ldm,
+    Stm,
+    B,
+    Bl,
+    Swi,
+    Nop,
+}
+
+const ARM_LUT: [ArmOp; 4096] = {
+    let mut t = [ArmOp::Nop; 4096];
+    let mut idx = 0usize;
+    while idx < 4096 {
+        let b27_20 = (idx >> 4) as u32;
+        let b7_4 = (idx & 0xF) as u32;
+        t[idx] = if b27_20 == 0x12 && b7_4 == 0x1 {
+            ArmOp::BxOrDp
+        } else if (b27_20 & 0xFC) == 0x00 && b7_4 == 0x9 {
+            ArmOp::Multiply
+        } else if (b27_20 & 0xF8) == 0x08 && b7_4 == 0x9 {
+            ArmOp::MultiplyLong
+        } else if (b27_20 & 0xFB) == 0x10 && b7_4 == 0x9 {
+            ArmOp::SwapOrHalfword
+        } else if (b27_20 & 0xE0) == 0x00 && (b7_4 & 0x9) == 0x9 {
+            ArmOp::Halfword
+        } else if (b27_20 & 0xFB) == 0x10 && b7_4 == 0x0 {
+            ArmOp::MrsOrDp
+        } else if (b27_20 & 0xFB) == 0x12 && b7_4 == 0x0 {
+            ArmOp::MsrRegOrDp
+        } else if (b27_20 & 0xFB) == 0x32 {
+            ArmOp::MsrImmOrDp
+        } else if (b27_20 & 0xC0) == 0x00 {
+            let imm = (b27_20 & 0x20) != 0;
+            let opcode = (b27_20 >> 1) & 0xF;
+            let s = (b27_20 & 1) != 0;
+            if imm {
+                match (opcode, s) {
+                    (0x0, false) => ArmOp::AndImm,
+                    (0x1, false) => ArmOp::EorImm,
+                    (0x2, false) => ArmOp::SubImm,
+                    (0x2, true) => ArmOp::SubImmS,
+                    (0x4, false) => ArmOp::AddImm,
+                    (0x4, true) => ArmOp::AddImmS,
+                    (0x8, true) => ArmOp::TstImm,
+                    (0xA, true) => ArmOp::CmpImm,
+                    (0xC, false) => ArmOp::OrrImm,
+                    (0xD, false) => ArmOp::MovImm,
+                    (0xD, true) => ArmOp::MovImmS,
+                    _ => ArmOp::DpGeneric,
+                }
+            } else if (b7_4 & 1) == 0 {
+                match (opcode, s) {
+                    (0x0, false) => ArmOp::AndReg,
+                    (0x1, false) => ArmOp::EorReg,
+                    (0x2, false) => ArmOp::SubReg,
+                    (0x2, true) => ArmOp::SubRegS,
+                    (0x4, false) => ArmOp::AddReg,
+                    (0x4, true) => ArmOp::AddRegS,
+                    (0x8, true) => ArmOp::TstReg,
+                    (0xA, true) => ArmOp::CmpReg,
+                    (0xC, false) => ArmOp::OrrReg,
+                    (0xD, false) => ArmOp::MovReg,
+                    _ => ArmOp::DpGeneric,
+                }
+            } else {
+                ArmOp::DpGeneric
+            }
+        } else if (b27_20 & 0xC0) == 0x40 {
+            let reg_off = (b27_20 & 0x20) != 0;
+            let byte = (b27_20 & 0x04) != 0;
+            let load = (b27_20 & 0x01) != 0;
+            if reg_off {
+                ArmOp::SingleTransferReg
+            } else {
+                match (load, byte) {
+                    (true, false) => ArmOp::LdrImm,
+                    (false, false) => ArmOp::StrImm,
+                    (true, true) => ArmOp::LdrbImm,
+                    (false, true) => ArmOp::StrbImm,
+                }
+            }
+        } else if (b27_20 & 0xE0) == 0x80 {
+            if (b27_20 & 0x01) != 0 { ArmOp::Ldm } else { ArmOp::Stm }
+        } else if (b27_20 & 0xE0) == 0xA0 {
+            if (b27_20 & 0x10) != 0 { ArmOp::Bl } else { ArmOp::B }
+        } else if (b27_20 & 0xF0) == 0xF0 {
+            ArmOp::Swi
+        } else {
+            ArmOp::Nop
+        };
+        idx += 1;
+    }
+    t
+};
+
+/// `S=0` / 算術命令用の即値シフト（キャリー出力不要）。
+#[inline(always)]
+fn shift_imm_no_carry(val: u32, op: u32, old_c: u32) -> u32 {
+    if (op & 0xFF0) == 0 {
+        return val;
+    }
+    let ty = (op >> 5) & 3;
+    let amount = (op >> 7) & 0x1F;
+    match ty {
+        0 => val << amount,
+        1 => if amount == 0 { 0 } else { val >> amount },
+        2 => if amount == 0 { ((val as i32) >> 31) as u32 } else { ((val as i32) >> amount) as u32 },
+        _ => if amount == 0 { (val >> 1) | (old_c << 31) } else { val.rotate_right(amount) },
+    }
+}
+
 impl Cpu {
+    #[inline(always)]
     pub(super) fn exec_arm(&mut self, bus: &mut Bus, op: u32) {
-        if op & 0x0FFF_FFF0 == 0x012F_FF10 {
-            self.arm_bx(op)
-        } else if op & 0x0FC0_00F0 == 0x0000_0090 {
-            self.arm_multiply(op)
-        } else if op & 0x0F80_00F0 == 0x0080_0090 {
-            self.arm_multiply_long(op)
-        } else if op & 0x0FB0_0FF0 == 0x0100_0090 {
-            self.arm_swap(bus, op)
-        } else if op & 0x0E00_0090 == 0x0000_0090 {
-            self.arm_halfword(bus, op)
-        } else if op & 0x0FBF_0FFF == 0x010F_0000 {
-            self.arm_mrs(op)
-        } else if op & 0x0FB0_FFF0 == 0x0120_F000 {
-            self.arm_msr(op, false)
-        } else if op & 0x0FB0_F000 == 0x0320_F000 {
-            self.arm_msr(op, true)
-        } else if op & 0x0C00_0000 == 0x0000_0000 {
-            self.arm_data_processing(op)
-        } else if op & 0x0C00_0000 == 0x0400_0000 {
-            self.arm_single_transfer(bus, op)
-        } else if op & 0x0E00_0000 == 0x0800_0000 {
-            self.arm_block_transfer(bus, op)
-        } else if op & 0x0E00_0000 == 0x0A00_0000 {
-            self.arm_branch(op)
-        } else if op & 0x0F00_0000 == 0x0F00_0000 {
-            self.do_swi(bus, op >> 16 & 0xFF)
+        let lut_idx = (((op >> 16) & 0xFF0) | ((op >> 4) & 0x0F)) as usize;
+        match ARM_LUT[lut_idx] {
+            ArmOp::AddImm => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
+                self.regs[rd] = self.regs[rn].wrapping_add(op2);
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::AddImmS => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
+                let r = self.add_flags(self.regs[rn], op2, true);
+                self.regs[rd] = r;
+                if rd == 15 {
+                    self.branched = true;
+                    self.restore_cpsr();
+                }
+            }
+            ArmOp::SubImm => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
+                self.regs[rd] = self.regs[rn].wrapping_sub(op2);
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::SubImmS => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
+                let r = self.sub_flags(self.regs[rn], op2, true);
+                self.regs[rd] = r;
+                if rd == 15 {
+                    self.branched = true;
+                    self.restore_cpsr();
+                }
+            }
+            ArmOp::MovImm => {
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
+                self.regs[rd] = op2;
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::MovImmS => {
+                let rd = (op >> 12 & 0xF) as usize;
+                let rot = (op >> 8 & 0xF) * 2;
+                let op2 = (op & 0xFF).rotate_right(rot);
+                if rot != 0 {
+                    self.set_nzc(op2, op2 >> 31 != 0);
+                } else {
+                    self.set_nz(op2);
+                }
+                self.regs[rd] = op2;
+                if rd == 15 {
+                    self.branched = true;
+                    self.restore_cpsr();
+                }
+            }
+            ArmOp::AndImm => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
+                self.regs[rd] = self.regs[rn] & op2;
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::EorImm => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
+                self.regs[rd] = self.regs[rn] ^ op2;
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::OrrImm => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
+                self.regs[rd] = self.regs[rn] | op2;
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::TstImm => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rot = (op >> 8 & 0xF) * 2;
+                let op2 = (op & 0xFF).rotate_right(rot);
+                let r = self.regs[rn] & op2;
+                if rot != 0 {
+                    self.set_nzc(r, op2 >> 31 != 0);
+                } else {
+                    self.set_nz(r);
+                }
+            }
+            ArmOp::CmpImm => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
+                self.sub_flags(self.regs[rn], op2, true);
+            }
+            ArmOp::AddReg => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
+                self.regs[rd] = self.regs[rn].wrapping_add(op2);
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::AddRegS => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
+                let r = self.add_flags(self.regs[rn], op2, true);
+                self.regs[rd] = r;
+                if rd == 15 {
+                    self.branched = true;
+                    self.restore_cpsr();
+                }
+            }
+            ArmOp::SubReg => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
+                self.regs[rd] = self.regs[rn].wrapping_sub(op2);
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::SubRegS => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
+                let r = self.sub_flags(self.regs[rn], op2, true);
+                self.regs[rd] = r;
+                if rd == 15 {
+                    self.branched = true;
+                    self.restore_cpsr();
+                }
+            }
+            ArmOp::EorReg => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
+                self.regs[rd] = self.regs[rn] ^ op2;
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::AndReg => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
+                self.regs[rd] = self.regs[rn] & op2;
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::OrrReg => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
+                self.regs[rd] = self.regs[rn] | op2;
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::MovReg => {
+                let rd = (op >> 12 & 0xF) as usize;
+                let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
+                self.regs[rd] = op2;
+                if rd == 15 {
+                    self.branched = true;
+                }
+            }
+            ArmOp::TstReg => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let mut carry = self.cpsr & FLAG_C != 0;
+                let op2 = shift_by_immediate(
+                    self.regs[(op & 0xF) as usize],
+                    op >> 5 & 3,
+                    op >> 7 & 0x1F,
+                    &mut carry,
+                );
+                self.set_nzc(self.regs[rn] & op2, carry);
+            }
+            ArmOp::CmpReg => {
+                let rn = (op >> 16 & 0xF) as usize;
+                let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
+                self.sub_flags(self.regs[rn], op2, true);
+            }
+            ArmOp::DpGeneric => self.arm_data_processing(op),
+            ArmOp::LdrImm => {
+                let pre = op & (1 << 24) != 0;
+                let up = op & (1 << 23) != 0;
+                let wb = op & (1 << 21) != 0;
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let off = op & 0xFFF;
+                let base = self.regs[rn];
+                let target = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
+                let addr = if pre { target } else { base };
+                let v = bus.read32(addr).rotate_right(8 * (addr & 3));
+                if (!pre || wb) && rn != rd {
+                    self.regs[rn] = target;
+                }
+                self.regs[rd] = v;
+                if rd == 15 {
+                    self.branched = true;
+                }
+                self.extra_cycles += 1;
+            }
+            ArmOp::StrImm => {
+                let pre = op & (1 << 24) != 0;
+                let up = op & (1 << 23) != 0;
+                let wb = op & (1 << 21) != 0;
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let off = op & 0xFFF;
+                let base = self.regs[rn];
+                let target = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
+                let addr = if pre { target } else { base };
+                let v = self.regs[rd].wrapping_add(if rd == 15 { 4 } else { 0 });
+                bus.write32(addr, v);
+                if !pre || wb {
+                    self.regs[rn] = target;
+                }
+                self.extra_cycles += 1;
+            }
+            ArmOp::LdrbImm => {
+                let pre = op & (1 << 24) != 0;
+                let up = op & (1 << 23) != 0;
+                let wb = op & (1 << 21) != 0;
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let off = op & 0xFFF;
+                let base = self.regs[rn];
+                let target = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
+                let addr = if pre { target } else { base };
+                let v = bus.read8(addr) as u32;
+                if (!pre || wb) && rn != rd {
+                    self.regs[rn] = target;
+                }
+                self.regs[rd] = v;
+                if rd == 15 {
+                    self.branched = true;
+                }
+                self.extra_cycles += 1;
+            }
+            ArmOp::StrbImm => {
+                let pre = op & (1 << 24) != 0;
+                let up = op & (1 << 23) != 0;
+                let wb = op & (1 << 21) != 0;
+                let rn = (op >> 16 & 0xF) as usize;
+                let rd = (op >> 12 & 0xF) as usize;
+                let off = op & 0xFFF;
+                let base = self.regs[rn];
+                let target = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
+                let addr = if pre { target } else { base };
+                let v = self.regs[rd].wrapping_add(if rd == 15 { 4 } else { 0 });
+                bus.write8(addr, v as u8);
+                if !pre || wb {
+                    self.regs[rn] = target;
+                }
+                self.extra_cycles += 1;
+            }
+            ArmOp::SingleTransferReg => self.arm_single_transfer(bus, op),
+            ArmOp::Ldm => self.arm_ldm(bus, op),
+            ArmOp::Stm => self.arm_stm(bus, op),
+            ArmOp::B => {
+                let off = ((op as i32) << 8 >> 6) as u32;
+                self.regs[15] = self.regs[15].wrapping_add(off);
+                self.branched = true;
+            }
+            ArmOp::Bl => {
+                let off = ((op as i32) << 8 >> 6) as u32;
+                self.regs[14] = self.regs[15].wrapping_sub(4);
+                self.regs[15] = self.regs[15].wrapping_add(off);
+                self.branched = true;
+            }
+            ArmOp::Multiply => self.arm_multiply(op),
+            ArmOp::MultiplyLong => self.arm_multiply_long(op),
+            ArmOp::Halfword => self.arm_halfword(bus, op),
+            ArmOp::BxOrDp => {
+                if op & 0x0FFF_FFF0 == 0x012F_FF10 {
+                    self.arm_bx(op);
+                } else {
+                    self.arm_data_processing(op);
+                }
+            }
+            ArmOp::SwapOrHalfword => {
+                if op & 0x0FB0_0FF0 == 0x0100_0090 {
+                    self.arm_swap(bus, op);
+                } else {
+                    self.arm_halfword(bus, op);
+                }
+            }
+            ArmOp::MrsOrDp => {
+                if op & 0x0FBF_0FFF == 0x010F_0000 {
+                    self.arm_mrs(op);
+                } else {
+                    self.arm_data_processing(op);
+                }
+            }
+            ArmOp::MsrRegOrDp => {
+                if op & 0x0FB0_FFF0 == 0x0120_F000 {
+                    self.arm_msr(op, false);
+                } else {
+                    self.arm_data_processing(op);
+                }
+            }
+            ArmOp::MsrImmOrDp => {
+                if op & 0x0FB0_F000 == 0x0320_F000 {
+                    self.arm_msr(op, true);
+                } else {
+                    self.arm_data_processing(op);
+                }
+            }
+            ArmOp::Swi => self.do_swi(bus, op >> 16 & 0xFF),
+            ArmOp::Nop => {}
         }
-        // 残り（コプロセッサ・未定義）: GBA に実機能はないため無視
     }
 
     fn arm_bx(&mut self, op: u32) {
@@ -51,16 +505,6 @@ impl Cpu {
             self.cpsr &= !FLAG_T;
             self.regs[15] = v & !3;
         }
-        self.branched = true;
-    }
-
-    fn arm_branch(&mut self, op: u32) {
-        // 24bit 符号付きオフセット ×4
-        let off = ((op as i32) << 8 >> 6) as u32;
-        if op & 1 << 24 != 0 {
-            self.regs[14] = self.regs[15].wrapping_sub(4);
-        }
-        self.regs[15] = self.regs[15].wrapping_add(off);
         self.branched = true;
     }
 
@@ -132,6 +576,7 @@ impl Cpu {
         }
     }
 
+    #[inline]
     fn arm_multiply(&mut self, op: u32) {
         let rd = (op >> 16 & 0xF) as usize;
         let rn = (op >> 12 & 0xF) as usize;
@@ -278,8 +723,7 @@ impl Cpu {
         let rd = (op >> 12 & 0xF) as usize;
         let off = if op & 1 << 25 != 0 {
             // レジスタオフセットは即値シフト形のみ（キャリーは捨てる）
-            let mut c = self.cpsr & FLAG_C != 0;
-            shift_by_immediate(self.regs[(op & 0xF) as usize], op >> 5 & 3, op >> 7 & 0x1F, &mut c)
+            shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1)
         } else {
             op & 0xFFF
         };
@@ -316,89 +760,106 @@ impl Cpu {
         self.extra_cycles += 1;
     }
 
-    fn arm_block_transfer(&mut self, bus: &mut Bus, op: u32) {
+    #[inline]
+    fn arm_ldm(&mut self, bus: &mut Bus, op: u32) {
         let pre = op & 1 << 24 != 0;
         let up = op & 1 << 23 != 0;
         let s = op & 1 << 22 != 0;
         let wb = op & 1 << 21 != 0;
-        let load = op & 1 << 20 != 0;
         let rn = (op >> 16 & 0xF) as usize;
         let list = op & 0xFFFF;
         let n = list.count_ones();
         if n == 0 {
-            return; // 空リストの特殊挙動（r15 転送 + base±0x40）は未対応
+            return;
         }
         let base = self.regs[rn];
-        // 転送は常に昇順アドレスで行い、開始位置だけをモードで変える
         let (mut addr, new_base) = if up {
             (if pre { base.wrapping_add(4) } else { base }, base.wrapping_add(4 * n))
         } else {
             let low = base.wrapping_sub(4 * n);
             (if pre { low } else { low.wrapping_add(4) }, low)
         };
-        // S ビット: LDM で r15 を含む場合は SPSR 復帰、それ以外はユーザーバンク転送
-        let user_bank = s && !(load && list & 0x8000 != 0);
-        if load {
-            if wb && list & 1 << rn == 0 {
-                self.regs[rn] = new_base;
+        let user_bank = s && list & 0x8000 == 0;
+        if wb && list & 1 << rn == 0 {
+            self.regs[rn] = new_base;
+        }
+        if !user_bank {
+            let mut m = list & 0x7FFF;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                self.regs[r] = bus.read32(addr);
+                addr = addr.wrapping_add(4);
             }
-            if !user_bank {
-                let mut m = list & 0x7FFF;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    self.regs[r] = bus.read32(addr);
-                    addr = addr.wrapping_add(4);
-                }
-                if list & 0x8000 != 0 {
-                    self.regs[15] = bus.read32(addr);
-                    self.branched = true;
-                    if s {
-                        self.restore_cpsr();
-                    }
-                }
-            } else {
-                let mut m = list;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let v = bus.read32(addr);
-                    addr = addr.wrapping_add(4);
-                    self.set_user_reg(r, v);
+            if list & 0x8000 != 0 {
+                self.regs[15] = bus.read32(addr);
+                self.branched = true;
+                if s {
+                    self.restore_cpsr();
                 }
             }
         } else {
-            if !user_bank && (list & (0x8000 | (1 << rn))) == 0 {
-                let mut m = list;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    bus.write32(addr, self.regs[r]);
-                    addr = addr.wrapping_add(4);
-                }
-            } else {
-                let first = list.trailing_zeros() as usize;
-                let mut m = list;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let v = if r == 15 {
-                        self.regs[15].wrapping_add(4) // PC+12
-                    } else if r == rn {
-                        // ベースがリスト先頭なら旧値、それ以外は書き戻し後の値が格納される
-                        if r == first { base } else { new_base }
-                    } else if user_bank {
-                        self.user_reg(r)
-                    } else {
-                        self.regs[r]
-                    };
-                    bus.write32(addr, v);
-                    addr = addr.wrapping_add(4);
-                }
+            let mut m = list;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let v = bus.read32(addr);
+                addr = addr.wrapping_add(4);
+                self.set_user_reg(r, v);
             }
-            if wb {
-                self.regs[rn] = new_base;
+        }
+        self.extra_cycles += n + 1;
+    }
+
+    #[inline]
+    fn arm_stm(&mut self, bus: &mut Bus, op: u32) {
+        let pre = op & 1 << 24 != 0;
+        let up = op & 1 << 23 != 0;
+        let s = op & 1 << 22 != 0;
+        let wb = op & 1 << 21 != 0;
+        let rn = (op >> 16 & 0xF) as usize;
+        let list = op & 0xFFFF;
+        let n = list.count_ones();
+        if n == 0 {
+            return;
+        }
+        let base = self.regs[rn];
+        let (mut addr, new_base) = if up {
+            (if pre { base.wrapping_add(4) } else { base }, base.wrapping_add(4 * n))
+        } else {
+            let low = base.wrapping_sub(4 * n);
+            (if pre { low } else { low.wrapping_add(4) }, low)
+        };
+        if !s && (list & (0x8000 | (1 << rn))) == 0 {
+            let mut m = list;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                bus.write32(addr, self.regs[r]);
+                addr = addr.wrapping_add(4);
             }
+        } else {
+            let first = list.trailing_zeros() as usize;
+            let mut m = list;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let v = if r == 15 {
+                    self.regs[15].wrapping_add(4) // PC+12
+                } else if r == rn {
+                    // ベースがリスト先頭なら旧値、それ以外は書き戻し後の値が格納される
+                    if r == first { base } else { new_base }
+                } else if s {
+                    self.user_reg(r)
+                } else {
+                    self.regs[r]
+                };
+                bus.write32(addr, v);
+                addr = addr.wrapping_add(4);
+            }
+        }
+        if wb {
+            self.regs[rn] = new_base;
         }
         self.extra_cycles += n + 1;
     }
