@@ -12,13 +12,13 @@
 | BG 描画 | ✅ 完了 | SCX/SCY スクロール・BGP パレット |
 | ウィンドウ描画 | ✅ 完了 | WX/WY・WINDOW_TILE_MAP 対応 |
 | スプライト描画 | ✅ 完了 | OAMScan・8x16モード・OBP0/OBP1・優先度 |
-| ジョイパッド入力 | ✅ 完了 | SDL2 キーマッピング・割り込み生成 |
+| ジョイパッド入力 | ✅ 完了 | 選択中の列だけの割り込み生成 |
 | MBC1 | ✅ 完了 | ROM/RAM バンク切り替え（複数ゲーム入りの MBC1M は非対応） |
 | MBC2 | ✅ 完了 | 内蔵 512×4bit RAM |
 | MBC3 | ✅ 完了 | バンク切り替え（RTC は未実装） |
 | MBC5 | ✅ 完了 | 9ビット ROM バンク・4ビット RAM バンク（Rumble 付きは振動なしで動作） |
 | OAM DMA | ✅ 完了 | 0xFF46 書き込みで 160 バイト転送 |
-| APU（音声） | ✅ 完了 | CH1–4・Frame Sequencer・SDL2 AudioQueue |
+| APU（音声） | ✅ 完了 | CH1–4・Frame Sequencer |
 | blargg cpu_instrs | ✅ 全 pass | 全11テスト |
 | dmg-acid2 / cgb-acid2 | ✅ 全画素一致 | `cargo test` で自動比較（`core/src/acid2_tests.rs`） |
 | MBC3 RTC | ❌ 未実装 | ポケモン金銀等の時計機能 |
@@ -57,13 +57,7 @@
 
 ### ✅ ジョイパッド入力（`src/joypad.rs`）
 
-| ゲームボタン | キー |
-|---|---|
-| A | Z |
-| B | X |
-| Start | Return |
-| Select | Right Shift |
-| 十字キー | 矢印キー |
+- ボタンの読み取りは `InputSource` トレイトで差し替える。Teensy の配線は `docs/teensy_button_wiring.md` を参照
 
 ### ✅ カートリッジ / MBC（`src/cartridge.rs`）
 
@@ -85,16 +79,7 @@
 - NR50（マスターボリューム）/ NR51（パンニング）/ NR52（電源）実装済み
 - NR52 電源 OFF 時にレジスタをリセット、Wave RAM は保持
 - 分数カウンタ方式で 44100 Hz サンプリング
-- SDL2 AudioQueue（ステレオ f32）で出力
-- オーディオデバイス不在時は警告を出して無音で継続（WSL2 対応）
-
-**PulseAudio（WSLg）での音声出力:**
-WSL2 では `libpulse-dev` をインストールして SDL2 を再ビルドすることで PulseAudio 経由で音声が出る。
-
-```bash
-sudo apt install libpulse-dev
-cargo clean && cargo build
-```
+- 出力先は `AudioSink` トレイトで差し替える。Teensy では SAI2 から出力する
 
 ### ❌ MBC3 RTC
 

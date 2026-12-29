@@ -11,12 +11,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## ビルドと実行
 
 ```bash
-# CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build
-cargo build
-cargo run
-cargo build --release
-cargo test
-cargo check
+cargo test --workspace --release
+cd teensy && make ROM=/path/to/game.gb build        # 埋め込み ROM
+cd teensy && make FEATURES=real-cart build          # 実カートリッジ
 ```
 
 高速パス（`run_frame`）を変更したら、差分ファジングのシードを増やして `step()` との一致を確認し、効果は `tools/m7_bench`（QEMU 上の Cortex-M7 命令数）で測る。
@@ -28,13 +25,22 @@ cd tools/m7_bench && cargo run --release
 
 ファジングは2経路の一致しか見ないので、実機との一致は検証 ROM（`core/src/conformance_tests.rs`、`acid2_tests.rs`）で確認する。
 
-実行には作業ディレクトリに `dmg_bootrom.bin` が必要。起動時に `test_rom.gb` または `cpu_instrs.gb` があれば自動ロードする。
+動作対象は Teensy 4.1（`teensy/`）。PC 向けの画面・音声・入力はなく、`host/examples/` に調査用のツールだけがある。
+
+```bash
+cargo run -p gb-host --release --example test_rom <rom.gb>      # blargg 形式の検証 ROM の結果を表示
+cargo run -p gb-host --release --example audio_dump <rom.gb>    # 音声を WAV に保存
+cargo run -p gb-host --release --example trace <rom.gb>         # PC やレジスタの推移を表示
+cargo run -p gb-host --release --example speed_check <rom.gb>   # 倍速切替とフレーム間隔を確認
+```
 
 ## アーキテクチャ
 
+以下の `src/` は `core/src/`（no_std の `gb-core` クレート）を指す。
+
 ### メインループ（`src/gameboy.rs`）
 
-`GameBoy` 構造体がCPU・MMU・レンダラーを統括。ループはナノ秒精度でM-cycleタイミング（954ns/cycle）に同期し、毎サイクルCPUとPPUを1ステップ進める。PPUがフレーム完成を通知したときのみ `Renderer::draw()` を呼ぶ。
+`GameBoy` 構造体が CPU・MMU・表示・音声・入力を統括する。`step()` は 1 M-cycle ずつ進める基準実装、`run_frame()` は次のイベントまで一括で進める高速版で、Teensy は後者を使う。実時間との同期は `teensy/src/main.rs` が行う。
 
 ### CPU（`src/cpu.rs` + `src/cpu/`）
 
@@ -57,23 +63,19 @@ cd tools/m7_bench && cargo run --release
 
 ### カートリッジ / MBC（`src/cartridge.rs`）
 
-`MemoryBankController` トレイトで抽象化。実装済み: `RomOnly`（ROM+RAM 含む）、`Mbc1`、`Mbc2`、`Mbc3`（RTC なし）、`Mbc5`。それ以外は `RomOnly` にフォールバック。
+`Cartridge<Rom, Ram>` がメモリ上の ROM に MBC をかぶせる。Teensy の埋め込み ROM モード（`teensy/src/flash_cart.rs`）と `host` が共用する。対応: ROM のみ / ROM+RAM / MBC1 / MBC2 / MBC3（RTC なし）/ MBC5。実カートリッジは本物の MBC が動くので使わない（`teensy/src/cartridge.rs`）。
 
 ### PPU（`src/ppu.rs`）
 
 モード遷移: OAMScan → Drawing → HBlank → (144行で) VBlank。160×144ピクセルバッファ（パレットインデックス0–3）を出力。`emulate_cycle()` がフレーム完成時に `true` を返す。
 
-### レンダリング（`src/renderer.rs`、`src/lcd.rs`）
+### プラットフォーム（`src/platform.rs`）
 
-`Renderer` トレイト（`draw(&[u8])`）を実装：
-- **`Lcd`**（`lcd.rs`）: SDL2でウィンドウ表示。スケール4倍。デフォルト使用。
-- **`TerminalRenderer`**（`renderer.rs`）: ASCIIアートでターミナル出力。`main.rs` でコメントアウト中。
-
-SDL2依存: macOSは `raw-window-handle` 機能、その他は静的リンク（`bundled`）を使用（`Cargo.toml` 参照）。
+表示・音声・カートリッジは `Display` / `AudioSink` / `CartridgeBus` トレイト、入力は `src/input.rs` の `InputSource` で差し替える。Teensy の実装は `teensy/src/` にある。
 
 ## GBA エミュレーション（`gba/` = gba-core クレート）
 
-GB とは独立した no_std コア。`.gba` 拡張子の ROM を渡すと host が GBA モードで起動する（`host/src/gba_run.rs`）。
+GB とは独立した no_std コア。Teensy では `gba-teensy`（`teensy/src/gba_main.rs`、`make gba-build`）として動く。
 
 - **CPU**（`gba/src/cpu/`）: ARM7TDMI。ARM/Thumb 両命令セット、モード別バンクレジスタ。パイプラインは「r15 = 実行中命令 + 8（Thumb は +4）」の規約で近似
 - **BIOS**: `gba_bios.bin`（16KB）があれば実 BIOS、なければ HLE（`cpu/swi.rs`。主要 SWI と IRQ ディスパッチを実装）
