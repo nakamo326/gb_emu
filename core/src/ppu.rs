@@ -275,15 +275,27 @@ impl Ppu {
         ]
     }
 
+    /// VRAM (`0x8000..=0x9FFF`, 選択中バンク) の読み出し。
+    #[inline(always)]
+    pub fn read_vram(&self, addr: u16) -> u8 {
+        if self.mode == Mode::Drawing {
+            0xFF
+        } else {
+            self.vram[(self.vbk & 1) as usize][addr as usize & 0x1FFF]
+        }
+    }
+
+    /// VRAM (`0x8000..=0x9FFF`, 選択中バンク) への書き込み。
+    #[inline(always)]
+    pub fn write_vram(&mut self, addr: u16, val: u8) {
+        if self.mode != Mode::Drawing {
+            self.vram[(self.vbk & 1) as usize][addr as usize & 0x1FFF] = val;
+        }
+    }
+
     pub fn read(&self, addr: u16) -> u8 {
         match addr {
-            0x8000..=0x9FFF => {
-                if self.mode == Mode::Drawing {
-                    0xFF
-                } else {
-                    self.vram[self.vbk as usize][addr as usize & 0x1FFF]
-                }
-            }
+            0x8000..=0x9FFF => self.read_vram(addr),
             0xFE00..=0xFE9F => {
                 if self.mode == Mode::Drawing || self.mode == Mode::OAMScan {
                     0xFF
@@ -327,11 +339,7 @@ impl Ppu {
 
     pub fn write(&mut self, addr: u16, val: u8) {
         match addr {
-            0x8000..=0x9FFF => {
-                if self.mode != Mode::Drawing {
-                    self.vram[self.vbk as usize][addr as usize & 0x1FFF] = val;
-                }
-            }
+            0x8000..=0x9FFF => self.write_vram(addr, val),
             0xFE00..=0xFE9F => {
                 if self.mode != Mode::Drawing && self.mode != Mode::OAMScan {
                     let off = addr as usize & 0xFF;
@@ -1251,7 +1259,7 @@ impl Ppu {
         (&self.vram, &self.oam)
     }
 
-    /// デバッグ用: 現在の LCDC 値。
+    /// 現在の LCDC 値。
     pub fn lcdc(&self) -> u8 {
         self.lcdc
     }
