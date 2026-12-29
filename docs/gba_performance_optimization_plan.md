@@ -117,11 +117,11 @@ GBA の総 RAM は約 466KB（フレームバッファ 76.8KB 別）。Teensy 4.
 | 6 | Phase 2: PPU | `render_text_bg` の 8px タイル単位描画 ＋ 4bpp `u32` 一括ロード＆全透明即スキップ | `gba/src/ppu.rs` | スクリーンエントリ読出 1/8 化、空タイル即スキップ。Mode 0 さらに 2〜3 倍 | ✅ 完了 |
 | 7 | Phase 2: PPU | `render_objs` 高速化（X クリップ事前計算、非アフィン/アフィン分離、アフィン増分化、OAM 走査マスク） | `gba/src/ppu.rs` | 128 OAM 空走査削減、毎ピクセル分岐・乗算排除 | ✅ 完了 |
 | 8 | Phase 2: PPU | `render_affine_bg` / `render_bitmap` 高速化 ＋ ブレンド/ウィンドウありパスのスパン事前計算 | `gba/src/ppu.rs` | Mode 2/3/4/5 およびエフェクト有効画面を 2〜3 倍高速化 | ✅ 完了 |
-| 9 | Phase 3: CPU | 命令フェッチ直通ページキャッシュ ＋ Thumb / ARM モード分離タイトループ（`pc` ローカル変数化） | `gba/src/cpu/mod.rs`, `gba/src/bus.rs` | 毎命令のバスディスパッチ・`thumb()` 分岐・`regs[15]` 二重書込・`HLE_IRQ_RETURN` 判定を排除 | ⏳ 次着手 |
-| 10 | Phase 3: CPU | `check_cond` 32B ビットマスク LUT + `AL` 高速パス ＋ CPSR フラグ一括更新 ＋ `LDM/STM/PUSH/POP` `trailing_zeros` 化 | `gba/src/cpu/mod.rs`, `arm.rs`, `thumb.rs` | 条件判定・フラグ更新・ブロック転送のオーバーヘッド削減 | ⏳ 未着手 |
-| 11 | Phase 3: CPU | Thumb 10bit LUT (`op >> 6`, 1024 エントリ) テーブル駆動デコード化 | `gba/src/cpu/thumb.rs` | 多段 `match` 解消、命令ディスパッチ 1 回化（DTCM 1〜4KB 以内に抑制） | ⏳ 未着手 |
-| 12 | Phase 3: CPU | ARM 12bit LUT (`4096` エントリ) テーブル駆動デコード化 | `gba/src/cpu/arm.rs` | 13 段 `if-else` チェーン撤廃、`S` ビット・即値/レジスタシフト特殊化 | ⏳ 未着手 |
-| 13 | Phase 4: 組込み | PPU スキャンライン直出力 (`ScanlineSink`) ＋ `rgb565-output` feature（パレット書込時 RGB565 変換） | `gba/src/ppu.rs`, `gba/src/gba.rs`, `gba/Cargo.toml` | 76.8KB フレームバッファ撤去、Teensy ST7789 向け色変換コストゼロ化 | ⏳ 未着手 |
+| 9 | Phase 3: CPU | 命令フェッチ直通ページキャッシュ ＋ Thumb / ARM モード分離タイトループ（`pc` ローカル変数化） | `gba/src/cpu/mod.rs`, `gba/src/bus.rs` | 毎命令のバスディスパッチ・`thumb()` 分岐・`regs[15]` 二重書込・`HLE_IRQ_RETURN` 判定を排除 | ✅ 完了 |
+| 10 | Phase 3: CPU | `check_cond` 32B ビットマスク LUT + `AL` 高速パス ＋ CPSR フラグ一括更新 ＋ `LDM/STM/PUSH/POP` `trailing_zeros` 化 | `gba/src/cpu/mod.rs`, `arm.rs`, `thumb.rs` | 条件判定・フラグ更新・ブロック転送のオーバーヘッド削減 | ✅ 完了 |
+| 11 | Phase 3: CPU | Thumb 10bit LUT (`op >> 6`, 1024 エントリ) テーブル駆動デコード化 | `gba/src/cpu/thumb.rs` | 多段 `match` 解消、命令ディスパッチ 1 回化（DTCM 1KB） | ✅ 完了 |
+| 12 | Phase 3: CPU | ARM 12bit LUT (`4096` エントリ) テーブル駆動デコード化 | `gba/src/cpu/arm.rs` | 13 段 `if-else` チェーン撤廃、`S` ビット・即値/レジスタシフト特殊化（DTCM 4KB） | ✅ 完了 |
+| 13 | Phase 4: 組込み | PPU スキャンライン直出力 (`ScanlineSink`) ＋ `rgb565-output` feature（パレット書込時 RGB565 変換） | `gba/src/ppu.rs`, `gba/src/gba.rs`, `gba/Cargo.toml` | 76.8KB フレームバッファ撤去、Teensy ST7789 向け色変換コストゼロ化 | ⏳ 次着手 |
 | 14 | Phase 4: 組込み | `alloc` 依存の分離（`feature = "alloc"` デフォルト有効）、`swi::lz77`/`rl_uncomp` ゼロアロケーション化、固定配列 / 外部バッファ注入＋`init_in_place` | `gba/src/lib.rs`, `bus.rs`, `ppu.rs`, `cpu/swi.rs` | DTCM/OCRAM2/PSRAM への静的セクション配置を可能にし、Teensy 4.1 移植準備を完了 | ⏳ 未着手 |
 | 15 | Phase 4: 組込み | Teensy 4.1 (`thumbv7em-none-eabihf`, `cortex-m7`) クロスビルド・ELF セクション/コードサイズ検証 | `gba/`, 検証用クレート or ビルド確認 | ITCM / DTCM / OCRAM2 収まりと Cortex-M7 逆アセンブル品質を定量確認 | ⏳ 未着手 |
 
@@ -188,3 +188,7 @@ GBA の総 RAM は約 466KB（フレームバッファ 76.8KB 別）。Teensy 4.
 | **#6 Tile 8px** | 94.4 | 44.7 | 1930.7 fps | 1498.4 fps | 2091.7 fps | 722.7 fps | 440.7 fps | 8pxタイル描画 + u32空行スキップ (75%empty 5215fps) |
 | **#7 OBJ Fast** | 91.6 | 40.4 | 2200.1 fps | 1648.1 fps | 2301.8 fps | 638.5 fps | 412.5 fps | OAM早期スキップ・Xクリップ・非アフィン/アフィン分離 |
 | **#8 PPU Full** | 89.4 | 43.0 | **2419.3 fps** | **1573.8 fps** | **2505.3 fps** | **751.6 fps** | **427.4 fps** | BG事前ソート・ウィンドウ水平スパン (blend+win 980fps, Mode3 5445fps) |
+| **#9 Batch Fetch** | 74.8 | 44.7 | 2379.5 fps | 1576.3 fps | 2475.3 fps | 714.3 fps | 484.6 fps | Thumb/ARMモード分離バッチ + fetch16/32_fast |
+| **#10 Cond/Flags** | 81.4 | 45.3 | 2419.9 fps | 1599.5 fps | 2479.8 fps | 726.6 fps | 512.6 fps | COND_LUT(32B)・単一RMWフラグ・trailing_zerosブロック転送 |
+| **#11 Thumb LUT** | 95.4 | 47.5 | 2391.3 fps | 1581.1 fps | 2538.9 fps | **973.6 fps** | 523.9 fps | Thumb 10bit LUT (1KB) + インライン融合 (+34%) |
+| **#12 ARM LUT** | **107.8** | **80.4** | **2331.1 fps** | **1587.2 fps** | **2447.6 fps** | **1023.7 fps** | **795.6 fps** | ARM 12bit LUT (4KB) + 最頻出命令特化 (**7.00× / 5.40× vs Baseline**) |
