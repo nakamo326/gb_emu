@@ -110,15 +110,16 @@ static IO_WRITE_STABLE: [u32; 8] = io_set(&[
     (0x70, 0x70), // SVBK
 ]);
 
+/// フィールド順は意図的: ARM のロード/ストア即値オフセットは 4KB までしか届かないため、
+/// 毎命令触れる小さなフィールドを先頭に集め、大きな配列を持つ `wram` / `ppu` を末尾に置く。
+/// 既定の `repr(Rust)` では並びが保証されず、97KB 先への `movw/movt` が各所に展開される。
+#[repr(C)]
 pub struct Mmu<C: CartridgeBus> {
-    pub bootrom: Bootrom,
-    pub cart: C,
-    pub wram: WRam,
-    pub hram: HRam,
-    pub ppu: Ppu,
     pub timer: Timer,
-    pub joypad: Joypad,
-    pub apu: Apu,
+    /// 割り込みフラグ (0xFF0F)
+    pub if_: u8,
+    /// 割り込み許可 (0xFFFF)
+    pub ie: u8,
     /// CGB モードで動作しているか
     pub cgb_mode: bool,
     /// KEY1 (0xFF4D): bit7=現在の速度(0=通常, 1=倍速), bit0=切替準備
@@ -131,12 +132,15 @@ pub struct Mmu<C: CartridgeBus> {
     hdma_remaining: u8,
     /// true = HBlank DMA、false = 汎用 DMA（汎用は即座に完了するので状態は不要）
     hdma_hblank_mode: bool,
-    /// 割り込みフラグ (0xFF0F)
-    pub if_: u8,
-    /// 割り込み許可 (0xFFFF)
-    pub ie: u8,
     /// シリアルデータ (0xFF01)
     serial_data: u8,
+    pub joypad: Joypad,
+    pub cart: C,
+    pub hram: HRam,
+    pub bootrom: Bootrom,
+    pub apu: Apu,
+    pub wram: WRam,
+    pub ppu: Ppu,
     /// blargg テスト ROM の出力監視（host のみ）
     #[cfg(feature = "test-harness")]
     pub test: TestHarness,

@@ -238,6 +238,8 @@ struct SpriteData {
     flags: u8,
 }
 
+/// 即値オフセットで届くよう、大きな配列は末尾に置く（[`crate::mmu::Mmu`] と同じ理由）。
+#[repr(C)]
 pub struct Ppu {
     /// CGB モードで動作しているか（ROM ヘッダ 0x0143 で決定）
     pub cgb_mode: bool,
@@ -253,13 +255,9 @@ pub struct Ppu {
     obp1: u8,
     wy: u8,
     wx: u8,
-    /// VRAM: バンク 0 (0x8000-0x9FFF) + バンク 1 (CGB 専用)
-    vram: [[u8; 0x2000]; 2],
     /// VBK (0xFF4F): 現在の VRAM バンク番号 (0 or 1)
     vbk: u8,
     oam: [u8; 0xA0],
-    /// 画面 (`LINE_PAD..LINE_PAD + 160 * 144`) と、その前後の余白
-    buffer: [u16; LCD_WIDTH * LCD_HEIGHT + 2 * LINE_PAD],
     /// OAMScan で収集したスプライト（最大10）
     sprite_buffer: heapless::Vec<SpriteData, 10>,
     /// ウィンドウ内部 Y カウンタ（VBlank でリセット）
@@ -293,13 +291,17 @@ pub struct Ppu {
     ocps: u8,
     /// OPRI (0xFF6C): OBJ 優先度モード (0=OAM 順, 1=X 座標順/DMG 互換)
     opri: u8,
-    /// 各スキャンラインにかかるスプライトの集合（OAM 番号 n = 要素 n/32 の MSB から n%32 番目）。
-    /// OAM の Y 座標かスプライト高さが変わったときに遅延再構築する
-    oam_lines: [[u32; 2]; LCD_HEIGHT],
     /// `oam_lines` 構築時のスプライト高さ (8 or 16)
     oam_cached_height: u8,
     /// OAM の Y 座標または DMA 転送で変更が入ったか
     oam_y_dirty: bool,
+    /// 各スキャンラインにかかるスプライトの集合（OAM 番号 n = 要素 n/32 の MSB から n%32 番目）。
+    /// OAM の Y 座標かスプライト高さが変わったときに遅延再構築する
+    oam_lines: [[u32; 2]; LCD_HEIGHT],
+    /// VRAM: バンク 0 (0x8000-0x9FFF) + バンク 1 (CGB 専用)
+    vram: [[u8; 0x2000]; 2],
+    /// 画面 (`LINE_PAD..LINE_PAD + 160 * 144`) と、その前後の余白
+    buffer: [u16; LCD_WIDTH * LCD_HEIGHT + 2 * LINE_PAD],
 }
 
 impl Ppu {

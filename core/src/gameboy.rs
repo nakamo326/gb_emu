@@ -21,14 +21,17 @@ pub struct StepResult {
 ///
 /// タイミング駆動（M-cycle 周期のスリープ等）は行わず、[`GameBoy::step`] を
 /// 各プラットフォームの main ループが必要なペースで呼ぶ。
+///
+/// 毎命令触れる `cpu` と `mmu` の先頭部が即値オフセットで届くよう、この順に固定する（[`Mmu`] と同じ理由）。
+#[repr(C)]
 pub struct GameBoy<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> {
     cpu: Cpu,
-    mmu: Mmu<C>,
-    display: D,
-    audio: A,
-    input: I,
     /// CGB ダブルスピード時に PPU/APU を 1 step おきに進めるための位相フラグ。
     av_phase: bool,
+    mmu: Mmu<C>,
+    input: I,
+    audio: A,
+    display: D,
 }
 
 impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A, I> {
