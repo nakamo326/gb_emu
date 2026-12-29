@@ -108,6 +108,13 @@ fn read_stack16_slow<B: MemoryBus>(bus: &B, sp0: u16) -> u16 {
     (bus.read(sp0) as u16) | ((bus.read(sp0.wrapping_add(1)) as u16) << 8)
 }
 
+/// `0xFF00 + lo` へのアクセスが APU レジスタを読み書きしうるか。
+/// OAM DMA (0x46) と HDMA5 (0x55) は、転送元に I/O 域を指定されると APU を読むため含める。
+#[inline(always)]
+fn may_touch_apu(lo: u8) -> bool {
+    matches!(lo, 0x10..=0x3F | 0x46 | 0x55)
+}
+
 /// ポーリングワープ用の高速除算。
 /// `loop_cyc == 8` は右シフト、`loop_cyc == 6` は 32bit 乗算シフトで `udiv` を回避する。
 /// `(avail * 0xAAAB) >> 18` は `avail <= 98_301` でオーバーフローせず `avail / 6` と完全一致する
@@ -1175,7 +1182,10 @@ impl Cpu {
     /// false の場合、毎サイクルの APU 強制フラッシュを省略し 256 サイクルバッチを維持できる。
     #[inline(always)]
     pub fn strict_step_needs_apu_sync<B: MemoryBus>(&self, bus: &B) -> bool {
-        if !self.done || self.regs.pc >= 0xFF00 {
+        // VRAM / OAM 上のコードは、オペランドを読むまでに PPU モードが変わると読み出し値も変わり、
+        // ここでの先読み判定が当てにならないため常に同期する。
+        let pc = self.regs.pc;
+        if !self.done || pc.wrapping_sub(0x7FFE) < 0x2002 || pc >= 0xFDFE {
             return true;
         }
         let pending = bus.ie() & bus.if_() & 0x1F;
@@ -1193,10 +1203,10 @@ impl Cpu {
                 } else {
                     bus.read(self.regs.pc)
                 };
-                (0x10..=0x3F).contains(&a8)
+                may_touch_apu(a8)
             }
             // LD ($FF00+C), A / LD A, ($FF00+C)
-            0xE2 | 0xF2 => (0x10..=0x3F).contains(&self.regs.c()),
+            0xE2 | 0xF2 => may_touch_apu(self.regs.c()),
             // LD (a16), A / LD A, (a16) / LD (a16), SP
             0xEA | 0xFA | 0x08 => {
                 let hi_addr = self.regs.pc.wrapping_add(1);
