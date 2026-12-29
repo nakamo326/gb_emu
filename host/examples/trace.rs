@@ -1,6 +1,6 @@
 //! 一時的な調査用ツール: ROM を高速実行し、PC/LCDC/CGB パレット等を定期的にダンプする。
 //! GBC ROM が白画面のまま固まる問題の切り分けに使用。
-//! 使い方: cargo run --example trace -- <rom_path> [max_frames]
+//! 使い方: cargo run -p gb-host --release --example trace <rom.gb> [max_frames]
 
 use gb_core::bootrom::Bootrom;
 use gb_core::gameboy::GameBoy;
