@@ -287,58 +287,185 @@ impl Ppu {
 
     fn render_scanline(&mut self) {
         let ly = self.vcount as usize;
+        let dispcnt = self.dispcnt;
 
-        if self.dispcnt & 0x80 != 0 {
+        if dispcnt & 0x80 != 0 {
             // forced blank は白
             self.framebuffer[ly * WIDTH..][..WIDTH].fill(0x7FFF);
             return;
         }
 
-        let mode = self.dispcnt & 7;
-        let mut bg = [[TRANSPARENT; WIDTH]; 4];
-        let bg_on = |n: usize| self.dispcnt & (0x100 << n) != 0;
-        match mode {
-            0 => {
-                for n in 0..4 {
-                    if bg_on(n) {
-                        self.render_text_bg(n, ly, &mut bg[n]);
-                    }
-                }
+        let mode = dispcnt & 7;
+        let windows_active = dispcnt & 0xE000 != 0;
+        let bld_mode = (self.bldcnt >> 6) & 3;
+        let obj_on = dispcnt & 0x1000 != 0;
+
+        // ウィンドウなし & 色特殊効果なしの場合、半透明 OBJ が無ければ Painter's algorithm で
+        // 中間 BG バッファ (1.9KB) と 240x4x5 コンポジット探索を完全にスキップできる
+        if !windows_active && bld_mode == 0 {
+            if !obj_on {
+                self.render_scanline_painter(ly, mode, None);
+                return;
             }
-            1 => {
-                for n in 0..2 {
-                    if bg_on(n) {
-                        self.render_text_bg(n, ly, &mut bg[n]);
-                    }
-                }
-                if bg_on(2) {
-                    self.render_affine_bg(2, &mut bg[2]);
-                }
+            let mut obj_color = [TRANSPARENT; WIDTH];
+            let mut obj_prio = [4u8; WIDTH];
+            let mut obj_semi = [false; WIDTH];
+            let mut obj_win = [false; WIDTH];
+            let meta = self.render_objs(
+                ly,
+                &mut obj_color,
+                &mut obj_prio,
+                &mut obj_semi,
+                &mut obj_win,
+            );
+            if !meta.has_semi || (self.bldcnt & 0x3F00) == 0 {
+                self.render_scanline_painter(ly, mode, Some((&obj_color, &obj_prio, meta)));
+                return;
             }
-            2 => {
-                for n in 2..4 {
-                    if bg_on(n) {
-                        self.render_affine_bg(n, &mut bg[n]);
-                    }
-                }
-            }
-            3..=5 => {
-                if bg_on(2) {
-                    self.render_bitmap(mode, ly, &mut bg[2]);
-                }
-            }
-            _ => {}
+            self.render_scanline_full(ly, mode, &obj_color, &obj_prio, &obj_semi, &obj_win);
+            return;
         }
 
         let mut obj_color = [TRANSPARENT; WIDTH];
         let mut obj_prio = [4u8; WIDTH];
         let mut obj_semi = [false; WIDTH];
         let mut obj_win = [false; WIDTH];
-        if self.dispcnt & 0x1000 != 0 {
+        if obj_on {
             self.render_objs(ly, &mut obj_color, &mut obj_prio, &mut obj_semi, &mut obj_win);
         }
+        self.render_scanline_full(ly, mode, &obj_color, &obj_prio, &obj_semi, &obj_win);
+    }
 
-        let backdrop = self.pal_color(0);
+    /// ウィンドウ・色特殊効果なし時の高速パス（Painter's algorithm）。
+    /// バックドロップで塗った後、優先度 3→0 の昇順（同一優先度では BG3→BG0→OBJ）で直接上書きする。
+    fn render_scanline_painter(
+        &mut self,
+        ly: usize,
+        mode: u16,
+        objs: Option<(&[u16; WIDTH], &[u8; WIDTH], ObjLineMeta)>,
+    ) {
+        let dispcnt = self.dispcnt;
+        let backdrop = self.pal_u16[0];
+        let bgcnt = self.bgcnt;
+        let bghofs = self.bghofs;
+        let bgvofs = self.bgvofs;
+        let bgpa = self.bgpa;
+        let bgpc = self.bgpc;
+        let bgx_int = self.bgx_int;
+        let bgy_int = self.bgy_int;
+        let vram = &*self.vram;
+        let pal_u16 = &self.pal_u16;
+        let fb_row: &mut [u16; WIDTH] =
+            (&mut self.framebuffer[ly * WIDTH..ly * WIDTH + WIDTH]).try_into().unwrap();
+
+        fb_row.fill(backdrop);
+
+        // 各モードで有効になり得る BG（同一優先度は BG0 > BG1 > BG2 > BG3 のため奥から降順に描画）
+        let bg_order: &[usize] = match mode {
+            0 => &[3, 2, 1, 0],
+            1 => &[2, 1, 0],
+            2 => &[3, 2],
+            3..=5 => &[2],
+            _ => &[],
+        };
+
+        for prio in (0..4u8).rev() {
+            for &n in bg_order {
+                if dispcnt & (0x100 << n) != 0 && (bgcnt[n] & 3) as u8 == prio {
+                    match mode {
+                        0 => render_text_bg_raw(vram, pal_u16, bgcnt[n], bghofs[n], bgvofs[n], ly, fb_row),
+                        1 => {
+                            if n < 2 {
+                                render_text_bg_raw(vram, pal_u16, bgcnt[n], bghofs[n], bgvofs[n], ly, fb_row);
+                            } else {
+                                render_affine_bg_raw(
+                                    vram, pal_u16, bgcnt[2], bgpa[0], bgpc[0], bgx_int[0], bgy_int[0], fb_row,
+                                );
+                            }
+                        }
+                        2 => {
+                            let i = n - 2;
+                            render_affine_bg_raw(
+                                vram, pal_u16, bgcnt[n], bgpa[i], bgpc[i], bgx_int[i], bgy_int[i], fb_row,
+                            );
+                        }
+                        3..=5 => render_bitmap_raw(vram, pal_u16, dispcnt, mode, ly, fb_row),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((obj_color, obj_prio, meta)) = objs {
+                if meta.prio_mask & (1 << prio) != 0 {
+                    for x in meta.min_x..meta.max_x {
+                        if obj_prio[x] == prio {
+                            fb_row[x] = obj_color[x];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// ウィンドウ・ブレンディング・半透明 OBJ 対応のフル合成パス。
+    fn render_scanline_full(
+        &mut self,
+        ly: usize,
+        mode: u16,
+        obj_color: &[u16; WIDTH],
+        obj_prio: &[u8; WIDTH],
+        obj_semi: &[bool; WIDTH],
+        obj_win: &[bool; WIDTH],
+    ) {
+        let dispcnt = self.dispcnt;
+        let mut bg = [[TRANSPARENT; WIDTH]; 4];
+        let bg_on = |n: usize| dispcnt & (0x100 << n) != 0;
+        let vram = &*self.vram;
+        let pal_u16 = &self.pal_u16;
+        match mode {
+            0 => {
+                for n in 0..4 {
+                    if bg_on(n) {
+                        render_text_bg_raw(
+                            vram, pal_u16, self.bgcnt[n], self.bghofs[n], self.bgvofs[n], ly, &mut bg[n],
+                        );
+                    }
+                }
+            }
+            1 => {
+                for n in 0..2 {
+                    if bg_on(n) {
+                        render_text_bg_raw(
+                            vram, pal_u16, self.bgcnt[n], self.bghofs[n], self.bgvofs[n], ly, &mut bg[n],
+                        );
+                    }
+                }
+                if bg_on(2) {
+                    render_affine_bg_raw(
+                        vram, pal_u16, self.bgcnt[2], self.bgpa[0], self.bgpc[0], self.bgx_int[0], self.bgy_int[0],
+                        &mut bg[2],
+                    );
+                }
+            }
+            2 => {
+                for n in 2..4 {
+                    if bg_on(n) {
+                        let i = n - 2;
+                        render_affine_bg_raw(
+                            vram, pal_u16, self.bgcnt[n], self.bgpa[i], self.bgpc[i], self.bgx_int[i],
+                            self.bgy_int[i], &mut bg[n],
+                        );
+                    }
+                }
+            }
+            3..=5 => {
+                if bg_on(2) {
+                    render_bitmap_raw(vram, pal_u16, dispcnt, mode, ly, &mut bg[2]);
+                }
+            }
+            _ => {}
+        }
+
+        let backdrop = self.pal_u16[0];
         // このモードで有効になり得る BG（優先度タイの解決を BG 番号順で行うため昇順）
         let bg_avail: &[usize] = match mode {
             0 => &[0, 1, 2, 3],
@@ -346,7 +473,6 @@ impl Ppu {
             2 => &[2, 3],
             _ => &[2],
         };
-        let dispcnt = self.dispcnt;
         let windows_active = dispcnt & 0xE000 != 0;
         let bgcnt = self.bgcnt;
         let bldcnt = self.bldcnt;
@@ -413,115 +539,6 @@ impl Ppu {
         }
     }
 
-    fn render_text_bg(&self, n: usize, ly: usize, buf: &mut [u16; WIDTH]) {
-        let cnt = self.bgcnt[n];
-        let char_base = ((cnt >> 2 & 3) as usize) * 0x4000;
-        let screen_base = ((cnt >> 8 & 0x1F) as usize) * 0x800;
-        let bpp8 = cnt & 0x80 != 0;
-        let w_mask = if cnt & 0x4000 != 0 { 511 } else { 255 };
-        let h_mask = if cnt & 0x8000 != 0 { 511 } else { 255 };
-        let py = (ly + self.bgvofs[n] as usize) & h_mask;
-
-        for x in 0..WIDTH {
-            let px = (x + self.bghofs[n] as usize) & w_mask;
-            // 256x256 のスクリーンブロック単位で分割配置される
-            let block = (px >> 8) + (py >> 8) * if w_mask == 511 { 2 } else { 1 };
-            let entry_off = screen_base + block * 0x800 + (((py & 255) >> 3) * 32 + ((px & 255) >> 3)) * 2;
-            let entry = self.vram[entry_off] as u16 | (self.vram[entry_off + 1] as u16) << 8;
-            let tile = (entry & 0x3FF) as usize;
-            let mut tx = px & 7;
-            let mut ty = py & 7;
-            if entry & 0x400 != 0 {
-                tx = 7 - tx;
-            }
-            if entry & 0x800 != 0 {
-                ty = 7 - ty;
-            }
-            let idx = if bpp8 {
-                let off = char_base + tile * 64 + ty * 8 + tx;
-                if off >= 0x1_0000 {
-                    continue; // BG キャラクタ領域 (64KB) 外
-                }
-                self.vram[off] as usize
-            } else {
-                let off = char_base + tile * 32 + ty * 4 + tx / 2;
-                if off >= 0x1_0000 {
-                    continue;
-                }
-                let b = self.vram[off] as usize;
-                let nib = if tx & 1 != 0 { b >> 4 } else { b & 0xF };
-                if nib == 0 { 0 } else { (entry >> 12) as usize * 16 + nib }
-            };
-            if idx != 0 {
-                buf[x] = self.pal_color(idx);
-            }
-        }
-    }
-
-    fn render_affine_bg(&self, n: usize, buf: &mut [u16; WIDTH]) {
-        let i = n - 2;
-        let cnt = self.bgcnt[n];
-        let char_base = ((cnt >> 2 & 3) as usize) * 0x4000;
-        let screen_base = ((cnt >> 8 & 0x1F) as usize) * 0x800;
-        let size = 128i32 << (cnt >> 14);
-        let wrap = cnt & 0x2000 != 0;
-        let mut fx = self.bgx_int[i];
-        let mut fy = self.bgy_int[i];
-
-        for x in 0..WIDTH {
-            let mut px = fx >> 8;
-            let mut py = fy >> 8;
-            fx += self.bgpa[i] as i32;
-            fy += self.bgpc[i] as i32;
-            if wrap {
-                px &= size - 1;
-                py &= size - 1;
-            } else if px < 0 || px >= size || py < 0 || py >= size {
-                continue;
-            }
-            let tile = self.vram[screen_base + (py as usize / 8) * (size as usize / 8) + px as usize / 8] as usize;
-            let off = char_base + tile * 64 + (py as usize & 7) * 8 + (px as usize & 7);
-            if off >= 0x1_0000 {
-                continue;
-            }
-            let idx = self.vram[off] as usize;
-            if idx != 0 {
-                buf[x] = self.pal_color(idx);
-            }
-        }
-    }
-
-    fn render_bitmap(&self, mode: u16, ly: usize, buf: &mut [u16; WIDTH]) {
-        // モード 4/5 は DISPCNT bit4 でページフリップ
-        let page = if self.dispcnt & 0x10 != 0 { 0xA000 } else { 0 };
-        match mode {
-            3 => {
-                for x in 0..WIDTH {
-                    let off = (ly * WIDTH + x) * 2;
-                    buf[x] = (self.vram[off] as u16 | (self.vram[off + 1] as u16) << 8) & 0x7FFF;
-                }
-            }
-            4 => {
-                for x in 0..WIDTH {
-                    let idx = self.vram[page + ly * WIDTH + x] as usize;
-                    if idx != 0 {
-                        buf[x] = self.pal_color(idx);
-                    }
-                }
-            }
-            5 => {
-                // 160x128 の縮小フレーム
-                if ly < 128 {
-                    for x in 0..160 {
-                        let off = page + (ly * 160 + x) * 2;
-                        buf[x] = (self.vram[off] as u16 | (self.vram[off + 1] as u16) << 8) & 0x7FFF;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn render_objs(
         &self,
         ly: usize,
@@ -529,7 +546,13 @@ impl Ppu {
         prio: &mut [u8; WIDTH],
         semi: &mut [bool; WIDTH],
         obj_win: &mut [bool; WIDTH],
-    ) {
+    ) -> ObjLineMeta {
+        let mut meta = ObjLineMeta {
+            has_semi: false,
+            prio_mask: 0,
+            min_x: WIDTH,
+            max_x: 0,
+        };
         // OAM インデックス昇順に走査し、同一ピクセルは優先度値が小さい方
         // （同値なら先勝ち = 若いインデックス）を採用する
         for i in 0..128 {
@@ -633,10 +656,160 @@ impl Ppu {
                 } else {
                     color[sx] = self.pal_color(256 + idx);
                     prio[sx] = obj_prio;
-                    semi[sx] = mode == 1;
+                    if mode == 1 {
+                        semi[sx] = true;
+                        meta.has_semi = true;
+                    } else {
+                        semi[sx] = false;
+                    }
+                    meta.prio_mask |= 1 << obj_prio;
+                    if sx < meta.min_x {
+                        meta.min_x = sx;
+                    }
+                    if sx + 1 > meta.max_x {
+                        meta.max_x = sx + 1;
+                    }
                 }
             }
         }
+        meta
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ObjLineMeta {
+    has_semi: bool,
+    prio_mask: u8,
+    min_x: usize,
+    max_x: usize,
+}
+
+fn render_text_bg_raw(
+    vram: &[u8],
+    pal_u16: &[u16; 512],
+    cnt: u16,
+    hofs: u16,
+    vofs: u16,
+    ly: usize,
+    buf: &mut [u16; WIDTH],
+) {
+    let char_base = ((cnt >> 2 & 3) as usize) * 0x4000;
+    let screen_base = ((cnt >> 8 & 0x1F) as usize) * 0x800;
+    let bpp8 = cnt & 0x80 != 0;
+    let w_mask = if cnt & 0x4000 != 0 { 511 } else { 255 };
+    let h_mask = if cnt & 0x8000 != 0 { 511 } else { 255 };
+    let py = (ly + vofs as usize) & h_mask;
+
+    for x in 0..WIDTH {
+        let px = (x + hofs as usize) & w_mask;
+        // 256x256 のスクリーンブロック単位で分割配置される
+        let block = (px >> 8) + (py >> 8) * if w_mask == 511 { 2 } else { 1 };
+        let entry_off = screen_base + block * 0x800 + (((py & 255) >> 3) * 32 + ((px & 255) >> 3)) * 2;
+        let entry = vram[entry_off] as u16 | (vram[entry_off + 1] as u16) << 8;
+        let tile = (entry & 0x3FF) as usize;
+        let mut tx = px & 7;
+        let mut ty = py & 7;
+        if entry & 0x400 != 0 {
+            tx = 7 - tx;
+        }
+        if entry & 0x800 != 0 {
+            ty = 7 - ty;
+        }
+        let idx = if bpp8 {
+            let off = char_base + tile * 64 + ty * 8 + tx;
+            if off >= 0x1_0000 {
+                continue; // BG キャラクタ領域 (64KB) 外
+            }
+            vram[off] as usize
+        } else {
+            let off = char_base + tile * 32 + ty * 4 + tx / 2;
+            if off >= 0x1_0000 {
+                continue;
+            }
+            let b = vram[off] as usize;
+            let nib = if tx & 1 != 0 { b >> 4 } else { b & 0xF };
+            if nib == 0 { 0 } else { (entry >> 12) as usize * 16 + nib }
+        };
+        if idx != 0 {
+            buf[x] = pal_u16[idx];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_affine_bg_raw(
+    vram: &[u8],
+    pal_u16: &[u16; 512],
+    cnt: u16,
+    pa: i16,
+    pc: i16,
+    mut fx: i32,
+    mut fy: i32,
+    buf: &mut [u16; WIDTH],
+) {
+    let char_base = ((cnt >> 2 & 3) as usize) * 0x4000;
+    let screen_base = ((cnt >> 8 & 0x1F) as usize) * 0x800;
+    let size = 128i32 << (cnt >> 14);
+    let wrap = cnt & 0x2000 != 0;
+
+    for x in 0..WIDTH {
+        let mut px = fx >> 8;
+        let mut py = fy >> 8;
+        fx += pa as i32;
+        fy += pc as i32;
+        if wrap {
+            px &= size - 1;
+            py &= size - 1;
+        } else if px < 0 || px >= size || py < 0 || py >= size {
+            continue;
+        }
+        let tile = vram[screen_base + (py as usize / 8) * (size as usize / 8) + px as usize / 8] as usize;
+        let off = char_base + tile * 64 + (py as usize & 7) * 8 + (px as usize & 7);
+        if off >= 0x1_0000 {
+            continue;
+        }
+        let idx = vram[off] as usize;
+        if idx != 0 {
+            buf[x] = pal_u16[idx];
+        }
+    }
+}
+
+fn render_bitmap_raw(
+    vram: &[u8],
+    pal_u16: &[u16; 512],
+    dispcnt: u16,
+    mode: u16,
+    ly: usize,
+    buf: &mut [u16; WIDTH],
+) {
+    // モード 4/5 は DISPCNT bit4 でページフリップ
+    let page = if dispcnt & 0x10 != 0 { 0xA000 } else { 0 };
+    match mode {
+        3 => {
+            for x in 0..WIDTH {
+                let off = (ly * WIDTH + x) * 2;
+                buf[x] = (vram[off] as u16 | (vram[off + 1] as u16) << 8) & 0x7FFF;
+            }
+        }
+        4 => {
+            for x in 0..WIDTH {
+                let idx = vram[page + ly * WIDTH + x] as usize;
+                if idx != 0 {
+                    buf[x] = pal_u16[idx];
+                }
+            }
+        }
+        5 => {
+            // 160x128 の縮小フレーム
+            if ly < 128 {
+                for x in 0..160 {
+                    let off = page + (ly * 160 + x) * 2;
+                    buf[x] = (vram[off] as u16 | (vram[off + 1] as u16) << 8) & 0x7FFF;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
