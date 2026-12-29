@@ -226,3 +226,29 @@ RUSTFLAGS="-C target-cpu=cortex-m7" cargo build -p gba-core --lib --release \
 | **OCRAM2 (512 KB, `.dmamem`)** | `ewram` (256KB) + `sram` (64KB) + 任意 BIOS (16KB) + LCD DMA ラインバッファ | **~336 KB** | **~176 KB 空き** |
 | **PSRAM / Flash (`&'static [u8]`)** | `rom` (最大 16MB〜32MB) | ROM サイズ | ゼロコピー参照 |
 
+### QEMU Cortex-M7 実命令数計測 (`tools/gba_m7_bench`)
+
+`tools/m7_bench` と同じ QEMU `mps2-an500` (`-icount shift=0`, `thumbv7em-none-eabihf`, `-C target-cpu=cortex-m7`, `lto=true`, `rgb565-output,scanline-only`, ゼロ `alloc`) による決定論的な 1 フレーム実行命令数（Teensy 4.1 @ 600 MHz の 1 GBA フレーム予算 = **10,045,624 cycles** @ 59.73 Hz）:
+
+| ワークロード | 1 フレーム命令数 | @600 MHz 予算比 (IPC=1.0) | 推定 FPS (IPC=1.0) | 映像ハッシュ | CPU ハッシュ |
+|---|---:|---:|---:|---|---|
+| **1. Thumb+Mode0 (HALT+IRQ+DMA, 2BG+32OBJ)** | **3,164,288 insns/f** | **31.4%** | **~189.6 fps** | `1e361e04` | `c4c0fe56` |
+| **2. Thumb+Mode0 (HALT, 4BG+Win+Blend)** | **7,536,728 insns/f** | **75.0%** | **~79.6 fps** | `dfc90ab8` | `c4c0fe56` |
+| **3. Thumb+Mode0 (100% busy CPU)** | **8,351,692 insns/f** | **83.1%** | **~71.8 fps** | `c59ec433` | `e5accc0d` |
+| **4. ARM+Mode2 Affine (100% busy CPU)** | **8,878,862 insns/f** | **88.3%** | **~67.5 fps** | `48e706e5` | `326dd25e` |
+
+※ 実行コマンド: `cd tools/gba_m7_bench && cargo run --release`。デュアルイシューによる IPC > 1 の恩恵と、キャッシュミス・PSRAM 待ち・分岐予測ミスのペナルティは実機で別途確認する。
+
+---
+
+## 7. 公開テストスイート自動検証 (`gba/tests/suite.rs`)
+
+MIT License の公開 GBA テストスイート [jsmolka/gba-tests](https://github.com/jsmolka/gba-tests) (`a7113b6`) の 7 ROM を `gba/testdata/jsmolka/` に同梱し、`run_frame()` と `step()` の両方で結果レジスタおよび全 38,400 px 画面一致を `cargo test -p gba-core` で自動検証している：
+
+- `arm.gba` (ARM 命令全般 500+ ケース): ✅ PASS
+- `thumb.gba` (Thumb 命令全般 233 ケース): ✅ PASS
+- `memory.gba` (メモリミラー・VRAM/Palette/OAM バイト書込): ✅ PASS
+- `sram.gba` (SRAM 8bit バス 9 ケース): ✅ PASS
+- `ppu_hello.gba` / `ppu_shades.gba` / `ppu_stripes.gba` (Mode 0 / Mode 4 画面検証): ✅ PASS
+
+
