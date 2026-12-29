@@ -1188,3 +1188,56 @@ pub(crate) fn exec_interrupt<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
         _ => unreachable!(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 8bit 加減算と INC/DEC の結果・フラグが、全オペランド × C 入力で仕様どおりの定義と一致すること。
+    /// 厳密モデルと高速パスが同じ関数を使うため、両者の突き合わせでは誤りを検出できない。
+    #[test]
+    fn alu_flags_match_definition_exhaustive() {
+        let flags = |z: bool, n: bool, h: bool, c: bool| {
+            (z as u8) << 7 | (n as u8) << 6 | (h as u8) << 5 | (c as u8) << 4
+        };
+        let mut cpu = Cpu::new();
+        for a in 0..=255u8 {
+            for v in 0..=255u8 {
+                for c in [0u8, 1] {
+                    let mut run = |f: fn(&mut Cpu, u8)| {
+                        cpu.regs.set_a(a);
+                        cpu.regs.set_f(c << 4);
+                        f(&mut cpu, v);
+                        (cpu.regs.a(), cpu.regs.f())
+                    };
+                    let add = |c: u8| {
+                        let r = a.wrapping_add(v).wrapping_add(c);
+                        let half = (a & 15) + (v & 15) + c > 15;
+                        (r, flags(r == 0, false, half, a as u16 + v as u16 + c as u16 > 255))
+                    };
+                    let sub = |c: u8| {
+                        let r = a.wrapping_sub(v).wrapping_sub(c);
+                        let half = (a & 15) < (v & 15) + c;
+                        (r, flags(r == 0, true, half, (a as u16) < v as u16 + c as u16))
+                    };
+                    let ctx = format!("a={a:#04x} v={v:#04x} c={c}");
+                    assert_eq!(run(Cpu::alu_add), add(0), "ADD {ctx}");
+                    assert_eq!(run(Cpu::alu_adc), add(c), "ADC {ctx}");
+                    assert_eq!(run(Cpu::alu_sub), sub(0), "SUB {ctx}");
+                    assert_eq!(run(Cpu::alu_sbc), sub(c), "SBC {ctx}");
+                    assert_eq!(run(Cpu::alu_cp), (a, sub(0).1), "CP {ctx}");
+                }
+            }
+            for c in [false, true] {
+                cpu.regs.set_f((c as u8) << 4);
+                let r = cpu.inc8_val(a);
+                let expected = (a.wrapping_add(1), flags(a == 0xFF, false, a & 15 == 15, c));
+                assert_eq!((r, cpu.regs.f()), expected, "INC {a:#04x}");
+                cpu.regs.set_f((c as u8) << 4);
+                let r = cpu.dec8_val(a);
+                let expected = (a.wrapping_sub(1), flags(a == 1, true, a & 15 == 0, c));
+                assert_eq!((r, cpu.regs.f()), expected, "DEC {a:#04x}");
+            }
+        }
+    }
+}
