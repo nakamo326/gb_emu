@@ -5,6 +5,7 @@ use crate::input::ButtonState;
 use crate::joypad::Joypad;
 use crate::platform::CartridgeBus;
 use crate::ppu::Ppu;
+use crate::serial::Serial;
 use crate::timer::Timer;
 use crate::wram::WRam;
 
@@ -80,7 +81,7 @@ fn io_bit(set: &[u32; 8], addr: u16) -> bool {
     set[r >> 5] >> (r & 31) & 1 != 0
 }
 
-/// 次の Timer / PPU イベントまで値が変わらない I/O レジスタ。
+/// 次の Timer / Serial / PPU イベントまで値が変わらない I/O レジスタ。
 /// DIV/TIMA (0x04–0x05) と APU (0x10–0x3F) はサイクルごとに進むため含めない。
 static IO_READ_STABLE: [u32; 8] = io_set(&[
     (0x00, 0x02), // P1 / SB / SC（ボタン状態はフレーム完成時にしか更新されない）
@@ -94,15 +95,14 @@ static IO_READ_STABLE: [u32; 8] = io_set(&[
     (0xFF, 0xFF), // IE
 ]);
 
-/// 書き込んでも次の Timer / PPU イベントの時刻・割り込み要求が変わらない I/O レジスタ。
-/// - LCDC (0x40) と OAM DMA (0x46) は値次第なので [`Mmu::write_stable_slow`] で個別判定する。
+/// 書き込んでも次の Timer / Serial / PPU イベントの時刻・割り込み要求が変わらない I/O レジスタ。
+/// - LCDC (0x40)・STAT (0x41)・LYC (0x45) は値次第なので [`Mmu::write_stable_slow`] で個別判定する。
 /// - HDMA5 (0x55) は HBlank DMA の開始で `run_fast` の境界またぎ可否が変わるため含めない。
 /// - IF / IE は書き込み直後に割り込みが成立しうるため含めない。
 static IO_WRITE_STABLE: [u32; 8] = io_set(&[
     (0x00, 0x01), // P1 / SB
-    (0x41, 0x43), // STAT / SCY / SCX
-    (0x45, 0x45), // LYC
-    (0x47, 0x4B), // DMG パレット / WY / WX
+    (0x42, 0x43), // SCY / SCX
+    (0x46, 0x4B), // OAM DMA / DMG パレット / WY / WX
     (0x4D, 0x4D), // KEY1（速度が変わるのは STOP 実行時）
     (0x4F, 0x4F), // VBK
     (0x51, 0x54), // HDMA 転送元・先
@@ -116,6 +116,7 @@ static IO_WRITE_STABLE: [u32; 8] = io_set(&[
 #[repr(C)]
 pub struct Mmu<C: CartridgeBus> {
     pub timer: Timer,
+    pub serial: Serial,
     /// 割り込みフラグ (0xFF0F)
     pub if_: u8,
     /// 割り込み許可 (0xFFFF)
@@ -132,8 +133,8 @@ pub struct Mmu<C: CartridgeBus> {
     hdma_remaining: u8,
     /// true = HBlank DMA、false = 汎用 DMA（汎用は即座に完了するので状態は不要）
     hdma_hblank_mode: bool,
-    /// シリアルデータ (0xFF01)
-    serial_data: u8,
+    /// 最後に指定された OAM DMA の転送元 (0xFF46)
+    oam_dma_src: u8,
     pub joypad: Joypad,
     pub cart: C,
     pub hram: HRam,
@@ -155,6 +156,7 @@ impl<C: CartridgeBus> Mmu<C> {
             hram: HRam::new(),
             ppu: Ppu::new(),
             timer: Timer::new(),
+            serial: Serial::new(),
             joypad: Joypad::new(),
             apu: Apu::new(),
             cgb_mode: false,
@@ -165,7 +167,7 @@ impl<C: CartridgeBus> Mmu<C> {
             hdma_hblank_mode: false,
             if_: 0,
             ie: 0,
-            serial_data: 0,
+            oam_dma_src: 0xFF,
             #[cfg(feature = "test-harness")]
             test: TestHarness::new(),
         }
@@ -193,7 +195,8 @@ impl<C: CartridgeBus> Mmu<C> {
             core::ptr::addr_of_mut!((*dst).hdma_hblank_mode).write(false);
             core::ptr::addr_of_mut!((*dst).if_).write(0);
             core::ptr::addr_of_mut!((*dst).ie).write(0);
-            core::ptr::addr_of_mut!((*dst).serial_data).write(0);
+            core::ptr::addr_of_mut!((*dst).serial).write(Serial::new());
+            core::ptr::addr_of_mut!((*dst).oam_dma_src).write(0xFF);
             #[cfg(feature = "test-harness")]
             core::ptr::addr_of_mut!((*dst).test).write(TestHarness::new());
         }
@@ -203,6 +206,7 @@ impl<C: CartridgeBus> Mmu<C> {
     pub fn set_cgb_mode(&mut self, cgb_mode: bool) {
         self.cgb_mode = cgb_mode;
         self.ppu.cgb_mode = cgb_mode;
+        self.apu.cgb_mode = cgb_mode;
         if cgb_mode {
             // KEY1 初期値: 通常速度・切替準備なし
             self.key1 = 0x00;
@@ -216,9 +220,11 @@ impl<C: CartridgeBus> Mmu<C> {
 
     /// STOP 命令によるダブルスピード切替を実行する。
     /// bit0（切替準備）が立っている場合のみ bit7（速度）を反転し、bit0 をクリアする。
+    /// STOP は DIV もリセットする。
     fn perform_speed_switch(&mut self) {
         if self.cgb_mode && self.key1 & 0x01 != 0 {
             self.key1 = (self.key1 ^ 0x80) & !0x01;
+            self.timer.write(0xFF04, 0);
         }
     }
 
@@ -238,6 +244,22 @@ impl<C: CartridgeBus> Mmu<C> {
     #[inline(always)]
     pub fn cancel_cart_prefetch(&self) {
         self.cart.cancel_prefetch();
+    }
+
+    /// OAM DMA: `page` * 0x100 から 160 バイトを OAM へ一括コピーする。
+    /// 実機は 160 M-cycle かけて転送し、その間 CPU は HRAM しか使えない。ソフトはこれを守って
+    /// HRAM で完了を待つため、転送中のバス競合は再現しない。
+    fn start_oam_dma(&mut self, page: u8) {
+        self.oam_dma_src = page;
+        // DMA からは 0xE000 以上がすべて WRAM のエコーに見え、OAM や I/O は読めない
+        let src = (page as u16) << 8;
+        let src = if src >= 0xE000 { src - 0x2000 } else { src };
+        if src >= 0xC000 {
+            self.ppu.oam_dma_copy_from(self.wram.oam_dma_slice(src));
+        } else {
+            let bytes: [u8; 0xA0] = core::array::from_fn(|i| self.read(src + i as u16));
+            self.ppu.oam_dma_copy_from(&bytes);
+        }
     }
 
     /// HDMA の 1 ブロック (16 バイト) を VRAM オフセット `dst` へ転送する。`src` / `dst` は 16 バイト境界。
@@ -288,7 +310,9 @@ impl<C: CartridgeBus> Mmu<C> {
         self.key1 = 0x00; // KEY1: 通常速度・切替準備なし
         self.write(0xFF4F, 0x00); // VBK: VRAM バンク 0
         self.write(0xFF70, 0x01); // SVBK: WRAM バンク 1
+        self.ppu.set_boot_position(144, 73);
         // タイマー
+        self.timer.set_counter(0x7A8); // DIV = 0x1E。位相は gambatte の div テストに合わせた
         self.write(0xFF05, 0x00);
         self.write(0xFF06, 0x00);
         self.write(0xFF07, 0x00);
@@ -323,7 +347,9 @@ impl<C: CartridgeBus> Mmu<C> {
         self.write(0xFF47, 0xFC); // BGP
         self.write(0xFF48, 0xFF); // OBP0
         self.write(0xFF49, 0xFF); // OBP1
+        self.ppu.set_boot_position(0, 15);
         // タイマー
+        self.timer.set_counter(0x2AF3); // DIV = 0xAB。位相は mooneye の boot_div に合わせた
         self.write(0xFF05, 0x00); // TIMA
         self.write(0xFF06, 0x00); // TMA
         self.write(0xFF07, 0x00); // TAC
@@ -381,22 +407,22 @@ impl<C: CartridgeBus> Mmu<C> {
             0xA000..=0xBFFF => self.cart.read(addr),
             0x8000..=0x9FFF | 0xFE00..=0xFE9F => self.ppu.read(addr),
             0xFF00 => self.joypad.read(),
-            0xFF01 => self.serial_data,
-            0xFF02 => 0x7E, // シリアル制御（転送完了）
+            0xFF01 | 0xFF02 => self.serial.read(addr, self.cgb_mode),
             0xFF04..=0xFF07 => self.timer.read(addr),
             0xFF0F => self.if_ | 0xE0, // 上位3bitは常に1
             0xFF10..=0xFF3F => self.apu.read(addr),
+            0xFF46 => self.oam_dma_src,
+            // CGB 専用レジスタは DMG には存在しない
+            0xFF4C..=0xFF7F if !self.cgb_mode => 0xFF,
             0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => self.ppu.read(addr),
             0xFF4D => self.key1 | 0x7E, // 未使用ビットは 1
             // HDMA: ソース/デスティネーションは書き込みのみ、読み出しは 0xFF
             0xFF51..=0xFF54 => 0xFF,
             0xFF55 => {
-                if self.hdma_remaining == 0 {
-                    0xFF // 転送なし
-                } else {
-                    // bit7=0: 転送中、bits 0-6: 残りブロック数-1
-                    (self.hdma_remaining - 1) & 0x7F
-                }
+                // bit7=0: 転送中、bits 0-6: 残りブロック数-1。
+                // 途中で止めると bit7=1 で止めたときに書いた値が、完了後は 0xFF が見える
+                let idle = if self.hdma_hblank_mode { 0 } else { 0x80 };
+                idle | (self.hdma_remaining.wrapping_sub(1) & 0x7F)
             }
             0xFF70 => self.wram.read_svbk(),
             0xFF50 => 0xFF,
@@ -426,8 +452,8 @@ impl<C: CartridgeBus> Mmu<C> {
             let stable = match addr {
                 // LCDC は LCD の ON/OFF が変わらない限り、次の描画で参照されるだけ
                 0xFF40 => (self.ppu.lcdc() ^ val) & 0x80 == 0,
-                // I/O 域を転送元にした OAM DMA は DIV / TIMA / APU を読んでしまう
-                0xFF46 => val != 0xFF,
+                0xFF41 => !self.ppu.stat_write_raises_irq(val),
+                0xFF45 => !self.ppu.lyc_write_raises_irq(val),
                 _ => io_bit(&IO_WRITE_STABLE, addr),
             };
             if !stable {
@@ -463,34 +489,26 @@ impl<C: CartridgeBus> Mmu<C> {
             0x8000..=0x9FFF => self.ppu.write(addr, val),
             0xFE00..=0xFE9F => self.ppu.write(addr, val),
             0xFF00 => self.joypad.write(val),
-            0xFF01 => self.serial_data = val,
+            0xFF01 => self.serial.write_data(val),
             0xFF02 => {
-                // シリアル転送: bit7 がセットされたら文字を出力（blargg テスト用）
+                #[cfg(feature = "test-harness")]
                 if val & 0x80 != 0 {
-                    #[cfg(feature = "test-harness")]
-                    self.test.on_serial(self.serial_data);
+                    self.test.on_serial(self.serial.read(0xFF01, self.cgb_mode));
                 }
+                self.serial.write_control(val, self.cgb_mode, self.timer.counter());
             }
             0xFF04..=0xFF07 => self.timer.write(addr, val),
             0xFF0F => self.if_ = val & 0x1F,
             0xFF10..=0xFF3F => self.apu.write(addr, val),
-            0xFF46 => {
-                // OAM DMA転送: src_base * 0x100 から 0xFE00 へ 160バイト一括コピー
-                if !self.ppu.can_write_oam() {
-                    return;
-                }
-                let src = (val as u16) << 8;
-                if src >= 0xC000 && src < 0xFE00 {
-                    self.ppu.oam_dma_copy_from(self.wram.oam_dma_slice(src));
-                } else {
-                    let mut tmp = [0u8; 0xA0];
-                    for (i, dst) in tmp.iter_mut().enumerate() {
-                        *dst = self.read(src + i as u16);
-                    }
-                    self.ppu.oam_dma_copy_from(&tmp);
+            0xFF46 => self.start_oam_dma(val),
+            0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => {
+                self.ppu.write(addr, val);
+                // LCDC / STAT / LYC への書き込みは、その場で STAT 割り込みを起こしうる
+                if self.ppu.stat_irq {
+                    self.ppu.stat_irq = false;
+                    self.if_ |= 0x02;
                 }
             }
-            0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => self.ppu.write(addr, val),
             0xFF4D => {
                 if self.cgb_mode {
                     self.key1 = (self.key1 & 0x80) | (val & 0x01);
@@ -502,7 +520,11 @@ impl<C: CartridgeBus> Mmu<C> {
             0xFF54 => self.hdma_dst = (self.hdma_dst & 0xFF00) | (val as u16 & 0xF0),
             0xFF55 => {
                 if self.cgb_mode {
-                    if val & 0x80 == 0 {
+                    if val & 0x80 == 0 && self.has_pending_hblank_dma() {
+                        // 進行中の HBlank DMA を止めるだけで、転送はしない
+                        self.hdma_hblank_mode = false;
+                        self.hdma_remaining = (val & 0x7F) + 1;
+                    } else if val & 0x80 == 0 {
                         // 汎用 DMA: 全ブロックを即時転送
                         let blocks = (val & 0x7F) as u16 + 1;
                         for b in 0..blocks {
@@ -518,10 +540,14 @@ impl<C: CartridgeBus> Mmu<C> {
                         // HBlank DMA: 16 バイト/HBlank ずつ転送
                         self.hdma_remaining = (val & 0x7F) + 1;
                         self.hdma_hblank_mode = true;
+                        // HBlank 中（LCD OFF を含む）に始めると、次の HBlank を待たず最初の 1 ブロックを送る
+                        if self.ppu.in_hblank() {
+                            self.step_hblank_dma();
+                        }
                     }
                 }
             }
-            0xFF70 => self.wram.write_svbk(val),
+            0xFF70 if self.cgb_mode => self.wram.write_svbk(val),
             0xFF50 => self.bootrom.write(addr, val),
             0xFFFF => self.ie = val,
             _ => {}
@@ -669,5 +695,82 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     #[inline(always)]
     fn perform_speed_switch(&mut self) {
         Mmu::perform_speed_switch(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::NullCartridge;
+
+    /// WRAM 0xC000 から VRAM 0x8000 への転送を設定した CGB。
+    fn cgb_with_hdma_setup() -> Mmu<NullCartridge> {
+        let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
+        mmu.set_cgb_mode(true);
+        for i in 0..0x100u16 {
+            mmu.write(0xC000 + i, i as u8 + 1);
+        }
+        for (reg, val) in [(0x51, 0xC0), (0x52, 0x00), (0x53, 0x80), (0x54, 0x00)] {
+            mmu.write(0xFF00 | reg, val);
+        }
+        mmu
+    }
+
+    fn transferred_blocks(mmu: &Mmu<NullCartridge>) -> usize {
+        let (vram, _) = mmu.ppu.memory_snapshot();
+        (0..16).filter(|b| vram[0][b * 16] == (b * 16) as u8 + 1).count()
+    }
+
+    #[test]
+    fn general_dma_completes_immediately() {
+        let mut mmu = cgb_with_hdma_setup();
+        mmu.write(0xFF55, 0x02);
+        assert_eq!(transferred_blocks(&mmu), 3);
+        assert_eq!(mmu.read(0xFF55), 0xFF);
+    }
+
+    #[test]
+    fn hblank_dma_can_be_stopped_and_reports_remaining() {
+        let mut mmu = cgb_with_hdma_setup();
+        mmu.write(0xFF40, 0x80); // モード 2 で始めるので、最初の 1 ブロックは次の HBlank
+        mmu.write(0xFF55, 0x84);
+        assert_eq!((transferred_blocks(&mmu), mmu.read(0xFF55)), (0, 0x04));
+        mmu.step_hblank_dma();
+        assert_eq!((transferred_blocks(&mmu), mmu.read(0xFF55)), (1, 0x03));
+        // bit7=0 の書き込みは停止であり、汎用 DMA を始めない
+        mmu.write(0xFF55, 0x03);
+        mmu.step_hblank_dma();
+        assert_eq!((transferred_blocks(&mmu), mmu.read(0xFF55)), (1, 0x83));
+    }
+
+    #[test]
+    fn hblank_dma_started_with_lcd_off_sends_first_block() {
+        let mut mmu = cgb_with_hdma_setup();
+        mmu.write(0xFF55, 0x81);
+        assert_eq!((transferred_blocks(&mmu), mmu.read(0xFF55)), (1, 0x00));
+    }
+
+    #[test]
+    fn cgb_register_fixed_bits_and_bank_0_alias() {
+        let mut mmu = cgb_with_hdma_setup();
+        mmu.write(0xFF68, 0x81);
+        mmu.write(0xFF6A, 0x02);
+        assert_eq!((mmu.read(0xFF68), mmu.read(0xFF6A)), (0xC1, 0x42));
+        mmu.write(0xFF70, 1);
+        mmu.write(0xD000, 0x55);
+        mmu.write(0xFF70, 2);
+        mmu.write(0xFF70, 0);
+        assert_eq!((mmu.read(0xFF70), mmu.read(0xD000)), (0xF8, 0x55));
+    }
+
+    #[test]
+    fn cgb_registers_do_not_exist_on_dmg() {
+        let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
+        mmu.write(0xD000, 0x12);
+        for reg in 0xFF4C..=0xFF7Fu16 {
+            mmu.write(reg, 0x83);
+            assert_eq!(mmu.read(reg), 0xFF, "{reg:#06x}");
+        }
+        assert_eq!(mmu.read(0xD000), 0x12, "SVBK で WRAM バンクが切り替わらないこと");
     }
 }

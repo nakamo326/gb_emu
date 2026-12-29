@@ -1113,7 +1113,10 @@ pub(crate) fn exec_pop<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
 // ──────────────────────────────────────────────
 pub(crate) fn exec_halt<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
     let pending = bus.ie() & bus.if_() & 0x1F;
-    if !cpu.ime && pending != 0 {
+    if cpu.ime && pending != 0 {
+        // EI の直後だけ起こる。HALT に入る前に割り込みが受け付けられ、戻り先は HALT 自身になる
+        cpu.regs.pc = cpu.regs.pc.wrapping_sub(1);
+    } else if pending != 0 {
         // HALT バグ: HALT に入らず、次の fetch で PC をインクリメントしない
         cpu.halt_bug = true;
     } else {
@@ -1136,29 +1139,21 @@ pub(crate) fn exec_di<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
 }
 
 pub(crate) fn exec_ei<B: MemoryBus>(cpu: &mut Cpu, _bus: &mut B) -> bool {
-    // IME は次の命令終了後に有効化
-    cpu.ei_delay = true;
+    // IME は次の命令終了後に有効化。すでに有効なら、続く EI が受け付けをさらに遅らせることはない
+    cpu.ei_delay = !cpu.ime;
     true
 }
 
 /// 割り込みディスパッチ（実機に合わせ5 M-cycle）
-/// M1: 内部NOP (IMEクリア・ベクタ確定・IFビットクリア)
+/// M1: 内部NOP (IMEクリア)
 /// M2: 内部NOP
 /// M3: PCH プッシュ
-/// M4: PCL プッシュ
+/// M4: ベクタ確定・PCL プッシュ・IFビットクリア
 /// M5: PC ← ベクタ
 pub(crate) fn exec_interrupt<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
     match cpu.instr.step {
         0 => {
-            let pending = bus.ie() & bus.if_() & 0x1F;
             cpu.ime = false;
-            for bit in 0..5u8 {
-                if pending & (1 << bit) != 0 {
-                    bus.set_if(bus.if_() & !(1 << bit));
-                    cpu.wz = 0x0040u16 + (bit as u16) * 0x08;
-                    break;
-                }
-            }
             cpu.instr.step = 1;
             false
         }
@@ -1175,9 +1170,19 @@ pub(crate) fn exec_interrupt<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
             false
         }
         3 => {
+            // どの割り込みに応じるかは PCH プッシュの後に決まる。プッシュが IE (0xFFFF) を書き換えて
+            // 要求がなくなった場合、実機は 0x0000 へ飛ぶ
+            let pending = bus.ie() & bus.if_() & 0x1F;
             let ret = cpu.regs.pc.wrapping_sub(1);
             cpu.regs.sp = cpu.regs.sp.wrapping_sub(1);
             bus.write(cpu.regs.sp, ret as u8);
+            if pending == 0 {
+                cpu.wz = 0x0000;
+            } else {
+                let bit = pending.trailing_zeros() as u16;
+                bus.set_if(bus.if_() & !(1 << bit));
+                cpu.wz = 0x0040 + bit * 0x08;
+            }
             cpu.instr.step = 4;
             false
         }

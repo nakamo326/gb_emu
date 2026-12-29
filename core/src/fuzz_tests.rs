@@ -146,7 +146,11 @@ fn emit_random(rng: &mut Rng, out: &mut Vec<u8>) {
             let lo = if hi == 0xFF { rng.pick(IO) } else { rng.byte() };
             out.extend([op, lo, hi]);
         }
-        78..=79 => out.extend([0x3E, rng.byte() | 0x80, 0xE0, 0x40]), // LCDC (常時 LCD ON)
+        // LCDC。OFF のままだと PPU の経路を通らなくなるため ON に偏らせる
+        78..=79 => {
+            let on = if rng.below(4) == 0 { 0 } else { 0x80 };
+            out.extend([0x3E, rng.byte() | on, 0xE0, 0x40]);
+        }
         80..=83 => out.push(rng.pick(&[0xC5, 0xD5, 0xE5, 0xF5, 0xC1, 0xD1, 0xE1, 0xF1])),
         84..=88 => out.extend([
             rng.pick(&[0x18u8, 0x20, 0x28, 0x30, 0x38]),
@@ -241,7 +245,7 @@ fn run_frame_matches_step_on_random_programs() {
         let mut fast = new_gb(&rom);
 
         for frame in 0..FRAMES {
-            // LCD OFF のまま戻らないプログラムでは run_frame() が返らないため、先に参照側で確認する
+            // LCD の ON/OFF を繰り返すとフレームが完成せず run_frame() が返らないため、先に参照側で確認する
             let mut ran_io = false;
             let completed = (0..200_000).any(|_| {
                 let ready = reference.step().frame_ready;

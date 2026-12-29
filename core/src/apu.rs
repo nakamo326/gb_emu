@@ -31,12 +31,37 @@ const FS_PERIOD: u32 = 2048;
 
 struct LengthCounter {
     enabled: bool,
-    counter: u16, // CH3は最大256、他は最大64
+    counter: u16,
+    max: u16, // CH3は256、他は64
 }
 
 impl LengthCounter {
     fn new(max: u16) -> Self {
-        Self { enabled: false, counter: max }
+        Self { enabled: false, counter: max, max }
+    }
+
+    /// NRx1 の長さ設定。カウンタは減算方式なので `max - n` を入れる。
+    fn load(&mut self, n: u8) {
+        self.counter = self.max - n as u16;
+    }
+
+    /// NRx4 への書き込み。true を返したらチャンネルを無効化すること。
+    ///
+    /// `extra_clock` は Frame Sequencer の次のステップが Length をクロックしないとき true。
+    /// その半周期に有効化すると、実機では余分に 1 回クロックされる。
+    fn write_control(&mut self, val: u8, extra_clock: bool) -> bool {
+        let trigger = val & 0x80 != 0;
+        let enable = val & 0x40 != 0;
+        let mut expired = false;
+        if extra_clock && enable && !self.enabled && self.counter > 0 {
+            self.counter -= 1;
+            expired = self.counter == 0 && !trigger;
+        }
+        self.enabled = enable;
+        if trigger && self.counter == 0 {
+            self.counter = self.max - (extra_clock && enable) as u16;
+        }
+        expired
     }
 
     /// Length Counter をクロック。true を返したらチャンネルを無効化すること。
@@ -198,9 +223,6 @@ impl Channel1 {
     fn trigger(&mut self) {
         self.enabled = self.envelope.dac_enabled();
         self.freq_timer = self.period;
-        if self.length.counter == 0 {
-            self.length.counter = 64;
-        }
         self.envelope.reload();
         // Sweep 初期化
         self.sweep_shadow = self.freq_val();
@@ -276,7 +298,7 @@ impl Channel1 {
         }
     }
 
-    fn write(&mut self, addr: u16, val: u8) {
+    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool) {
         match addr {
             0xFF10 => {
                 // 減算スイープ計算後に negate ビットをクリアすると即座にチャンネル無効化（実機仕様）
@@ -288,7 +310,7 @@ impl Channel1 {
             0xFF11 => {
                 self.nr11 = val;
                 self.duty_mask = DUTY_MASKS[(val >> 6) as usize];
-                self.length.counter = 64 - (val & 0x3F) as u16;
+                self.length.load(val & 0x3F);
             }
             0xFF12 => {
                 self.nr12 = val;
@@ -306,7 +328,9 @@ impl Channel1 {
             0xFF14 => {
                 self.nr14 = val;
                 self.period = 2048 - self.freq_val();
-                self.length.enabled = val & 0x40 != 0;
+                if self.length.write_control(val, extra_length_clock) {
+                    self.enabled = false;
+                }
                 if val & 0x80 != 0 {
                     self.trigger();
                 }
@@ -411,9 +435,6 @@ impl Channel2 {
     fn trigger(&mut self) {
         self.enabled = self.envelope.dac_enabled();
         self.freq_timer = self.period;
-        if self.length.counter == 0 {
-            self.length.counter = 64;
-        }
         self.envelope.reload();
         self.update_out();
     }
@@ -425,12 +446,12 @@ impl Channel2 {
         }
     }
 
-    fn write(&mut self, addr: u16, val: u8) {
+    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool) {
         match addr {
             0xFF16 => {
                 self.nr21 = val;
                 self.duty_mask = DUTY_MASKS[(val >> 6) as usize];
-                self.length.counter = 64 - (val & 0x3F) as u16;
+                self.length.load(val & 0x3F);
             }
             0xFF17 => {
                 self.nr22 = val;
@@ -448,7 +469,9 @@ impl Channel2 {
             0xFF19 => {
                 self.nr24 = val;
                 self.period = 2048 - self.freq_val();
-                self.length.enabled = val & 0x40 != 0;
+                if self.length.write_control(val, extra_length_clock) {
+                    self.enabled = false;
+                }
                 if val & 0x80 != 0 {
                     self.trigger();
                 }
@@ -569,11 +592,9 @@ impl Channel3 {
 
     fn trigger(&mut self) {
         self.enabled = self.dac_enabled();
-        self.freq_timer = self.period;
+        // 実機ではトリガーから最初のサンプルを読むまでに 6 T-cycle 余分にかかる
+        self.freq_timer = self.period + 3;
         self.wave_pos = 0;
-        if self.length.counter == 0 {
-            self.length.counter = 256;
-        }
         self.update_out();
     }
 
@@ -584,7 +605,7 @@ impl Channel3 {
         }
     }
 
-    fn write(&mut self, addr: u16, val: u8) {
+    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool) {
         match addr {
             0xFF1A => {
                 self.nr30 = val & 0x80;
@@ -594,7 +615,7 @@ impl Channel3 {
             }
             0xFF1B => {
                 self.nr31 = val;
-                self.length.counter = 256 - val as u16;
+                self.length.load(val);
             }
             0xFF1C => {
                 self.nr32 = val & 0x60;
@@ -613,7 +634,9 @@ impl Channel3 {
             0xFF1E => {
                 self.nr34 = val;
                 self.period = 2048 - self.freq_val();
-                self.length.enabled = val & 0x40 != 0;
+                if self.length.write_control(val, extra_length_clock) {
+                    self.enabled = false;
+                }
                 if val & 0x80 != 0 {
                     self.trigger();
                 }
@@ -745,9 +768,6 @@ impl Channel4 {
         self.enabled = self.envelope.dac_enabled();
         self.lfsr = 0x7FFF;
         self.freq_timer = self.period;
-        if self.length.counter == 0 {
-            self.length.counter = 64;
-        }
         self.envelope.reload();
         self.update_out();
     }
@@ -759,11 +779,11 @@ impl Channel4 {
         }
     }
 
-    fn write(&mut self, addr: u16, val: u8) {
+    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool) {
         match addr {
             0xFF20 => {
                 self.nr41 = val & 0x3F;
-                self.length.counter = 64 - (val & 0x3F) as u16;
+                self.length.load(val & 0x3F);
             }
             0xFF21 => {
                 self.nr42 = val;
@@ -780,7 +800,9 @@ impl Channel4 {
             }
             0xFF23 => {
                 self.nr44 = val;
-                self.length.enabled = val & 0x40 != 0;
+                if self.length.write_control(val, extra_length_clock) {
+                    self.enabled = false;
+                }
                 if val & 0x80 != 0 {
                     self.trigger();
                 }
@@ -824,6 +846,8 @@ pub struct Apu {
     gain_r: [u32; 4],
 
     powered: bool, // NR52 bit7
+    /// CGB として動作しているか（電源 OFF 時の Length カウンターの扱いが違う）
+    pub cgb_mode: bool,
 
     // Frame Sequencer
     fs_counter: u32,
@@ -872,6 +896,7 @@ impl Apu {
             gain_l: [0; 4],
             gain_r: [0; 4],
             powered: false,
+            cgb_mode: false,
             fs_counter: 0,
             fs_step: 0,
             sample_frac: 0,
@@ -1335,6 +1360,10 @@ impl Apu {
         }
     }
 
+    fn length_counters(&mut self) -> [&mut LengthCounter; 4] {
+        [&mut self.ch1.length, &mut self.ch2.length, &mut self.ch3.length, &mut self.ch4.length]
+    }
+
     pub fn write(&mut self, addr: u16, val: u8) {
         // NR52 と Wave RAM は電源 OFF でも書き込み可
         match addr {
@@ -1343,10 +1372,17 @@ impl Apu {
                 self.powered = val & 0x80 != 0;
                 if was_powered && !self.powered {
                     // 電源 OFF: 0xFF10-0xFF25 をリセット
+                    let lengths = self.length_counters().map(|l| l.counter);
                     self.ch1.reset();
                     self.ch2.reset();
                     self.ch3.reset();
                     self.ch4.reset();
+                    if !self.cgb_mode {
+                        // DMG の Length カウンターは電源を切っても保持される
+                        for (l, counter) in self.length_counters().into_iter().zip(lengths) {
+                            l.counter = counter;
+                        }
+                    }
                     self.nr50 = 0;
                     self.nr51 = 0;
                     self.gain_l = [0; 4];
@@ -1363,7 +1399,7 @@ impl Apu {
                 return;
             }
             0xFF30..=0xFF3F => {
-                self.ch3.write(addr, val);
+                self.ch3.write(addr, val, false);
                 if self.powered {
                     self.refresh_mix();
                 }
@@ -1372,18 +1408,29 @@ impl Apu {
             _ => {}
         }
 
-        // 電源 OFF 中は NR52/Wave RAM 以外を無視
         if !self.powered {
+            // 電源 OFF 中はほかへの書き込みを無視する。DMG だけは NRx1 の長さ設定が届く
+            if !self.cgb_mode {
+                match addr {
+                    0xFF11 => self.ch1.length.load(val & 0x3F),
+                    0xFF16 => self.ch2.length.load(val & 0x3F),
+                    0xFF1B => self.ch3.length.load(val),
+                    0xFF20 => self.ch4.length.load(val & 0x3F),
+                    _ => {}
+                }
+            }
             return;
         }
 
+        // Length をクロックするのは偶数ステップ
+        let extra_length_clock = self.fs_step & 1 != 0;
         match addr {
-            0xFF10..=0xFF14 => self.ch1.write(addr, val),
+            0xFF10..=0xFF14 => self.ch1.write(addr, val, extra_length_clock),
             0xFF15 => {}
-            0xFF16..=0xFF19 => self.ch2.write(addr, val),
-            0xFF1A..=0xFF1E => self.ch3.write(addr, val),
+            0xFF16..=0xFF19 => self.ch2.write(addr, val, extra_length_clock),
+            0xFF1A..=0xFF1E => self.ch3.write(addr, val, extra_length_clock),
             0xFF1F => {}
-            0xFF20..=0xFF23 => self.ch4.write(addr, val),
+            0xFF20..=0xFF23 => self.ch4.write(addr, val, extra_length_clock),
             0xFF24 => {
                 self.nr50 = val;
                 self.update_gains();
@@ -1727,10 +1774,10 @@ mod tests {
     fn ch3_wave_out_cache_matches_wave_ram_across_vol_and_reset() {
         let mut ch3 = Channel3::new();
         for i in 0u16..16 {
-            ch3.write(0xFF30 + i, ((i as u8) << 4) | (15 - i as u8));
+            ch3.write(0xFF30 + i, ((i as u8) << 4) | (15 - i as u8), false);
         }
         for &nr32 in &[0x00u8, 0x20, 0x40, 0x60] {
-            ch3.write(0xFF1C, nr32);
+            ch3.write(0xFF1C, nr32, false);
             let shift = match (nr32 >> 5) & 3 {
                 0 => 4,
                 1 => 0,
@@ -1750,12 +1797,59 @@ mod tests {
             ch3.wave_pos = pos;
             assert_eq!(ch3.calc_out_enabled(), 0);
         }
-        ch3.write(0xFF1C, 0x20); // 100%
+        ch3.write(0xFF1C, 0x20, false); // 100%
         for pos in 0u8..32 {
             ch3.wave_pos = pos;
             let byte = ch3.wave_ram[(pos >> 1) as usize];
             let nibble = if (pos & 1) == 0 { byte >> 4 } else { byte & 0x0F };
             assert_eq!(ch3.calc_out_enabled(), nibble as u32);
+        }
+    }
+
+    /// CH2 の長さ設定・有効化・トリガーを `fs_step` の偶奇ごとに行い、CH2 が止まるまでの Length クロック数を返す。
+    fn length_clocks_until_stop(fs_step: u8, writes: &[(u16, u8)]) -> u32 {
+        let mut apu = Apu::new();
+        apu.write(0xFF26, 0x80);
+        apu.write(0xFF17, 0xF0);
+        apu.fs_step = fs_step;
+        for &(addr, val) in writes {
+            apu.write(addr, val);
+        }
+        let mut clocks = 0;
+        while apu.read(0xFF26) & 0x02 != 0 {
+            if apu.fs_step & 1 == 0 {
+                clocks += 1;
+            }
+            apu.clock_frame_sequencer();
+        }
+        clocks
+    }
+
+    #[test]
+    fn enabling_length_in_first_half_clocks_it_once_more() {
+        // 長さ 4 で発音してから Length を有効にする
+        let enable_after = [(0xFF16, 60), (0xFF19, 0x80), (0xFF19, 0x40)];
+        assert_eq!(length_clocks_until_stop(0, &enable_after), 4);
+        assert_eq!(length_clocks_until_stop(1, &enable_after), 3);
+        // 残り 1 なら、有効化しただけでその場で止まる
+        let last = [(0xFF16, 63), (0xFF19, 0x80), (0xFF19, 0x40)];
+        assert_eq!(length_clocks_until_stop(1, &last), 0);
+        // 使い切ったカウンタは再トリガーで最大値になり、そこにも余分なクロックがかかる
+        let retrigger = [(0xFF16, 63), (0xFF19, 0x80), (0xFF19, 0x40), (0xFF19, 0xC0)];
+        assert_eq!(length_clocks_until_stop(0, &[(0xFF19, 0xC0)]), 64);
+        assert_eq!(length_clocks_until_stop(1, &retrigger), 63);
+    }
+
+    #[test]
+    fn length_counters_survive_power_off_only_on_dmg() {
+        for (cgb_mode, expected) in [(false, 10), (true, 64)] {
+            let mut apu = Apu::new();
+            apu.cgb_mode = cgb_mode;
+            apu.write(0xFF26, 0x80);
+            apu.write(0xFF26, 0x00);
+            apu.write(0xFF16, 64 - 10); // 電源 OFF 中の書き込み
+            apu.write(0xFF26, 0x80);
+            assert_eq!(apu.ch2.length.counter, expected, "cgb={cgb_mode}");
         }
     }
 }

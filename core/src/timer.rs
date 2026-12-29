@@ -1,137 +1,176 @@
 /// TAC 下位 2bit → TIMA カウンタ閾値 (`1 << shift` M-cycles: 256, 4, 16, 64) のシフト量テーブル。
 const TIMA_SHIFTS: [u8; 4] = [8, 2, 4, 6];
 
+/// TIMA オーバーフロー後の状態。実機はオーバーフローした M-cycle では TIMA が 0 になるだけで、
+/// TMA の再ロードと割り込み要求は次の M-cycle に行う。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reload {
+    None,
+    /// 次の M-cycle で TMA を再ロードする。それまでに TIMA へ書き込めば取り消せる
+    Pending,
+    /// 直前の M-cycle で再ロードした。この間の TIMA への書き込みは無視され、TMA への書き込みは TIMA にも届く
+    Loaded,
+}
+
 pub struct Timer {
-    div: u8,
-    pub tima: u8,
+    /// M-cycle を数えるシステムカウンタ。DIV はその bit 6-13、TIMA は特定ビットの立ち下がりで進む
+    counter: u32,
+    tima: u8,
     pub tma: u8,
-    pub tac: u8,
-    div_counter: u32,
-    tima_counter: u32,
+    tac: u8,
+    reload: Reload,
 }
 
 impl Timer {
     pub fn new() -> Self {
-        Self {
-            div: 0,
-            tima: 0,
-            tma: 0,
-            tac: 0,
-            div_counter: 0,
-            tima_counter: 0,
-        }
+        Self { counter: 0, tima: 0, tma: 0, tac: 0, reload: Reload::None }
+    }
+
+    /// システムカウンタを直接設定する（起動直後の DIV とその位相の再現用）。
+    pub fn set_counter(&mut self, m_cycles: u32) {
+        self.counter = m_cycles;
+    }
+
+    /// システムカウンタの現在値 (M-cycle)。
+    pub fn counter(&self) -> u32 {
+        self.counter
+    }
+
+    #[inline(always)]
+    fn enabled(&self) -> bool {
+        self.tac & 0x04 != 0
+    }
+
+    #[inline(always)]
+    fn shift(&self) -> u32 {
+        TIMA_SHIFTS[(self.tac & 0x03) as usize] as u32
+    }
+
+    /// TIMA を進める信号の現在のレベル（立ち下がりで TIMA が 1 進む）。
+    fn tick_signal(&self) -> bool {
+        self.enabled() && self.counter >> (self.shift() - 1) & 1 != 0
     }
 
     /// 次のタイマー割り込みまでの M-cycle 数。タイマー無効時は `u32::MAX`。
     #[inline(always)]
     pub fn cycles_to_irq(&self) -> u32 {
-        if self.tac & 0x04 == 0 {
+        if self.reload == Reload::Pending {
+            return 1;
+        }
+        if !self.enabled() {
             return u32::MAX;
         }
-        let shift = TIMA_SHIFTS[(self.tac & 0x03) as usize] as u32;
-        let threshold = 1u32 << shift;
-        let to_next_tick = threshold.saturating_sub(self.tima_counter).max(1);
-        let remaining_ticks = 255u32 - self.tima as u32;
-        to_next_tick + (remaining_ticks << shift)
+        self.cycles_to_overflow() + 1
     }
 
-    /// `n` M-cycle まとめて進める（呼び出し側は `n <= cycles_to_irq()` を保証し、
-    /// `tima_counter < threshold` の通常状態であること）。タイマー割り込みが発生したら true を返す。
+    /// TIMA が 0xFF から 0 へ戻るまでの M-cycle 数。
+    #[inline(always)]
+    fn cycles_to_overflow(&self) -> u32 {
+        let shift = self.shift();
+        ((256 - self.tima as u32) << shift) - (self.counter & ((1 << shift) - 1))
+    }
+
+    /// `n` M-cycle まとめて進める。タイマー割り込みが発生したら true を返す。
+    /// 1 回の呼び出しで割り込みが 2 回起きる `n` は渡さないこと。
     #[inline(always)]
     pub fn advance(&mut self, n: u32) -> bool {
-        let total_div = self.div_counter + n;
-        self.div = self.div.wrapping_add((total_div >> 6) as u8);
-        self.div_counter = total_div & 63;
-
-        if self.tac & 0x04 == 0 {
+        if self.reload != Reload::None && n > 0 {
+            return self.advance_reload(n);
+        }
+        let old = self.counter;
+        self.counter = old.wrapping_add(n);
+        if !self.enabled() {
             return false;
         }
-
-        let shift = TIMA_SHIFTS[(self.tac & 0x03) as usize] as u32;
-        let threshold = 1u32 << shift;
-        if self.tima_counter >= threshold {
-            // TAC 変更直後でカウンタが閾値以上の場合は 1 サイクルずつ正確に処理する
-            let mut irq = false;
-            for _ in 0..n {
-                self.tima_counter = self.tima_counter.wrapping_add(1);
-                if self.tima_counter >= threshold {
-                    self.tima_counter = 0;
-                    let (new_tima, overflow) = self.tima.overflowing_add(1);
-                    if overflow {
-                        self.tima = self.tma;
-                        irq = true;
-                    } else {
-                        self.tima = new_tima;
-                    }
-                }
-            }
-            return irq;
-        }
-        let total_tima = self.tima_counter + n;
-        let ticks = total_tima >> shift;
-        self.tima_counter = total_tima & (threshold - 1);
-        if ticks == 0 {
-            return false;
-        }
+        let shift = self.shift();
+        let ticks = ((old & ((1 << shift) - 1)) + n) >> shift;
         let sum = self.tima as u32 + ticks;
-        if sum >= 256 {
-            self.tima = self.tma.wrapping_add((sum - 256) as u8);
-            return true;
+        if sum < 256 {
+            self.tima = sum as u8;
+            return false;
         }
-        self.tima = sum as u8;
-        false
+        let since_overflow = (self.counter & ((1 << shift) - 1)) + ((sum - 256) << shift);
+        if since_overflow == 0 {
+            self.tima = 0;
+            self.reload = Reload::Pending;
+            return false;
+        }
+        self.tima = self.tma.wrapping_add((sum - 256) as u8);
+        if since_overflow == 1 {
+            self.reload = Reload::Loaded;
+        }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn advance_reload(&mut self, n: u32) -> bool {
+        let mut irq = self.emulate_cycle();
+        for _ in 1..n {
+            irq |= self.emulate_cycle();
+        }
+        irq
     }
 
     /// 1 M-cycle進める。タイマー割り込みが発生したら true を返す。
     #[inline(always)]
     pub fn emulate_cycle(&mut self) -> bool {
-        self.div_counter += 1;
-        // DIV は 64 M-cycle ごとにインクリメント (4MHz / 64 = 16384Hz)
-        // advance() が div_counter ∈ 0..64 を前提とするため 64 到達時に 0 へ戻す
-        if self.div_counter >= 64 {
-            self.div_counter = 0;
-            self.div = self.div.wrapping_add(1);
+        let before = self.tick_signal();
+        self.counter = self.counter.wrapping_add(1);
+        let irq = self.reload == Reload::Pending;
+        if irq {
+            self.tima = self.tma;
         }
-
-        if self.tac & 0x04 == 0 {
-            return false;
+        self.reload = if irq { Reload::Loaded } else { Reload::None };
+        if before && !self.tick_signal() {
+            self.tick();
         }
+        irq
+    }
 
-        self.tima_counter = self.tima_counter.wrapping_add(1);
-        let threshold = 1u32 << TIMA_SHIFTS[(self.tac & 0x03) as usize];
-
-        if self.tima_counter >= threshold {
-            self.tima_counter = 0;
-            let (new_tima, overflow) = self.tima.overflowing_add(1);
-            if overflow {
-                self.tima = self.tma;
-                return true;
-            }
-            self.tima = new_tima;
+    fn tick(&mut self) {
+        self.tima = self.tima.wrapping_add(1);
+        if self.tima == 0 {
+            self.reload = Reload::Pending;
         }
-        false
     }
 
     pub fn read(&self, addr: u16) -> u8 {
         match addr {
-            0xFF04 => self.div,
+            0xFF04 => (self.counter >> 6) as u8,
             0xFF05 => self.tima,
             0xFF06 => self.tma,
-            0xFF07 => self.tac,
+            0xFF07 => self.tac | 0xF8,
             _ => 0xFF,
         }
     }
 
     pub fn write(&mut self, addr: u16, val: u8) {
         match addr {
-            0xFF04 => {
-                // DIV への書き込みはリセット
-                self.div = 0;
-                self.div_counter = 0;
+            // DIV への書き込みと TAC の変更は信号を強制的に下げ、TIMA を余分に 1 進めることがある
+            0xFF04 | 0xFF07 => {
+                let before = self.tick_signal();
+                if addr == 0xFF04 {
+                    self.counter = 0;
+                } else {
+                    self.tac = val & 0x07;
+                }
+                if before && !self.tick_signal() {
+                    self.tick();
+                }
             }
-            0xFF05 => self.tima = val,
-            0xFF06 => self.tma = val,
-            0xFF07 => self.tac = val & 0x07,
+            0xFF05 => {
+                if self.reload != Reload::Loaded {
+                    self.tima = val;
+                    self.reload = Reload::None;
+                }
+            }
+            0xFF06 => {
+                self.tma = val;
+                if self.reload == Reload::Loaded {
+                    self.tima = val;
+                }
+            }
             _ => {}
         }
     }
@@ -169,6 +208,87 @@ mod tests {
                 assert_eq!(batch_irq, ref_irq, "irq mismatch tac={tac:#04x} n={n}");
                 assert_eq!(batch_t.read(0xFF04), ref_t.read(0xFF04), "DIV mismatch");
                 assert_eq!(batch_t.read(0xFF05), ref_t.read(0xFF05), "TIMA mismatch");
+            }
+        }
+    }
+
+    /// TIMA=0xFF, TMA=0x55, 4 M-cycle 周期で、オーバーフローする直前まで進めた Timer。
+    fn before_overflow() -> Timer {
+        let mut t = Timer::new();
+        t.write(0xFF07, 0x05);
+        t.write(0xFF05, 0xFF);
+        t.write(0xFF06, 0x55);
+        assert!(!t.advance(3));
+        t
+    }
+
+    #[test]
+    fn tma_reload_and_irq_come_one_cycle_after_overflow() {
+        let mut t = before_overflow();
+        assert!(!t.emulate_cycle());
+        assert_eq!(t.read(0xFF05), 0x00);
+        assert_eq!(t.cycles_to_irq(), 1);
+        assert!(t.emulate_cycle());
+        assert_eq!(t.read(0xFF05), 0x55);
+    }
+
+    #[test]
+    fn tima_write_before_reload_cancels_irq() {
+        let mut t = before_overflow();
+        t.emulate_cycle();
+        t.write(0xFF05, 0x12);
+        assert!(!t.emulate_cycle());
+        assert_eq!(t.read(0xFF05), 0x12);
+    }
+
+    #[test]
+    fn writes_right_after_reload() {
+        let mut t = before_overflow();
+        t.advance(2);
+        t.write(0xFF05, 0x12); // 無視される
+        assert_eq!(t.read(0xFF05), 0x55);
+        t.write(0xFF06, 0x77); // TIMA にも届く
+        assert_eq!(t.read(0xFF05), 0x77);
+    }
+
+    #[test]
+    fn div_and_tac_writes_tick_tima_on_falling_edge() {
+        for (addr, val) in [(0xFF04, 0x00), (0xFF07, 0x01)] {
+            for (cycles, expected) in [(1, 0x10), (2, 0x11), (3, 0x11)] {
+                let mut t = Timer::new();
+                t.write(0xFF07, 0x05);
+                t.write(0xFF05, 0x10);
+                t.advance(cycles);
+                t.write(addr, val);
+                assert_eq!(t.read(0xFF05), expected, "addr={addr:#x} cycles={cycles}");
+            }
+        }
+    }
+
+    /// 割り込みをまたぐ刻み幅でも `advance()` が 1 サイクルずつ進めた結果と一致すること
+    /// （高速パスは命令の途中で割り込みが起きる場合、最大 5 M-cycle またぐ）。
+    #[test]
+    fn advance_across_irq_matches_emulate_cycle() {
+        for tac in 0x04u8..=0x07 {
+            for tma in [0x00u8, 0x80, 0xFD, 0xFE] {
+                for tima in [0xFDu8, 0xFE, 0xFF] {
+                    for chunk in 1..=7u32 {
+                        let mut a = Timer::new();
+                        a.write(0xFF07, tac);
+                        a.write(0xFF05, tima);
+                        a.write(0xFF06, tma);
+                        a.advance(chunk - 1);
+                        let mut b = Timer { ..a };
+                        for step in 0..1200 / chunk {
+                            let irq = a.advance(chunk);
+                            let expected = (0..chunk).fold(false, |f, _| b.emulate_cycle() | f);
+                            let ctx = format!("{tac:#x} {tma:#x} {tima:#x} {chunk} {step}");
+                            assert_eq!(irq, expected, "irq {ctx}");
+                            assert_eq!(a.read(0xFF05), b.read(0xFF05), "TIMA {ctx}");
+                            assert_eq!(a.cycles_to_irq(), b.cycles_to_irq(), "{ctx}");
+                        }
+                    }
+                }
             }
         }
     }

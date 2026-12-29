@@ -14,7 +14,7 @@ impl Joypad {
         Self {
             action: [false; 4],
             direction: [false; 4],
-            select: 0x30, // 両方非選択
+            select: 0x00, // 起動直後は両方選択
         }
     }
 
@@ -43,22 +43,38 @@ impl Joypad {
         self.select = val & 0x30;
     }
 
-    /// ボタン状態を更新し、新たに押下されたボタンがあれば true を返す
+    /// ボタン状態を更新し、選択中の列で新たに押下されたボタンがあれば true を返す
     pub fn update(&mut self, s: &ButtonState) -> bool {
-        let prev_action = self.action;
-        let prev_direction = self.direction;
+        let before = self.read();
         self.action = [s.a, s.b, s.select, s.start];
         self.direction = [s.right, s.left, s.up, s.down];
-        for (prev, cur) in prev_action.iter().zip(self.action.iter()) {
-            if !prev && *cur {
-                return true;
-            }
+        before & !self.read() != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_column_is_readable() {
+        let mut j = Joypad::new();
+        j.update(&ButtonState { a: true, start: true, left: true, ..Default::default() });
+        for (select, expected) in [(0x30, 0xFF), (0x10, 0xD6), (0x20, 0xED), (0x00, 0xC4)] {
+            j.write(select);
+            assert_eq!(j.read(), expected, "select={select:#04x}");
         }
-        for (prev, cur) in prev_direction.iter().zip(self.direction.iter()) {
-            if !prev && *cur {
-                return true;
-            }
+    }
+
+    #[test]
+    fn irq_only_for_new_press_in_selected_column() {
+        let mut j = Joypad::new();
+        let a = ButtonState { a: true, ..Default::default() };
+        for (select, expected) in [(0x30, false), (0x20, false), (0x10, true), (0x00, true)] {
+            j.write(select);
+            assert_eq!(j.update(&a), expected, "select={select:#04x}");
+            assert!(!j.update(&a), "押したままでは起きない");
+            assert!(!j.update(&ButtonState::default()), "離しても起きない");
         }
-        false
     }
 }

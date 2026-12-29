@@ -6,7 +6,7 @@
 pub struct WRam {
     /// `svbk * 0x1000` を事前計算した 0xD000 域のベースオフセット（0x1000..=0x7000）
     bank1_offset: usize,
-    /// 現在選択中のバンク番号（1–7、0 を書いたら 1 として扱う）
+    /// SVBK に書かれたバンク番号（0 は書いたまま読めるが、バンク 1 を指す）
     svbk: u8,
     data: [u8; 0x8000],
 }
@@ -42,7 +42,7 @@ impl WRam {
     pub fn write_svbk(&mut self, val: u8) {
         let n = val & 0x07;
         let bank = if n == 0 { 1 } else { n };
-        self.svbk = bank;
+        self.svbk = n;
         self.bank1_offset = (bank as usize) << 12;
     }
 

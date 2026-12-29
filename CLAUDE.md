@@ -26,6 +26,8 @@ FUZZ_BASE=1000000 FUZZ_SEEDS=5000 cargo test -p gb-core --release fuzz
 cd tools/m7_bench && cargo run --release
 ```
 
+ファジングは2経路の一致しか見ないので、実機との一致は検証 ROM（`core/src/conformance_tests.rs`、`acid2_tests.rs`）で確認する。
+
 実行には作業ディレクトリに `dmg_bootrom.bin` が必要。起動時に `test_rom.gb` または `cpu_instrs.gb` があれば自動ロードする。
 
 ## アーキテクチャ
@@ -55,7 +57,7 @@ cd tools/m7_bench && cargo run --release
 
 ### カートリッジ / MBC（`src/cartridge.rs`）
 
-`MemoryBankController` トレイトで抽象化。実装済み: `RomOnly`、`Mbc1`。未対応MBC（MBC3、MBC5等）は暫定的に `RomOnly` にフォールバック。
+`MemoryBankController` トレイトで抽象化。実装済み: `RomOnly`（ROM+RAM 含む）、`Mbc1`、`Mbc2`、`Mbc3`（RTC なし）、`Mbc5`。それ以外は `RomOnly` にフォールバック。
 
 ### PPU（`src/ppu.rs`）
 

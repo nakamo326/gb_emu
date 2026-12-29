@@ -5,6 +5,8 @@
 mod acid2_tests;
 pub mod apu;
 pub mod bootrom;
+#[cfg(test)]
+mod conformance_tests;
 pub mod cpu;
 #[cfg(test)]
 mod fuzz_tests;
@@ -15,5 +17,6 @@ pub mod joypad;
 pub mod mmu;
 pub mod platform;
 pub mod ppu;
+pub mod serial;
 pub mod timer;
 pub mod wram;
