@@ -262,6 +262,8 @@ pub struct Ppu {
     sprite_buffer: heapless::Vec<SpriteData, 10>,
     /// ウィンドウ内部 Y カウンタ（VBlank でリセット）
     window_line_counter: u8,
+    /// このフレームで LY=WY になったか。以後 WY を変えても、次の VBlank まで Window は出続ける
+    window_triggered: bool,
     cycle: u8,
     /// VBlank 割り込み要求フラグ
     pub vblank_irq: bool,
@@ -337,6 +339,7 @@ impl Ppu {
             buffer: [0; LCD_WIDTH * LCD_HEIGHT + 2 * LINE_PAD],
             sprite_buffer: heapless::Vec::new(),
             window_line_counter: 0,
+            window_triggered: false,
             vblank_irq: false,
             stat_irq: false,
             stat_line: false,
@@ -647,11 +650,11 @@ impl Ppu {
     }
 
     fn render_background<const CGB: bool, const MASK: bool>(&mut self, mask: &mut BgMask) {
-        let win_x = self.wx.saturating_sub(7) as usize;
+        let wx = self.wx as usize;
         let win_active =
-            self.lcdc & WINDOW_ENABLE != 0 && self.ly >= self.wy && win_x < LCD_WIDTH;
+            self.lcdc & WINDOW_ENABLE != 0 && self.window_triggered && wx < LCD_WIDTH + 7;
         // Window の下に隠れる BG は描かない
-        let bg_width = if win_active { win_x } else { LCD_WIDTH };
+        let bg_width = if win_active { wx.saturating_sub(7) } else { LCD_WIDTH };
         let fine_x = (self.scx & 7) as usize;
         let map_base = |bit: u8| if self.lcdc & bit != 0 { 0x1C00 } else { 0x1800 };
 
@@ -687,8 +690,10 @@ impl Ppu {
             }
         }
         if win_active {
-            let tiles = (LCD_WIDTH - win_x + 7) >> 3;
-            let dst = &mut line[LINE_PAD + win_x..][..tiles * 8];
+            // WX < 7 では Window の左端が画面の外（余白）から始まる
+            let left_edge = LINE_PAD + wx - 7;
+            let tiles = (LINE_PAD + LCD_WIDTH - left_edge + 7) >> 3;
+            let dst = &mut line[left_edge..][..tiles * 8];
             let mut win_mask = BgMask::default();
             if CGB {
                 draw_tiles::<true, MASK, 8>(vram, &self.bg_pal_pairs, lcdc, win_at, dst, &mut win_mask);
@@ -697,7 +702,7 @@ impl Ppu {
                 draw_tiles::<false, MASK, 1>(vram, pairs, lcdc, win_at, dst, &mut win_mask);
             }
             if MASK {
-                mask.overlay(&win_mask, LINE_PAD + fine_x + win_x, tiles);
+                mask.overlay(&win_mask, fine_x + left_edge, tiles);
             }
             self.window_line_counter += 1;
         }
@@ -786,6 +791,7 @@ impl Ppu {
         }
         self.ly = 0;
         self.window_line_counter = 0;
+        self.window_triggered = false;
         self.off_lines = 0;
         if val & PPU_ENABLE == 0 {
             // LCD OFF 中は LY=0・モード 0 で止まり、VRAM / OAM はいつでも触れる。
@@ -798,6 +804,12 @@ impl Ppu {
             self.cycle = 20;
             self.update_stat_line(0);
         }
+    }
+
+    /// LY=WY の比較。実機は行の間ずっと比べているが、途中で書き換えられた WY を拾えるよう
+    /// 描画の前後で確かめれば足りる。
+    fn check_window_trigger(&mut self) {
+        self.window_triggered |= self.lcdc & WINDOW_ENABLE != 0 && self.ly == self.wy;
     }
 
     fn compare_lyc(&mut self) {
@@ -911,6 +923,7 @@ impl Ppu {
                     self.mode = Mode::VBlank;
                     self.cycle = 114;
                     self.window_line_counter = 0;
+                    self.window_triggered = false;
                     self.vblank_irq = true;
                 }
             }
@@ -932,11 +945,13 @@ impl Ppu {
                 }
             },
             Mode::OAMScan => {
+                self.check_window_trigger();
                 self.collect_sprites();
                 self.mode = Mode::Drawing;
                 self.cycle = 43;
             }
             Mode::Drawing => {
+                self.check_window_trigger();
                 self.render_line();
                 self.mode = Mode::HBlank;
                 self.cycle = 51;
@@ -1011,8 +1026,9 @@ mod tests {
         let bit = |m: u8| ppu.lcdc & m != 0;
         let ly = ppu.ly;
         let bg_on = cgb || bit(BG_WINDOW_ENABLE);
-        let win_x = ppu.wx.saturating_sub(7) as usize;
-        let win_on = bg_on && bit(WINDOW_ENABLE) && ly >= ppu.wy;
+        // WX=7 が画面の左端。それより小さければ Window は画面の外から始まる
+        let win_x = ppu.wx as i32 - 7;
+        let win_on = bg_on && bit(WINDOW_ENABLE) && (ppu.window_triggered || ly == ppu.wy);
         let height: u8 = if bit(SPRITE_SIZE) { 16 } else { 8 };
 
         // 走査線上の先頭 10 枚 → 優先順（CGB かつ OPRI=0 は OAM 順、それ以外は X 座標順の安定ソート）
@@ -1035,8 +1051,8 @@ mod tests {
         for x in 0..LCD_WIDTH {
             let (mut bg_px, mut bg_prio) = (0u8, false);
             if bg_on {
-                let (map_bit, tx, ty) = if win_on && x >= win_x {
-                    (WINDOW_TILE_MAP, x - win_x, ppu.window_line_counter as usize)
+                let (map_bit, tx, ty) = if win_on && x as i32 >= win_x {
+                    (WINDOW_TILE_MAP, (x as i32 - win_x) as usize, ppu.window_line_counter as usize)
                 } else {
                     (BG_TILE_MAP, (x + ppu.scx as usize) & 255, ly.wrapping_add(ppu.scy) as usize)
                 };
@@ -1215,6 +1231,7 @@ mod tests {
     fn assert_line_matches_reference(ppu: &mut Ppu, ctx: &str) {
         ppu.collect_sprites();
         ppu.window_line_counter = 0;
+        ppu.window_triggered = true;
         let at = ppu.ly as usize * LCD_WIDTH;
         let mut expected = ppu.pixel_buffer().to_vec();
         reference_line(ppu, &mut expected[at..at + LCD_WIDTH]);
@@ -1643,5 +1660,34 @@ mod tests {
                 assert_eq!(mmu.read(0xFF46), page);
             }
         }
+    }
+
+    /// Window は LY=WY になった行から出始め、その後 WY を変えてもフレームの終わりまで出続けること。
+    #[test]
+    fn window_starts_only_when_ly_reaches_wy() {
+        let visible_lines = |wy_writes: &[(u32, u8)]| {
+            let mut ppu = lcd_on();
+            ppu.write(0xFF47, 0xE4);
+            ppu.write(0xFF4B, 7);
+            ppu.write(0xFF4A, 200);
+            // BG はタイル 0（白）、Window はタイル 1（黒）
+            ppu.vram[0][0x10..0x20].fill(0xFF);
+            ppu.vram[0][0x1C00..].fill(1);
+            let all = PPU_ENABLE | BG_WINDOW_ENABLE | WINDOW_ENABLE | WINDOW_TILE_MAP;
+            ppu.write(0xFF40, all | TILE_DATA_ADDRESSING_MODE);
+            for line in 0..144 {
+                for &(_, wy) in wy_writes.iter().filter(|w| w.0 == line) {
+                    ppu.write(0xFF4A, wy);
+                }
+                count_stat_irqs(&mut ppu, 114);
+            }
+            let black = DMG_PALETTE[3];
+            let lines: Vec<usize> =
+                (0..144).filter(|y| ppu.pixel_buffer()[y * LCD_WIDTH] == black).collect();
+            lines.first().map(|&first| (first, lines.len()))
+        };
+        assert_eq!(visible_lines(&[(0, 50)]), Some((50, 94)));
+        assert_eq!(visible_lines(&[(0, 50), (60, 200)]), Some((50, 94)), "後から WY を増やす");
+        assert_eq!(visible_lines(&[(60, 50)]), None, "通り過ぎた行を WY にする");
     }
 }
