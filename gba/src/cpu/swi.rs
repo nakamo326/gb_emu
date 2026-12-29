@@ -73,7 +73,7 @@ fn register_ram_reset(cpu: &mut Cpu, bus: &mut Bus) {
         iwram[..end].fill(0);
     }
     if flags & 0x04 != 0 {
-        bus.ppu.palette.fill(0);
+        bus.ppu.clear_palette();
     }
     if flags & 0x08 != 0 {
         bus.ppu.vram.fill(0);

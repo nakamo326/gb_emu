@@ -148,8 +148,7 @@ fn setup_basic_ppu_scene(ppu: &mut Ppu) {
         } else {
             (((i * 9) & 31) | (((i * 5 + 3) & 31) << 5) | (((i * 11 + 7) & 31) << 10)) as u16
         };
-        ppu.palette[i * 2] = color as u8;
-        ppu.palette[i * 2 + 1] = (color >> 8) as u8;
+        ppu.write_palette16(i * 2, color);
     }
     for tile in 1..16usize {
         for y in 0..8usize {

@@ -143,8 +143,7 @@ fn populate_ppu_tiles(ppu: &mut Ppu, solid_ratio_75: bool) {
             let b = ((i * 19 + 11) & 31) as u16;
             r | (g << 5) | (b << 10)
         };
-        ppu.palette[i * 2] = color as u8;
-        ppu.palette[i * 2 + 1] = (color >> 8) as u8;
+        ppu.write_palette16(i * 2, color);
     }
 
     // 4bpp BG タイル (char_base = 0x0000):

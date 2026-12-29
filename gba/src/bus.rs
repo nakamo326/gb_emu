@@ -314,9 +314,8 @@ impl Bus {
             }
             // パレット/VRAM へのバイト書き込みは半語の両バイトに複製される
             0x5 => {
-                let a = addr as usize & 0x3FE;
-                self.ppu.palette[a] = val;
-                self.ppu.palette[a + 1] = val;
+                let half = val as u16 | (val as u16) << 8;
+                self.ppu.write_palette16(addr as usize, half);
             }
             0x6 => {
                 // OBJ タイル領域へのバイト書き込みは無視される（BG 領域のみ複製書き込み）
@@ -361,7 +360,7 @@ impl Bus {
     fn write16_slow(&mut self, addr: u32, val: u16) {
         match addr >> 24 {
             0x4 => self.io_write16(addr, val, 0xFFFF),
-            0x5 => write_le16(&mut self.ppu.palette, addr as usize & 0x3FE, val),
+            0x5 => self.ppu.write_palette16(addr as usize, val),
             0x6 => write_le16(&mut self.ppu.vram, vram_index(addr), val),
             0x7 => write_le16(&mut self.ppu.oam, addr as usize & 0x3FE, val),
             0xE | 0xF => {
@@ -403,7 +402,7 @@ impl Bus {
                 self.io_write16(addr, val as u16, 0xFFFF);
                 self.io_write16(addr + 2, (val >> 16) as u16, 0xFFFF);
             }
-            0x5 => write_le32(&mut self.ppu.palette, addr as usize & 0x3FC, val),
+            0x5 => self.ppu.write_palette32(addr as usize, val),
             0x6 => write_le32(&mut self.ppu.vram, vram_index(addr), val),
             0x7 => write_le32(&mut self.ppu.oam, addr as usize & 0x3FC, val),
             0xE | 0xF => {
@@ -583,7 +582,7 @@ impl Bus {
 
         let src_reg = src >> 24;
         let dst_reg = dst >> 24;
-        match (src_reg, dst_reg) {
+        let ok = match (src_reg, dst_reg) {
             (0x8..=0xD, 0x2) => copy_slices(
                 &self.rom,
                 src as usize & 0x1FF_FFFF,
@@ -664,7 +663,11 @@ impl Bus {
                 bytes,
             ),
             _ => false,
+        };
+        if ok && dst_reg == 0x5 {
+            self.ppu.sync_palette_cache();
         }
+        ok
     }
 }
 

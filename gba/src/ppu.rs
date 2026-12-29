@@ -34,6 +34,8 @@ pub struct PpuEvents {
 pub struct Ppu {
     pub vram: Box<[u8]>,
     pub palette: Box<[u8]>,
+    /// パレット RAM の 16bit ミラーキャッシュ（& 0x7FFF 済み）。描画時の 2 バイト結合を排除する
+    pal_u16: [u16; 512],
     pub oam: Box<[u8]>,
     pub framebuffer: Box<[u16]>,
 
@@ -72,6 +74,7 @@ impl Ppu {
         Self {
             vram: vec![0; 0x1_8000].into_boxed_slice(),
             palette: vec![0; 0x400].into_boxed_slice(),
+            pal_u16: [0; 512],
             oam: vec![0; 0x400].into_boxed_slice(),
             framebuffer: vec![0; WIDTH * HEIGHT].into_boxed_slice(),
             dispcnt: 0x80, // 起動直後は forced blank
@@ -100,6 +103,43 @@ impl Ppu {
             line_cycles: 0,
             in_hblank: false,
         }
+    }
+
+    /// パレット RAM へ半語 (16bit) を書き込み、ミラーキャッシュを同期する。
+    #[inline(always)]
+    pub fn write_palette16(&mut self, off: usize, val: u16) {
+        let a = off & 0x3FE;
+        let b = val.to_le_bytes();
+        self.palette[a] = b[0];
+        self.palette[a + 1] = b[1];
+        self.pal_u16[a >> 1] = val & 0x7FFF;
+    }
+
+    /// パレット RAM へワード (32bit) を書き込み、ミラーキャッシュを同期する。
+    #[inline(always)]
+    pub fn write_palette32(&mut self, off: usize, val: u32) {
+        let a = off & 0x3FC;
+        let b = val.to_le_bytes();
+        self.palette[a] = b[0];
+        self.palette[a + 1] = b[1];
+        self.palette[a + 2] = b[2];
+        self.palette[a + 3] = b[3];
+        let idx = a >> 1;
+        self.pal_u16[idx] = (val as u16) & 0x7FFF;
+        self.pal_u16[idx + 1] = ((val >> 16) as u16) & 0x7FFF;
+    }
+
+    /// `self.palette` 生バイト列から `pal_u16` キャッシュ全体を再構築する（DMA や直接書込後用）。
+    pub fn sync_palette_cache(&mut self) {
+        for (dst, chunk) in self.pal_u16.iter_mut().zip(self.palette.chunks_exact(2)) {
+            *dst = u16::from_le_bytes([chunk[0], chunk[1]]) & 0x7FFF;
+        }
+    }
+
+    /// パレット RAM とミラーキャッシュを 0 クリアする（HLE RegisterRamReset 用）。
+    pub fn clear_palette(&mut self) {
+        self.palette.fill(0);
+        self.pal_u16.fill(0);
     }
 
     /// ビットマップモード（3-5）か。VRAM の OBJ 領域境界判定に使う
@@ -240,18 +280,17 @@ impl Ppu {
         }
     }
 
+    #[inline(always)]
     fn pal_color(&self, idx: usize) -> u16 {
-        (self.palette[idx * 2] as u16 | (self.palette[idx * 2 + 1] as u16) << 8) & 0x7FFF
+        self.pal_u16[idx]
     }
 
     fn render_scanline(&mut self) {
         let ly = self.vcount as usize;
-        let mut out = [0u16; WIDTH];
 
         if self.dispcnt & 0x80 != 0 {
             // forced blank は白
-            out.fill(0x7FFF);
-            self.framebuffer[ly * WIDTH..][..WIDTH].copy_from_slice(&out);
+            self.framebuffer[ly * WIDTH..][..WIDTH].fill(0x7FFF);
             return;
         }
 
@@ -307,11 +346,21 @@ impl Ppu {
             2 => &[2, 3],
             _ => &[2],
         };
-        let windows_active = self.dispcnt & 0xE000 != 0;
+        let dispcnt = self.dispcnt;
+        let windows_active = dispcnt & 0xE000 != 0;
+        let bgcnt = self.bgcnt;
+        let bldcnt = self.bldcnt;
+        let bld_mode = (bldcnt >> 6) & 3;
+        let eva = (self.bldalpha & 0x1F).min(16) as u32;
+        let evb = (self.bldalpha >> 8 & 0x1F).min(16) as u32;
+        let bldy = self.bldy as u32;
+        let (win0h, win1h, win0v, win1v, winin, winout) =
+            (self.win0h, self.win1h, self.win0v, self.win1v, self.winin, self.winout);
 
+        let fb_row = &mut self.framebuffer[ly * WIDTH..][..WIDTH];
         for x in 0..WIDTH {
             let (enable, blend_ok) = if windows_active {
-                self.window_ctl(x, ly, obj_win[x])
+                window_ctl_raw(dispcnt, win0h, win1h, win0v, win1v, winin, winout, x, ly, obj_win[x])
             } else {
                 (0x3F, true)
             };
@@ -329,7 +378,7 @@ impl Ppu {
                 }
                 for &n in bg_avail {
                     if enable & (1 << n) != 0
-                        && self.bgcnt[n] & 3 == prio as u16
+                        && bgcnt[n] & 3 == prio as u16
                         && bg[n][x] != TRANSPARENT
                     {
                         layers[found] = (bg[n][x], n);
@@ -343,10 +392,8 @@ impl Ppu {
 
             let (top_color, top_layer) = layers[0];
             let (bot_color, bot_layer) = layers[1];
-            let top_sel = self.bldcnt & (1 << top_layer) != 0;
-            let bot_sel = self.bldcnt & (0x100 << bot_layer) != 0;
-            let eva = (self.bldalpha & 0x1F).min(16) as u32;
-            let evb = (self.bldalpha >> 8 & 0x1F).min(16) as u32;
+            let top_sel = bldcnt & (1 << top_layer) != 0;
+            let bot_sel = bldcnt & (0x100 << bot_layer) != 0;
 
             let mut color = top_color;
             if blend_ok {
@@ -354,32 +401,16 @@ impl Ppu {
                     // 半透明 OBJ は BLDCNT のモードに関係なく αブレンド
                     color = alpha_blend(top_color, bot_color, eva, evb);
                 } else if top_sel {
-                    match self.bldcnt >> 6 & 3 {
+                    match bld_mode {
                         1 if bot_sel => color = alpha_blend(top_color, bot_color, eva, evb),
-                        2 => color = fade(top_color, self.bldy as u32, true),
-                        3 => color = fade(top_color, self.bldy as u32, false),
+                        2 => color = fade(top_color, bldy, true),
+                        3 => color = fade(top_color, bldy, false),
                         _ => {}
                     }
                 }
             }
-            out[x] = color;
+            fb_row[x] = color;
         }
-
-        self.framebuffer[ly * WIDTH..][..WIDTH].copy_from_slice(&out);
-    }
-
-    /// ウィンドウ判定。返り値: (レイヤー有効ビット bit0-4, 色特殊効果の可否)
-    fn window_ctl(&self, x: usize, y: usize, obj_win: bool) -> (u16, bool) {
-        let ctl = if self.dispcnt & 0x2000 != 0 && in_window(self.win0h, self.win0v, x, y) {
-            self.winin & 0x3F
-        } else if self.dispcnt & 0x4000 != 0 && in_window(self.win1h, self.win1v, x, y) {
-            self.winin >> 8
-        } else if self.dispcnt & 0x8000 != 0 && obj_win {
-            self.winout >> 8
-        } else {
-            self.winout & 0x3F
-        };
-        (ctl & 0x1F, ctl & 0x20 != 0)
     }
 
     fn render_text_bg(&self, n: usize, ly: usize, buf: &mut [u16; WIDTH]) {
@@ -614,6 +645,33 @@ const OBJ_SIZES: [[(i32, i32); 4]; 3] = [
     [(16, 8), (32, 8), (32, 16), (64, 32)],   // 横長
     [(8, 16), (8, 32), (16, 32), (32, 64)],   // 縦長
 ];
+
+/// ウィンドウ判定。返り値: (レイヤー有効ビット bit0-4, 色特殊効果の可否)
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn window_ctl_raw(
+    dispcnt: u16,
+    win0h: u16,
+    win1h: u16,
+    win0v: u16,
+    win1v: u16,
+    winin: u16,
+    winout: u16,
+    x: usize,
+    y: usize,
+    obj_win: bool,
+) -> (u16, bool) {
+    let ctl = if dispcnt & 0x2000 != 0 && in_window(win0h, win0v, x, y) {
+        winin & 0x3F
+    } else if dispcnt & 0x4000 != 0 && in_window(win1h, win1v, x, y) {
+        winin >> 8
+    } else if dispcnt & 0x8000 != 0 && obj_win {
+        winout >> 8
+    } else {
+        winout & 0x3F
+    };
+    (ctl & 0x1F, ctl & 0x20 != 0)
+}
 
 /// WINxH/WINxV の範囲判定。x1 > x2 のときは画面端をまたぐ
 fn in_window(h: u16, v: u16, x: usize, y: usize) -> bool {
