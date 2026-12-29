@@ -592,7 +592,8 @@ impl Channel3 {
 
     fn trigger(&mut self) {
         self.enabled = self.dac_enabled();
-        self.freq_timer = self.period;
+        // 実機ではトリガーから最初のサンプルを読むまでに 6 T-cycle 余分にかかる
+        self.freq_timer = self.period + 3;
         self.wave_pos = 0;
         self.update_out();
     }
