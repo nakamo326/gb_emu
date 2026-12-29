@@ -7,7 +7,7 @@ mod cartridge;
 mod display;
 mod input;
 #[cfg(not(feature = "real-cart"))]
-mod sdcard;
+mod flash_cart;
 
 use teensy4_bsp as bsp;
 use teensy4_panic as _;
@@ -219,7 +219,7 @@ fn main() -> ! {
 
     // ------- カートリッジ -------
     #[cfg(not(feature = "real-cart"))]
-    let cart = sdcard::FlashCart::new(ROM);
+    let cart = flash_cart::new(ROM);
 
     // p33 (A15) は SaiAudio::new() が SAI2_MCLK として IOMUXC を設定済み (MCLK_DIR=0 のため無出力)。
     // ここで GPIO 出力に切り替え直してアドレス線として使う (オーディオより後に初期化する理由)。
