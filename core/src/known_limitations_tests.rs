@@ -11,7 +11,7 @@
 //! | OAM DMA は内容を一度にコピーし、転送中も OAM 以外を正しく読める | gambatte `oamdma`、strikethrough |
 //! | CGB パレット RAM をモード 3 中も読み書きできる | gambatte `cgbpal_m3` |
 //!
-//! 未定義命令が NOP になること（gambatte `undef_ops`）は `cpu.rs`、MBC3 の時計がないことは `cartridge.rs`、
+//! 未定義命令が NOP になること（gambatte `undef_ops`）は `cpu.rs`、
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。次のものにはテストがない。
 //!
 //! | 制限 | 不合格になる主な ROM |

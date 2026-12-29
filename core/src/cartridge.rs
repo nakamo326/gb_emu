@@ -4,6 +4,7 @@
 //! 実カートリッジは本物の MBC が動くので使わない。
 
 use crate::platform::CartridgeBus;
+use crate::rtc::Rtc;
 
 const ROM_BANK: usize = 0x4000;
 const RAM_BANK: usize = 0x2000;
@@ -11,7 +12,6 @@ const RAM_BANK: usize = 0x2000;
 /// MBC の種類と、読み出し位置の計算に必要なレジスタ。
 ///
 /// 対応していないもの:
-/// - MBC3 の RTC（レジスタは常に 0 と読める）
 /// - HuC1 の赤外線（常に受光なしと読める）
 /// - HuC3・MBC6・MBC7・TAMA5・ポケットカメラ（MBC なしとして扱う）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,14 +210,17 @@ pub struct Cartridge<Rom, Ram> {
     /// 選択中のバンクの先頭。毎命令の読み出しを軽くするため、レジスタを書いたときに計算しておく。
     rom_offsets: [usize; 2],
     ram_offset: usize,
+    /// MBC3 の時計。付いていないカートでは `None`
+    rtc: Option<Rtc>,
 }
 
 impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
     pub fn new(rom: Rom, ram: Ram) -> Self {
         let mbc = Mbc::from_header(rom.as_ref());
         // MBC なしと HuC1 には RAM を無効にする機能がない
+        let rtc = matches!(header_byte(rom.as_ref(), 0x147), 0x0F | 0x10).then(Rtc::new);
         let ram_enabled = matches!(mbc, Mbc::None | Mbc::Huc1 { .. });
-        let mut cart = Self { rom, ram, mbc, ram_enabled, rom_offsets: [0; 2], ram_offset: 0 };
+        let mut cart = Self { rom, ram, mbc, ram_enabled, rom_offsets: [0; 2], ram_offset: 0, rtc };
         cart.update_offsets();
         cart
     }
@@ -267,7 +270,11 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
                     *rom_bank = (val & mask).max(1);
                 }
                 0x4000..=0x5FFF => *ram_bank = val & 0x0F,
-                _ => {}
+                _ => {
+                    if let Some(rtc) = &mut self.rtc {
+                        rtc.write_latch(val);
+                    }
+                }
             },
             (Mbc::Mbc5 { rom_bank, ram_bank, .. }, _) => match addr {
                 // ほかの MBC と違い、8bit すべてを比較する
@@ -294,21 +301,36 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
     }
 
     fn read_ram(&self, addr: u16) -> u8 {
-        if let Mbc::Huc1 { ir: true, .. } = self.mbc {
-            return 0xC0; // 受光なし
+        match self.mbc {
+            Mbc::Mbc3 { ram_bank: bank @ 0x08.., .. } => {
+                return match &self.rtc {
+                    Some(rtc) if self.ram_enabled && bank <= 0x0C => rtc.read(bank - 0x08),
+                    _ => 0xFF,
+                };
+            }
+            Mbc::Huc1 { ir: true, .. } => return 0xC0, // 受光なし
+            _ => {}
         }
         let Some(index) = self.ram_index(addr) else { return 0xFF };
         match self.mbc {
-            Mbc::Mbc3 { ram_bank: 0x08..=0x0C, .. } => 0x00,
-            Mbc::Mbc3 { ram_bank: 0x0D.., .. } => 0xFF,
             Mbc::Mbc2 { .. } => self.ram.as_ref()[index] | 0xF0,
             _ => self.ram.as_ref()[index],
         }
     }
 
     fn write_ram(&mut self, addr: u16, val: u8) {
-        if let Mbc::Mbc3 { ram_bank: 0x08.., .. } | Mbc::Huc1 { ir: true, .. } = self.mbc {
-            return;
+        match self.mbc {
+            Mbc::Mbc3 { ram_bank: bank @ 0x08.., .. } => {
+                if let Some(rtc) = &mut self.rtc
+                    && self.ram_enabled
+                    && bank <= 0x0C
+                {
+                    rtc.write(bank - 0x08, val);
+                }
+                return;
+            }
+            Mbc::Huc1 { ir: true, .. } => return,
+            _ => {}
         }
         if let Some(index) = self.ram_index(addr) {
             self.ram.as_mut()[index] = val;
@@ -330,6 +352,13 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> CartridgeBus for Cartridg
     fn read_rom(&self, addr: u16) -> u8 {
         let offset = self.rom_offsets[(addr >> 14) as usize & 1];
         self.rom.as_ref().get(offset + (addr as usize & (ROM_BANK - 1))).copied().unwrap_or(0xFF)
+    }
+
+    #[inline(always)]
+    fn advance_clock(&mut self, m_cycles: u32) {
+        if let Some(rtc) = &mut self.rtc {
+            rtc.advance(m_cycles);
+        }
     }
 
     fn write(&mut self, addr: u16, val: u8) {
@@ -460,13 +489,20 @@ mod tests {
 
     #[test]
     fn mbc3_rtc_registers_do_not_touch_ram() {
-        let mut c = cart(0x10, 4, 0x03);
-        c.write(0x0000, 0x0A);
-        c.write(0x4000, 0x08);
-        c.write(0xA000, 0x99);
-        assert_eq!(c.read(0xA000), 0x00);
-        c.write(0x4000, 0x00);
-        assert_eq!(c.read(0xA000), 0x00);
+        for (kind, visible) in [(0x10, 0x09), (0x13, 0xFF)] {
+            let mut c = cart(kind, 4, 0x03);
+            c.write(0x0000, 0x0A);
+            c.write(0x4000, 0x08);
+            c.write(0xA000, 0x09);
+            c.write(0x6000, 0);
+            c.write(0x6000, 1);
+            assert_eq!(c.read(0xA000), visible);
+            c.write(0x0000, 0x00);
+            assert_eq!(c.read(0xA000), 0xFF, "無効な間は読めない");
+            c.write(0x0000, 0x0A);
+            c.write(0x4000, 0x00);
+            assert_eq!(c.read(0xA000), 0x00);
+        }
     }
 
     fn put_logo(rom: &mut [u8], bank: usize) {

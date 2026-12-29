@@ -162,6 +162,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         }
 
         *pending_apu += av_cycles;
+        self.mmu.cart.advance_clock(av_cycles);
 
         let mut frame_ready = false;
         let mut quit = false;
@@ -249,6 +250,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             self.av_phase = !self.av_phase;
             if !(self.mmu.double_speed() && self.av_phase) {
                 *pending_apu += 1;
+                self.mmu.cart.advance_clock(1);
 
                 self.mmu.ppu.hblank_trigger = false;
                 if self.mmu.ppu.emulate_cycle() {
@@ -446,6 +448,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             result.double_speed = true;
             return result;
         }
+
+        self.mmu.cart.advance_clock(1);
 
         // APU サンプル生成
         if let Some((l, r)) = self.mmu.apu.emulate_cycle() {
