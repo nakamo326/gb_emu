@@ -4,7 +4,7 @@
 //!
 //! 測れるのは命令数だけで、デュアルイシュー・分岐予測ミス・TCM/実カートの待ちは含まない。
 //! ホスト (x86) のベンチと違い Teensy と同じ thumbv7em コードを数えるので、変更前後の相対比較に使う。
-//! フレームごとの映像・音声ハッシュも出力し、最適化前後で出力が不変なことを確認できる。
+//! 命令数が `MAX_INSNS_PER_FRAME` を超えるか、映像・音声のハッシュが変わると失敗で終わる。
 #![no_std]
 #![no_main]
 
@@ -99,6 +99,12 @@ fn ticks() -> u64 {
     wraps * (SYST_RELOAD as u64 + 1) + (SYST_RELOAD - SYST::get_current()) as u64
 }
 
+/// 実測 836,422 に約 3% の余裕。コンパイラの更新による揺れを除き、超えたら高速パスの性能低下を疑う。
+/// 速くしたときは、元に戻ったことに気づけるよう下げる。
+const MAX_INSNS_PER_FRAME: u64 = 860_000;
+const VIDEO_HASH: u32 = 0x8913_b90a;
+const AUDIO_HASH_EXPECTED: u32 = 0x6cc5_b488;
+
 const WARMUP_FRAMES: usize = 60;
 const MEASURE_FRAMES: usize = 120;
 const HASH_FRAMES: usize = 64;
@@ -131,16 +137,26 @@ fn main() -> ! {
     for _ in 0..MEASURE_FRAMES {
         gb.run_frame();
     }
-    let insns = (ticks() - t0) * INSNS_PER_TICK;
-    hprintln!("insns/frame: {}", insns / MEASURE_FRAMES as u64);
+    let insns = (ticks() - t0) * INSNS_PER_TICK / MEASURE_FRAMES as u64;
+    hprintln!("insns/frame: {} (上限 {})", insns, MAX_INSNS_PER_FRAME);
 
     gb.display_mut().enabled = true;
     for _ in 0..HASH_FRAMES {
         gb.run_frame();
     }
-    hprintln!("video hash : {:08x}", gb.display_mut().hash);
-    hprintln!("audio hash : {:08x}", unsafe { addr_of_mut!(AUDIO_HASH).read() });
+    let hashes = (gb.display_mut().hash, unsafe { addr_of_mut!(AUDIO_HASH).read() });
+    hprintln!("video hash : {:08x}", hashes.0);
+    hprintln!("audio hash : {:08x}", hashes.1);
     hprintln!("cpu state  : {:?} {:?}", gb.debug_cpu(), gb.debug_regs());
-    debug::exit(debug::EXIT_SUCCESS);
+
+    let slow = insns > MAX_INSNS_PER_FRAME;
+    let changed = hashes != (VIDEO_HASH, AUDIO_HASH_EXPECTED);
+    if slow {
+        hprintln!("NG: 命令数が上限を超えた");
+    }
+    if changed {
+        hprintln!("NG: 映像か音声が変わった。意図した変更なら期待値のハッシュを更新する");
+    }
+    debug::exit(if slow || changed { debug::EXIT_FAILURE } else { debug::EXIT_SUCCESS });
     loop {}
 }
