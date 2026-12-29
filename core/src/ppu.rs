@@ -267,6 +267,10 @@ pub struct Ppu {
     pub vblank_irq: bool,
     /// STAT 割り込み要求フラグ
     pub stat_irq: bool,
+    /// STAT 割り込み線のレベル。各要因の OR で、立ち上がりだけが割り込みになる
+    stat_line: bool,
+    /// LCD を止めてから経過した行数（LCD 動作中は 0）
+    off_lines: u8,
     /// HBlank 突入フラグ（HBlank DMA のトリガーに使用）
     pub hblank_trigger: bool,
     /// DMG パレットキャッシュ (`0xFF47`/`0xFF48`/`0xFF49` 書込時にのみ更新)
@@ -314,7 +318,7 @@ impl Ppu {
         let white = [encode_color(0xFFFF); 4];
         Self {
             cgb_mode: false,
-            mode: Mode::OAMScan,
+            mode: Mode::HBlank,
             lcdc: 0,
             stat: 0,
             scy: 0,
@@ -326,7 +330,7 @@ impl Ppu {
             obp1: 0,
             wy: 0,
             wx: 0,
-            cycle: 20,
+            cycle: 114,
             vram: [[0u8; 0x2000]; 2],
             vbk: 0,
             oam: [0; 0xA0],
@@ -335,6 +339,8 @@ impl Ppu {
             window_line_counter: 0,
             vblank_irq: false,
             stat_irq: false,
+            stat_line: false,
+            off_lines: 0,
             hblank_trigger: false,
             dmg_bgp_cache: dmg0,
             dmg_obp0_cache: obp0,
@@ -364,8 +370,8 @@ impl Ppu {
         let white = [encode_color(0xFFFF); 4];
         unsafe {
             core::ptr::write_bytes(dst, 0, 1);
-            core::ptr::addr_of_mut!((*dst).mode).write(Mode::OAMScan);
-            core::ptr::addr_of_mut!((*dst).cycle).write(20);
+            core::ptr::addr_of_mut!((*dst).mode).write(Mode::HBlank);
+            core::ptr::addr_of_mut!((*dst).cycle).write(114);
             core::ptr::addr_of_mut!((*dst).sprite_buffer).write(heapless::Vec::new());
             core::ptr::addr_of_mut!((*dst).dmg_bgp_cache).write(dmg0);
             core::ptr::addr_of_mut!((*dst).dmg_obp0_cache).write(obp0);
@@ -485,12 +491,23 @@ impl Ppu {
                     }
                 }
             }
-            0xFF40 => self.lcdc = val,
-            0xFF41 => self.stat = (self.stat & LYC_EQ_LY) | (val & 0xF8),
+            0xFF40 => self.write_lcdc(val),
+            0xFF41 => {
+                self.stat_irq |= self.stat_write_raises_irq(val);
+                self.stat = (self.stat & LYC_EQ_LY) | (val & 0x78);
+                self.stat_line = self.stat_level(self.stat, self.lyc);
+            }
             0xFF42 => self.scy = val,
             0xFF43 => self.scx = val,
             0xFF44 => {}
-            0xFF45 => self.lyc = val,
+            0xFF45 => {
+                self.stat_irq |= self.lyc_write_raises_irq(val);
+                self.lyc = val;
+                if self.lcdc & PPU_ENABLE != 0 {
+                    self.compare_lyc();
+                    self.stat_line = self.stat_level(self.stat, self.lyc);
+                }
+            }
             0xFF47 => {
                 self.bgp = val;
                 self.update_dmg_bgp();
@@ -765,7 +782,29 @@ impl Ppu {
         }
     }
 
-    fn check_lyc_eq_ly(&mut self) {
+    fn write_lcdc(&mut self, val: u8) {
+        let toggled = (self.lcdc ^ val) & PPU_ENABLE != 0;
+        self.lcdc = val;
+        if !toggled {
+            return;
+        }
+        self.ly = 0;
+        self.window_line_counter = 0;
+        self.off_lines = 0;
+        if val & PPU_ENABLE == 0 {
+            // LCD OFF 中は LY=0・モード 0 で止まり、VRAM / OAM はいつでも触れる。
+            // LY=LYC フラグは直前の値が残る
+            self.mode = Mode::HBlank;
+            self.cycle = 114;
+            self.stat_line = false;
+        } else {
+            self.mode = Mode::OAMScan;
+            self.cycle = 20;
+            self.update_stat_line(0);
+        }
+    }
+
+    fn compare_lyc(&mut self) {
         if self.ly == self.lyc {
             self.stat |= LYC_EQ_LY;
         } else {
@@ -773,27 +812,61 @@ impl Ppu {
         }
     }
 
-    /// 次の PPU モード遷移（描画/HBlank/VBlank 境界）までの通常 M-cycle 数。LCD 無効時は `u32::MAX`。
+    /// STAT 割り込み線のレベル。
+    /// モード 2 の要因は行頭の一瞬だけ立つパルスなので含めない（[`Self::update_stat_line`] で扱う）。
+    fn stat_level(&self, stat: u8, lyc: u8) -> bool {
+        if self.lcdc & PPU_ENABLE == 0 {
+            return false;
+        }
+        let mode_int = match self.mode {
+            Mode::HBlank => HBLANK_INT,
+            Mode::VBlank => VBLANK_INT,
+            Mode::OAMScan | Mode::Drawing => 0,
+        };
+        stat & mode_int != 0 || (stat & LYC_EQ_LY_INT != 0 && self.ly == lyc)
+    }
+
+    /// モードか LY が変わった後に呼び、割り込み線の立ち上がりを検出する。`pulse` は一瞬だけ立つ要因。
+    fn update_stat_line(&mut self, pulse: u8) {
+        self.compare_lyc();
+        let level = self.stat_level(self.stat, self.lyc);
+        if !self.stat_line && (level || self.stat & pulse != 0) {
+            self.stat_irq = true;
+        }
+        self.stat_line = level;
+    }
+
+    /// STAT へ `val` を書くと割り込み線が立ち上がるか。
+    /// DMG には、書き込みの瞬間だけ全要因が有効になるハードウェアの不具合がある。
+    pub fn stat_write_raises_irq(&self, val: u8) -> bool {
+        let enables = if self.cgb_mode { val } else { 0xFF };
+        !self.stat_line && self.stat_level(enables, self.lyc)
+    }
+
+    /// LYC へ `val` を書くと割り込み線が立ち上がるか。
+    pub fn lyc_write_raises_irq(&self, val: u8) -> bool {
+        !self.stat_line && self.stat_level(self.stat, val)
+    }
+
+    /// 次の PPU モード遷移（描画/HBlank/VBlank 境界）までの通常 M-cycle 数。
     #[inline(always)]
     pub fn cycles_to_next_event(&self) -> u32 {
-        if self.lcdc & PPU_ENABLE == 0 {
-            u32::MAX
-        } else {
-            self.cycle as u32
-        }
+        self.cycle as u32
     }
 
-    /// 次のモード遷移がフレーム完成 (VSync: VBlank 最終ライン ly=153→0) か。
+    /// 次のモード遷移を命令の途中でまたいではいけないか。
+    /// フレーム完成の直前と、1 M-cycle で終わる LY=153 の前後が該当する。
     #[inline(always)]
-    pub fn is_vsync_next(&self) -> bool {
-        self.mode == Mode::VBlank && self.ly == 153
+    pub fn next_event_is_exact(&self) -> bool {
+        self.mode == Mode::VBlank && (self.ly == 0 || self.ly >= 152) || self.off_lines == 153
     }
 
-    /// `n` 通常 M-cycle 進める（最大 1 回のモード遷移まで超過可: 次モードの cycle >= 20 のため安全）。
+    /// `n` 通常 M-cycle 進める（最大 1 回のモード遷移まで超過可: 次モードの cycle >= 20 のため安全。
+    /// 例外は [`Self::next_event_is_exact`]）。
     /// フレーム完成 (VSync) で true を返す。
     #[inline(always)]
     pub fn advance(&mut self, n: u32) -> bool {
-        if n == 0 || self.lcdc & PPU_ENABLE == 0 {
+        if n == 0 {
             return false;
         }
         let c = self.cycle as u32;
@@ -811,10 +884,6 @@ impl Ppu {
 
     #[inline(always)]
     pub fn emulate_cycle(&mut self) -> bool {
-        if self.lcdc & PPU_ENABLE == 0 {
-            return false;
-        }
-
         self.cycle -= 1;
         if self.cycle > 0 {
             return false;
@@ -824,53 +893,48 @@ impl Ppu {
     }
 
     /// モード遷移・描画・割り込み要求の本体。
-    /// 20〜114 M-cycle に 1 回しか呼ばれないため `#[inline(never)]` で 1 箇所に集約し、
+    /// 1〜114 M-cycle に 1 回しか呼ばれないため `#[inline(never)]` で 1 箇所に集約し、
     /// `GameBoy::run_frame` 内のコード重複と I-cache / ITCM 圧迫を防ぐ。
     #[inline(never)]
     fn step_mode(&mut self) -> bool {
+        if self.lcdc & PPU_ENABLE == 0 {
+            return self.step_off_line();
+        }
         let mut is_vsync = false;
+        let mut pulse = 0;
 
         match self.mode {
             Mode::HBlank => {
                 self.ly += 1;
+                // VBlank の先頭でもモード 2 の要因が一瞬だけ立つ
+                pulse = OAM_SCAN_INT;
                 if self.ly < 144 {
                     self.mode = Mode::OAMScan;
                     self.cycle = 20;
-                    if self.stat & OAM_SCAN_INT != 0 {
-                        self.stat_irq = true;
-                    }
                 } else {
                     self.mode = Mode::VBlank;
                     self.cycle = 114;
                     self.window_line_counter = 0;
                     self.vblank_irq = true;
-                    if self.stat & VBLANK_INT != 0 {
-                        self.stat_irq = true;
-                    }
-                }
-                self.check_lyc_eq_ly();
-                if self.ly == self.lyc && self.stat & LYC_EQ_LY_INT != 0 {
-                    self.stat_irq = true;
                 }
             }
-            Mode::VBlank => {
-                self.ly += 1;
-                if self.ly > 153 {
-                    self.ly = 0;
+            // LY は 153 行目の最初の 1 M-cycle だけ 153 になり、残りは VBlank のまま 0 を返す
+            Mode::VBlank => match self.ly {
+                0 => {
                     self.mode = Mode::OAMScan;
                     self.cycle = 20;
+                    pulse = OAM_SCAN_INT;
                     is_vsync = true;
-                    if self.stat & OAM_SCAN_INT != 0 {
-                        self.stat_irq = true;
-                    }
-                } else {
-                    self.cycle = 114;
                 }
-                self.check_lyc_eq_ly();
-                if self.ly == self.lyc && self.stat & LYC_EQ_LY_INT != 0 {
-                    self.stat_irq = true;
+                153 => {
+                    self.ly = 0;
+                    self.cycle = 113;
                 }
-            }
+                _ => {
+                    self.ly += 1;
+                    self.cycle = if self.ly == 153 { 1 } else { 114 };
+                }
+            },
             Mode::OAMScan => {
                 self.collect_sprites();
                 self.mode = Mode::Drawing;
@@ -881,13 +945,25 @@ impl Ppu {
                 self.mode = Mode::HBlank;
                 self.cycle = 51;
                 self.hblank_trigger = true;
-                if self.stat & HBLANK_INT != 0 {
-                    self.stat_irq = true;
-                }
             }
         }
+        self.update_stat_line(pulse);
 
         is_vsync
+    }
+
+    /// LCD OFF 中の 1 行分。実機は何も出力しないが、1 フレームの時間ごとに白画面を完成させることで、
+    /// 表示を消しつつ、呼び出し側が入力のポーリングとフレーム単位の同期を続けられるようにする。
+    #[cold]
+    fn step_off_line(&mut self) -> bool {
+        self.cycle = 114;
+        self.off_lines += 1;
+        if self.off_lines < 154 {
+            return false;
+        }
+        self.off_lines = 0;
+        self.buffer.fill(if self.cgb_mode { encode_color(0x7FFF) } else { DMG_PALETTE[0] });
+        true
     }
 
     pub fn pixel_buffer(&self) -> &[u16] {
@@ -1405,9 +1481,9 @@ mod tests {
         for &sprite_height in &[8u8, 16u8] {
             // 単体スプライト全 y=0..=255 について oam_lines と厳密可視判定を全ライン照合
             let mut ppu = Ppu::new();
-            ppu.mode = Mode::HBlank;
             let lcdc = PPU_ENABLE | SPRITE_ENABLE | if sprite_height == 16 { SPRITE_SIZE } else { 0 };
             ppu.write(0xFF40, lcdc);
+            ppu.mode = Mode::HBlank;
             for y in 0u8..=255 {
                 ppu.write(0xFE00, y);
                 ppu.write(0xFE01, 16);
@@ -1429,8 +1505,8 @@ mod tests {
 
         // 複数スプライト（上端・32 行境界またぎ・下端）＋高さ切替＋OAM DMA 更新の検証
         let mut ppu = Ppu::new();
-        ppu.mode = Mode::HBlank;
         ppu.write(0xFF40, PPU_ENABLE | SPRITE_ENABLE); // 8x8
+        ppu.mode = Mode::HBlank;
         let mut dma_src = [0u8; 0xA0];
         dma_src[0..4].copy_from_slice(&[16, 20, 1, 0]);  // ly 0..8
         dma_src[4..8].copy_from_slice(&[44, 30, 2, 0]);  // ly 28..36 
@@ -1451,6 +1527,107 @@ mod tests {
             ppu.collect_sprites();
             let exp_visible = (ly < 16) || (28..44).contains(&ly) || (140..144).contains(&ly);
             assert_eq!(!ppu.sprite_buffer.is_empty(), exp_visible, "8x16 ly={ly}");
+        }
+    }
+
+    /// LCD を有効にした直後（0 行目の先頭）の PPU。
+    fn lcd_on() -> Ppu {
+        let mut ppu = Ppu::new();
+        ppu.write(0xFF40, PPU_ENABLE);
+        ppu
+    }
+
+    /// `n` M-cycle 進め、その間に STAT 割り込みが要求された回数を返す。
+    fn count_stat_irqs(ppu: &mut Ppu, n: u32) -> u32 {
+        let mut count = 0;
+        for _ in 0..n {
+            ppu.emulate_cycle();
+            count += core::mem::take(&mut ppu.stat_irq) as u32;
+        }
+        count
+    }
+
+    #[test]
+    fn lcd_off_stops_at_line_0_and_unlocks_memory() {
+        let mut ppu = lcd_on();
+        count_stat_irqs(&mut ppu, 114 * 5 + 30);
+        assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (5, 3));
+        ppu.write(0xFF40, 0);
+        assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 0));
+        ppu.write(0x8000, 0x12);
+        ppu.write(0xFE00, 0x34);
+        assert_eq!((ppu.read(0x8000), ppu.read(0xFE00)), (0x12, 0x34));
+        // 再開すると必ず 0 行目から始まる
+        count_stat_irqs(&mut ppu, 1000);
+        ppu.write(0xFF40, PPU_ENABLE);
+        count_stat_irqs(&mut ppu, 113);
+        assert_eq!(ppu.read(0xFF44), 0);
+        count_stat_irqs(&mut ppu, 1);
+        assert_eq!(ppu.read(0xFF44), 1);
+    }
+
+    #[test]
+    fn lcd_off_still_completes_white_frames() {
+        let mut ppu = lcd_on();
+        ppu.write(0xFF40, 0);
+        ppu.buffer.fill(0);
+        for _ in 0..2 {
+            for _ in 0..114 * 154 - 1 {
+                assert!(!ppu.emulate_cycle());
+            }
+            assert!(ppu.emulate_cycle());
+        }
+        assert!(ppu.pixel_buffer().iter().all(|&p| p == DMG_PALETTE[0]));
+    }
+
+    #[test]
+    fn ly_reads_153_for_one_cycle_then_0() {
+        let mut ppu = lcd_on();
+        count_stat_irqs(&mut ppu, 114 * 153);
+        assert_eq!(ppu.read(0xFF44), 153);
+        count_stat_irqs(&mut ppu, 1);
+        assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 1));
+        count_stat_irqs(&mut ppu, 113);
+        assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 2));
+    }
+
+    #[test]
+    fn lyc_write_updates_flag_and_irq_immediately() {
+        let mut ppu = lcd_on();
+        ppu.cgb_mode = true;
+        ppu.write(0xFF45, 7);
+        ppu.write(0xFF41, LYC_EQ_LY_INT);
+        assert!(!ppu.stat_irq);
+        ppu.write(0xFF45, 0);
+        assert!(core::mem::take(&mut ppu.stat_irq));
+        assert_ne!(ppu.read(0xFF41) & LYC_EQ_LY, 0);
+        // 線が立ったままの再書き込みでは割り込まない
+        ppu.write(0xFF45, 0);
+        assert!(!ppu.stat_irq);
+    }
+
+    #[test]
+    fn stat_irq_fires_only_on_rising_edge() {
+        let mut ppu = lcd_on();
+        ppu.cgb_mode = true;
+        // HBlank から OAM スキャンへ線が立ったままつながるので、1 行に 1 回だけ割り込む
+        ppu.write(0xFF41, HBLANK_INT | OAM_SCAN_INT);
+        assert_eq!(count_stat_irqs(&mut ppu, 114 * 10), 10);
+        // OAM スキャンだけなら毎行 1 回。144 行目（VBlank の先頭）でも要求される
+        let mut ppu = lcd_on();
+        ppu.cgb_mode = true;
+        ppu.write(0xFF41, OAM_SCAN_INT);
+        assert_eq!(count_stat_irqs(&mut ppu, 114 * 154), 145);
+    }
+
+    #[test]
+    fn dmg_stat_write_raises_spurious_irq() {
+        for (cgb, expected) in [(false, true), (true, false)] {
+            let mut ppu = lcd_on();
+            ppu.cgb_mode = cgb;
+            count_stat_irqs(&mut ppu, 70); // HBlank
+            ppu.write(0xFF41, 0);
+            assert_eq!(ppu.stat_irq, expected);
         }
     }
 }

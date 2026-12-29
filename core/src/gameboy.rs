@@ -290,9 +290,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     fn cycles_to_next_event(&self, ds: bool) -> u32 {
         let to_timer = self.mmu.timer.cycles_to_irq();
         let ppu_av = self.mmu.ppu.cycles_to_next_event();
-        let to_ppu = if ppu_av == u32::MAX {
-            u32::MAX
-        } else if ds {
+        let to_ppu = if ds {
             if self.av_phase {
                 ppu_av * 2 - 1
             } else {
@@ -351,7 +349,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             if self.cpu.can_run_fast(pending) {
                 let budget = self.cycles_to_next_event(ds).min(1024);
                 if budget > 0 {
-                    let allow_overshoot = !self.mmu.ppu.is_vsync_next()
+                    let allow_overshoot = !self.mmu.ppu.next_event_is_exact()
                         && !self.mmu.has_pending_hblank_dma()
                         && self.mmu.timer.tma != 0xFF;
                     let spent = self.cpu.run_fast(&mut self.mmu, budget, allow_overshoot);

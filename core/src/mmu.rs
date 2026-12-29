@@ -95,13 +95,12 @@ static IO_READ_STABLE: [u32; 8] = io_set(&[
 ]);
 
 /// 書き込んでも次の Timer / PPU イベントの時刻・割り込み要求が変わらない I/O レジスタ。
-/// - LCDC (0x40) と OAM DMA (0x46) は値次第なので [`Mmu::write_stable_slow`] で個別判定する。
+/// - LCDC (0x40)・STAT (0x41)・LYC (0x45)・OAM DMA (0x46) は値次第なので [`Mmu::write_stable_slow`] で個別判定する。
 /// - HDMA5 (0x55) は HBlank DMA の開始で `run_fast` の境界またぎ可否が変わるため含めない。
 /// - IF / IE は書き込み直後に割り込みが成立しうるため含めない。
 static IO_WRITE_STABLE: [u32; 8] = io_set(&[
     (0x00, 0x01), // P1 / SB
-    (0x41, 0x43), // STAT / SCY / SCX
-    (0x45, 0x45), // LYC
+    (0x42, 0x43), // SCY / SCX
     (0x47, 0x4B), // DMG パレット / WY / WX
     (0x4D, 0x4D), // KEY1（速度が変わるのは STOP 実行時）
     (0x4F, 0x4F), // VBK
@@ -430,6 +429,8 @@ impl<C: CartridgeBus> Mmu<C> {
             let stable = match addr {
                 // LCDC は LCD の ON/OFF が変わらない限り、次の描画で参照されるだけ
                 0xFF40 => (self.ppu.lcdc() ^ val) & 0x80 == 0,
+                0xFF41 => !self.ppu.stat_write_raises_irq(val),
+                0xFF45 => !self.ppu.lyc_write_raises_irq(val),
                 // I/O 域を転送元にした OAM DMA は DIV / TIMA / APU を読んでしまう
                 0xFF46 => val != 0xFF,
                 _ => io_bit(&IO_WRITE_STABLE, addr),
@@ -494,7 +495,14 @@ impl<C: CartridgeBus> Mmu<C> {
                     self.ppu.oam_dma_copy_from(&tmp);
                 }
             }
-            0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => self.ppu.write(addr, val),
+            0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => {
+                self.ppu.write(addr, val);
+                // LCDC / STAT / LYC への書き込みは、その場で STAT 割り込みを起こしうる
+                if self.ppu.stat_irq {
+                    self.ppu.stat_irq = false;
+                    self.if_ |= 0x02;
+                }
+            }
             0xFF4D => {
                 if self.cgb_mode {
                     self.key1 = (self.key1 & 0x80) | (val & 0x01);
