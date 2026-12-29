@@ -19,7 +19,7 @@
 //! | 割り込みの受付を命令の最後の 1 M-cycle まで遅らせていない | gambatte `halt` / `irq_precedence` |
 //! | APU は M-cycle 単位。Frame Sequencer は DIV と連動しない | SameSuite `apu`、blargg `dmg_sound` 09・10・12 |
 //! | DMG の OAM 破壊バグがない | blargg `oam_bug` |
-//! | CGB での DMG 互換モード、SGB、複数ゲーム入りの MBC1M がない | mooneye の `-C` / `-S` 系 |
+//! | CGB での DMG 互換モード、SGB がない | mooneye の `-C` / `-S` 系 |
 //!
 //! [game-boy-test-roms v7.0]: https://github.com/c-sp/game-boy-test-roms/releases/tag/v7.0
 

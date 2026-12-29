@@ -24,10 +24,10 @@ CI fails if they stop matching this file.
 | `blargg/cgb_sound/rom_singles` | 12 / 12 |
 | `blargg/oam_bug/rom_singles` | 2 / 8 |
 | `mooneye-test-suite/acceptance` | 61 / 66 |
-| `mooneye-test-suite/emulator-only/mbc1` | 12 / 13 |
+| `mooneye-test-suite/emulator-only/mbc1` | 13 / 13 |
 | `mooneye-test-suite/emulator-only/mbc2` | 7 / 7 |
 | `mooneye-test-suite/emulator-only/mbc5` | 8 / 8 |
-| **Total** | **131 / 146** |
+| **Total** | **132 / 146** |
 
 ## Failing ROMs
 
@@ -45,4 +45,3 @@ CI fails if they stop matching this file.
 - `mooneye-test-suite/acceptance/ppu/lcdon_timing-GS.gb`
 - `mooneye-test-suite/acceptance/ppu/lcdon_write_timing-GS.gb`
 - `mooneye-test-suite/acceptance/serial/boot_sclk_align-dmgABCmgb.gb`
-- `mooneye-test-suite/emulator-only/mbc1/multicart_rom_8Mb.gb`
