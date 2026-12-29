@@ -520,7 +520,6 @@ impl Ppu {
                 self.obp1 = val;
                 self.dmg_obp1_cache = Self::update_dmg_obp(val);
             }
-            0xFF46 => {} // DMA転送はMMU側で処理済み
             0xFF4A => self.wy = val,
             0xFF4B => self.wx = val,
             // CGB レジスタ
@@ -979,13 +978,7 @@ impl Ppu {
         &self.buffer[LINE_PAD..LINE_PAD + LCD_WIDTH * LCD_HEIGHT]
     }
 
-    /// 現在の PPU モードで OAM へ書き込み可能か（Drawing / OAMScan 中は不可）。
-    #[inline(always)]
-    pub fn can_write_oam(&self) -> bool {
-        self.mode != Mode::Drawing && self.mode != Mode::OAMScan
-    }
-
-    /// OAM DMA (0xFF46) 用に 160 バイトを一括コピーする（呼び出し側で `can_write_oam()` を確認済みであること）。
+    /// OAM DMA (0xFF46) 用に 160 バイトを一括コピーする。CPU からの書き込みと違い PPU のモードに制限されない。
     #[inline(always)]
     pub fn oam_dma_copy_from(&mut self, src: &[u8]) {
         self.oam.copy_from_slice(&src[..0xA0]);
@@ -1637,6 +1630,25 @@ mod tests {
             count_stat_irqs(&mut ppu, 70); // HBlank
             ppu.write(0xFF41, 0);
             assert_eq!(ppu.stat_irq, expected);
+        }
+    }
+
+    /// OAM DMA は描画中でも行われ、0xE000 以上の転送元は WRAM のエコーになること。
+    #[test]
+    fn oam_dma_ignores_ppu_mode_and_mirrors_high_sources() {
+        use crate::{bootrom::Bootrom, mmu::Mmu, platform::NullCartridge};
+        for (page, wram_page) in [(0xC1u8, 0xC1u16), (0xE1, 0xC1), (0xFE, 0xDE), (0xFF, 0xDF)] {
+            for cycles in [5, 30, 70] {
+                let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
+                for i in 0..0xA0u16 {
+                    mmu.write((wram_page << 8) + i, i as u8 ^ page);
+                }
+                mmu.write(0xFF40, PPU_ENABLE);
+                count_stat_irqs(&mut mmu.ppu, cycles);
+                mmu.write(0xFF46, page);
+                assert!(mmu.ppu.oam.iter().enumerate().all(|(i, &b)| b == i as u8 ^ page));
+                assert_eq!(mmu.read(0xFF46), page);
+            }
         }
     }
 }
