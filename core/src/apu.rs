@@ -171,15 +171,17 @@ impl Channel1 {
     /// M-cycle ごとに周波数タイマーを進める。出力キャッシュが変化したら true を返す。
     #[inline(always)]
     fn tick(&mut self) -> bool {
+        // 停止中は duty_pos を進めない。trigger() は duty_pos をリセットしないため、
+        // ここで進めると停止中チャンネルを丸ごと飛ばす advance() と再発音時の位相がずれる。
+        if !self.enabled {
+            return false;
+        }
         if self.freq_timer > 1 {
             self.freq_timer -= 1;
             return false;
         }
         self.freq_timer = self.period;
         self.duty_pos = (self.duty_pos + 1) & 7;
-        if !self.enabled {
-            return false;
-        }
         let new_out = if ((self.duty_mask >> self.duty_pos) & 1) != 0 {
             self.envelope.current_vol as u32
         } else {
@@ -383,15 +385,17 @@ impl Channel2 {
 
     #[inline(always)]
     fn tick(&mut self) -> bool {
+        // 停止中は duty_pos を進めない。trigger() は duty_pos をリセットしないため、
+        // ここで進めると停止中チャンネルを丸ごと飛ばす advance() と再発音時の位相がずれる。
+        if !self.enabled {
+            return false;
+        }
         if self.freq_timer > 1 {
             self.freq_timer -= 1;
             return false;
         }
         self.freq_timer = self.period;
         self.duty_pos = (self.duty_pos + 1) & 7;
-        if !self.enabled {
-            return false;
-        }
         let new_out = if ((self.duty_mask >> self.duty_pos) & 1) != 0 {
             self.envelope.current_vol as u32
         } else {
@@ -1470,6 +1474,25 @@ pub fn raw_const_to_i16<const VOL_PCT: u32>(cur: u32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 停止中のパルスチャンネルは duty_pos を進めず、再発音後も `advance()` と位相が揃う。
+    #[test]
+    fn duty_phase_is_frozen_while_pulse_channel_is_disabled() {
+        for (env, freq_lo, freq_hi) in [(0xFF12, 0xFF13, 0xFF14), (0xFF17, 0xFF18, 0xFF19)] {
+            let mut apu = Apu::new();
+            for (reg, val) in [(0xFF26, 0x80), (0xFF24, 0x77), (0xFF25, 0xFF), (freq_lo, 0x00)] {
+                apu.write(reg, val);
+            }
+            // 未トリガー (停止中) で 3 周期分進めてから発音
+            for _ in 0..3 * 2048 {
+                apu.emulate_cycle();
+            }
+            apu.write(env, 0xF0);
+            apu.write(freq_hi, 0x87);
+            assert_eq!((apu.ch1.duty_pos, apu.ch2.duty_pos), (0, 0));
+        }
+    }
+
 
     /// `raw_const_to_i16` が全有効範囲 `cur ∈ 0..=420` について `f32` パイプラインと ±1 LSB 以内で一致することを検証する。
     #[test]
