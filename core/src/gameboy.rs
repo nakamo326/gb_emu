@@ -293,6 +293,18 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         }
     }
 
+    /// HDMA による停止を、終わるか次のイベントに達するまで進める。
+    #[cold]
+    #[inline(never)]
+    fn skip_hdma_stall(&mut self, pending_apu: &mut u32) -> Option<StepResult> {
+        self.mmu.cancel_cart_prefetch();
+        let ds = self.mmu.double_speed();
+        let skip = self.cycles_to_next_event(ds).min(self.mmu.hdma_stall);
+        self.mmu.hdma_stall -= skip;
+        let (frame_ready, quit) = self.advance_timer_ppu(skip, ds, pending_apu);
+        (frame_ready || quit).then_some(StepResult { frame_ready, quit, double_speed: ds })
+    }
+
     /// 次の Timer / Serial / OAM DMA / PPU イベントまでの CPU M-cycle 数を返す。
     #[inline(always)]
     fn cycles_to_next_event(&self, ds: bool) -> u32 {
@@ -326,6 +338,15 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
 
         loop {
             let ds = self.mmu.double_speed();
+
+            // 0. HDMA が CPU を止めている間は、周辺回路だけを進める
+            if self.mmu.hdma_stall > 0 && self.cpu.is_done() {
+                if let Some(res) = self.skip_hdma_stall(&mut pending_apu) {
+                    return res;
+                }
+                continue;
+            }
+
             let pending = self.mmu.ie & self.mmu.if_ & 0x1F;
 
             // 1. HALT 中かつ割り込み未発生: 次の PPU/Timer イベントまで丸ごとスキップ
@@ -379,7 +400,10 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                             };
                         }
                         let new_pending = self.mmu.ie & self.mmu.if_ & 0x1F;
-                        if spent >= budget || (self.cpu.ime && new_pending != 0) {
+                        if spent >= budget
+                            || self.mmu.hdma_stall > 0
+                            || (self.cpu.ime && new_pending != 0)
+                        {
                             continue;
                         }
                     }
@@ -398,7 +422,12 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     pub fn step(&mut self) -> StepResult {
         let mut result = StepResult::default();
 
-        self.cpu.emulate_cycle(&mut self.mmu);
+        // HBlank DMA は命令の途中でも始まるが、CPU が止まるのは命令の境界とする
+        if self.mmu.hdma_stall > 0 && self.cpu.is_done() {
+            self.mmu.hdma_stall -= 1;
+        } else {
+            self.cpu.emulate_cycle(&mut self.mmu);
+        }
 
         // タイマー割り込み (タイマーは CPU クロック同期なので毎 step 進める。
         // ダブルスピード時は実時間比 2 倍になり実機と一致する)
@@ -680,6 +709,34 @@ mod tests {
     fn run_frame_matches_step_exactly_cgb_double_speed() {
         let rom = build_polling_rom(true);
         assert_step_and_run_frame_identical(&rom, 3, true);
+    }
+
+    /// 汎用 DMA の転送中は CPU が止まり、その間も DIV は進む。
+    #[test]
+    fn general_dma_stalls_cpu_for_8_normal_cycles_per_block() {
+        for (double_speed, blocks, expected) in [(false, 1u8, 8), (false, 128, 1024), (true, 4, 64)] {
+            let mut rom = vec![0; 0x8000];
+            rom[0x143] = 0x80;
+            let mut gb = GameBoy::new(
+                Mmu::new(Bootrom::disabled(), VecCart(rom)),
+                CaptureDisplay { frames: Vec::new() },
+                CaptureAudio { samples: Vec::new() },
+                NullInput,
+            );
+            if double_speed {
+                gb.mmu.write(0xFF4D, 1);
+                crate::mmu::MemoryBus::perform_speed_switch(&mut gb.mmu);
+            }
+            gb.mmu.write(0xFF55, blocks - 1);
+            let (pc, div) = (gb.debug_cpu().0, gb.mmu.timer.counter());
+            let mut stalled = 0;
+            while gb.debug_cpu().0 == pc {
+                gb.step();
+                stalled += 1;
+            }
+            assert_eq!(stalled - 1, expected, "最後の 1 回は次の NOP");
+            assert_eq!(gb.mmu.timer.counter() - div, expected + 1);
+        }
     }
 
     #[test]

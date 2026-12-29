@@ -136,6 +136,8 @@ pub struct Mmu<C: CartridgeBus> {
     hdma_remaining: u8,
     /// true = HBlank DMA、false = 汎用 DMA（汎用は即座に完了するので状態は不要）
     hdma_hblank_mode: bool,
+    /// HDMA が CPU を止める残り CPU M-cycle 数。転送自体は開始時に済ませ、時間だけを後から進める
+    pub hdma_stall: u32,
     pub joypad: Joypad,
     pub cart: C,
     pub hram: HRam,
@@ -167,6 +169,7 @@ impl<C: CartridgeBus> Mmu<C> {
             hdma_dst: 0,
             hdma_remaining: 0,
             hdma_hblank_mode: false,
+            hdma_stall: 0,
             if_: 0,
             ie: 0,
             #[cfg(feature = "test-harness")]
@@ -194,6 +197,7 @@ impl<C: CartridgeBus> Mmu<C> {
             core::ptr::addr_of_mut!((*dst).hdma_dst).write(0);
             core::ptr::addr_of_mut!((*dst).hdma_remaining).write(0);
             core::ptr::addr_of_mut!((*dst).hdma_hblank_mode).write(false);
+            core::ptr::addr_of_mut!((*dst).hdma_stall).write(0);
             core::ptr::addr_of_mut!((*dst).if_).write(0);
             core::ptr::addr_of_mut!((*dst).ie).write(0);
             core::ptr::addr_of_mut!((*dst).serial).write(Serial::new());
@@ -289,6 +293,11 @@ impl<C: CartridgeBus> Mmu<C> {
         }
     }
 
+    /// `blocks` ブロックの転送にかかる間、CPU を止める。1 ブロックは速度によらず通常速度の 8 M-cycle。
+    fn stall_for_hdma(&mut self, blocks: u32) {
+        self.hdma_stall += blocks * if self.double_speed() { 16 } else { 8 };
+    }
+
     /// HBlank タイミングで 16 バイトブロックを VRAM に転送する（HBlank DMA）。
     /// PPU の hblank_trigger が立っているタイミングで GameBoy::step から呼ぶ。
     pub fn step_hblank_dma(&mut self) {
@@ -296,6 +305,7 @@ impl<C: CartridgeBus> Mmu<C> {
             return;
         }
         self.copy_hdma_block(self.hdma_src, self.hdma_dst);
+        self.stall_for_hdma(1);
         self.hdma_src = self.hdma_src.wrapping_add(16);
         self.hdma_dst = (self.hdma_dst.wrapping_add(16)) & 0x1FF0;
         self.hdma_remaining -= 1;
@@ -544,6 +554,7 @@ impl<C: CartridgeBus> Mmu<C> {
                         self.hdma_src = self.hdma_src.wrapping_add(blocks * 16);
                         self.hdma_dst = (self.hdma_dst.wrapping_add(blocks * 16)) & 0x1FF0;
                         self.hdma_remaining = 0;
+                        self.stall_for_hdma(blocks as u32);
                     } else {
                         // HBlank DMA: 16 バイト/HBlank ずつ転送
                         self.hdma_remaining = (val & 0x7F) + 1;
