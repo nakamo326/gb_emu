@@ -1,19 +1,20 @@
-pub const REG_B: usize = 0;
-pub const REG_C: usize = 1;
-pub const REG_D: usize = 2;
-pub const REG_E: usize = 3;
-pub const REG_H: usize = 4;
-pub const REG_L: usize = 5;
-pub const REG_F: usize = 6;
-pub const REG_A: usize = 7;
+// `r` 内の位置。16bit ペア (BC/DE/HL) をリトルエンディアンの隣接 2 バイトに置き、
+// 1 回のハーフワードアクセスで読み書きできるようにする。
+pub const REG_C: usize = 0;
+pub const REG_B: usize = 1;
+pub const REG_E: usize = 2;
+pub const REG_D: usize = 3;
+pub const REG_L: usize = 4;
+pub const REG_H: usize = 5;
+pub const REG_A: usize = 6;
+pub const REG_F: usize = 7;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Registers {
     pub pc: u16,
     pub sp: u16,
-    /// 8-bit レジスタ配列（オペコード下位 3bit 順: B=0, C=1, D=2, E=3, H=4, L=5, F=6, A=7）。
-    /// インデックス 6 はオペコード上 `(HL)` に相当し 8-bit レジスタ指定には使われないため、
-    /// フラグ `F` を収めることでサイズを増やさず `r[(idx & 7) as usize]` の 1 命令アクセスを実現する。
+    /// 8-bit レジスタ配列。オペコードの 3bit レジスタ番号 `idx` (B=0..L=5, A=7) は `idx ^ 1` に対応する。
+    /// `(HL)` に相当する番号 6 はレジスタ指定に使われないため、空いた位置へフラグ `F` を収めている。
     pub r: [u8; 8],
 }
 
@@ -92,12 +93,25 @@ impl Registers {
     /// オペコードの 3bit レジスタ番号（0=B..5=L, 7=A）で直接読み出す。
     #[inline(always)]
     pub fn r8(&self, idx: u8) -> u8 {
-        self.r[(idx & 7) as usize]
+        self.r[((idx ^ 1) & 7) as usize]
     }
     /// オペコードの 3bit レジスタ番号（0=B..5=L, 7=A）で直接書き込む。
     #[inline(always)]
     pub fn set_r8(&mut self, idx: u8, v: u8) {
-        self.r[(idx & 7) as usize] = v;
+        self.r[((idx ^ 1) & 7) as usize] = v;
+    }
+
+    /// オペコードの 2bit ペア番号（0=BC, 1=DE, 2=HL）で読み出す。
+    #[inline(always)]
+    pub fn pair(&self, p: u8) -> u16 {
+        let i = (p & 3) as usize * 2;
+        u16::from_le_bytes([self.r[i], self.r[i + 1]])
+    }
+    /// オペコードの 2bit ペア番号（0=BC, 1=DE, 2=HL）で書き込む。
+    #[inline(always)]
+    pub fn set_pair(&mut self, p: u8, val: u16) {
+        let i = (p & 3) as usize * 2;
+        [self.r[i], self.r[i + 1]] = val.to_le_bytes();
     }
 
     #[inline(always)]
@@ -107,17 +121,17 @@ impl Registers {
 
     #[inline(always)]
     pub fn bc(&self) -> u16 {
-        (self.r[REG_B] as u16) << 8 | self.r[REG_C] as u16
+        u16::from_le_bytes([self.r[REG_C], self.r[REG_B]])
     }
 
     #[inline(always)]
     pub fn de(&self) -> u16 {
-        (self.r[REG_D] as u16) << 8 | self.r[REG_E] as u16
+        u16::from_le_bytes([self.r[REG_E], self.r[REG_D]])
     }
 
     #[inline(always)]
     pub fn hl(&self) -> u16 {
-        (self.r[REG_H] as u16) << 8 | self.r[REG_L] as u16
+        u16::from_le_bytes([self.r[REG_L], self.r[REG_H]])
     }
 
     #[inline(always)]
@@ -128,20 +142,17 @@ impl Registers {
 
     #[inline(always)]
     pub fn write_bc(&mut self, val: u16) {
-        self.r[REG_B] = (val >> 8) as u8;
-        self.r[REG_C] = val as u8;
+        [self.r[REG_C], self.r[REG_B]] = val.to_le_bytes();
     }
 
     #[inline(always)]
     pub fn write_de(&mut self, val: u16) {
-        self.r[REG_D] = (val >> 8) as u8;
-        self.r[REG_E] = val as u8;
+        [self.r[REG_E], self.r[REG_D]] = val.to_le_bytes();
     }
 
     #[inline(always)]
     pub fn write_hl(&mut self, val: u16) {
-        self.r[REG_H] = (val >> 8) as u8;
-        self.r[REG_L] = val as u8;
+        [self.r[REG_L], self.r[REG_H]] = val.to_le_bytes();
     }
 
     #[inline(always)]
