@@ -623,12 +623,15 @@ impl Ppu {
     fn render_line(&mut self) {
         let sprites = self.lcdc & SPRITE_ENABLE != 0 && !self.sprite_buffer.is_empty();
         let mut mask = BgMask::default();
-        // DMG のみ: LCDC bit0=0 で BG / Window とも無効。
+        // DMG のみ: LCDC bit0=0 で BG / Window とも無効になり、全面が色番号 0 になる。
         // CGB では bit0=0 は "BG master priority 無効" であり BG は普通に描画する（render_sprites 側で参照）。
         match (self.cgb_mode, sprites) {
             (true, true) => self.render_background::<true, true>(&mut mask),
             (true, false) => self.render_background::<true, false>(&mut mask),
-            (false, _) if self.lcdc & BG_WINDOW_ENABLE == 0 => {}
+            (false, _) if self.lcdc & BG_WINDOW_ENABLE == 0 => {
+                let start = LINE_PAD + LCD_WIDTH * self.ly as usize;
+                self.buffer[start..start + LCD_WIDTH].fill(self.dmg_bgp_cache[0]);
+            }
             (false, true) => self.render_background::<false, true>(&mut mask),
             (false, false) => self.render_background::<false, false>(&mut mask),
         }
@@ -927,7 +930,6 @@ mod tests {
     use super::*;
 
     /// 高速化の都合を一切持ち込まない、1 画素ずつ評価する参照レンダラ。
-    /// `line` には描画前の行内容（DMG の BG 無効時はそのまま残る）を渡す。
     fn reference_line(ppu: &Ppu, line: &mut [u16]) {
         let cgb = ppu.cgb_mode;
         let bit = |m: u8| ppu.lcdc & m != 0;
@@ -974,11 +976,13 @@ mod tests {
                 let col = if attr & 0x20 != 0 { 7 - (tx & 7) } else { tx & 7 };
                 bg_px = tile_px((attr >> 3 & 1) as usize, base + row * 2, col);
                 bg_prio = attr & 0x80 != 0;
-                line[x] = if cgb {
-                    ppu.bg_pal_cache[(attr & 7) as usize][bg_px as usize]
-                } else {
-                    DMG_PALETTE[((ppu.bgp >> (bg_px * 2)) & 3) as usize]
-                };
+                if cgb {
+                    line[x] = ppu.bg_pal_cache[(attr & 7) as usize][bg_px as usize];
+                }
+            }
+            if !cgb {
+                // BG 無効時は bg_px = 0 のまま、全面が色番号 0 になる
+                line[x] = DMG_PALETTE[((ppu.bgp >> (bg_px * 2)) & 3) as usize];
             }
             if !bit(SPRITE_ENABLE) {
                 continue;
