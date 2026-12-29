@@ -3,8 +3,46 @@
 
 use gba_core::cpu::{FLAG_C, FLAG_N, FLAG_T, FLAG_V, FLAG_Z, MODE_IRQ, MODE_SYS};
 use gba_core::gba::Gba;
+#[cfg(feature = "scanline-only")]
+use gba_core::ppu::{HEIGHT, ScanlineSink, WIDTH};
+use gba_core::ppu::encode_color;
 
 const IWRAM: u32 = 0x0300_0000;
+
+#[cfg(feature = "scanline-only")]
+struct NullSink;
+#[cfg(feature = "scanline-only")]
+impl ScanlineSink for NullSink {
+    fn on_scanline(&mut self, _y: usize, _line: &[u16; WIDTH]) {}
+}
+
+#[cfg(feature = "scanline-only")]
+struct CaptureSink {
+    fb: Vec<u16>,
+}
+#[cfg(feature = "scanline-only")]
+impl CaptureSink {
+    fn new() -> Self {
+        Self { fb: vec![0; WIDTH * HEIGHT] }
+    }
+}
+#[cfg(feature = "scanline-only")]
+impl ScanlineSink for CaptureSink {
+    fn on_scanline(&mut self, y: usize, line: &[u16; WIDTH]) {
+        self.fb[y * WIDTH..y * WIDTH + WIDTH].copy_from_slice(line);
+    }
+}
+
+fn step_gba(gba: &mut Gba) -> bool {
+    #[cfg(not(feature = "scanline-only"))]
+    {
+        gba.step()
+    }
+    #[cfg(feature = "scanline-only")]
+    {
+        gba.step_with_sink(&mut NullSink)
+    }
+}
 
 /// ARM 命令列を IWRAM に置いた状態の Gba を作る（PC は先頭を指す）
 fn setup(instrs: &[u32]) -> Gba {
@@ -237,7 +275,7 @@ fn hle_irq_dispatch_and_return() {
     gba.bus.write16(0x0400_0200, 0x0001); // IE: VBlank
     gba.bus.write16(0x0400_0208, 1); // IME
     gba.bus.if_ |= 1; // VBlank IRQ 要求
-    let step_result = gba.step(); // IRQ ディスパッチ + ハンドラ 1 命令目
+    let step_result = step_gba(&mut gba); // IRQ ディスパッチ + ハンドラ 1 命令目
     assert!(!step_result);
     assert_eq!(gba.cpu.cpsr & 0x1F, MODE_IRQ);
     // ハンドラ先頭 (IWRAM+0x100) の命令が実行された後の PC を確認
@@ -245,7 +283,7 @@ fn hle_irq_dispatch_and_return() {
     // ハンドラが IF を ack して復帰する状況を再現
     gba.bus.write16(0x0400_0202, 0x0001);
     gba.cpu.regs[15] = gba.cpu.regs[14]; // BX lr 相当（マジックアドレスへ）
-    gba.step();
+    step_gba(&mut gba);
     assert_eq!(gba.cpu.cpsr & 0x1F, MODE_SYS);
     assert_eq!(gba.cpu.regs[15], IWRAM); // 中断された NOP へ復帰
 }
@@ -268,7 +306,7 @@ fn dma_immediate_transfer() {
     gba.bus.write32(0x0400_00D8, IWRAM + 0x800);
     gba.bus.write16(0x0400_00DC, 4);
     gba.bus.write16(0x0400_00DE, 0x8400);
-    gba.step();
+    step_gba(&mut gba);
     for i in 0..4u32 {
         assert_eq!(gba.bus.read32(IWRAM + 0x800 + i * 4), 0x1111_0000 + i);
     }
@@ -282,7 +320,7 @@ fn timer_overflow_irq() {
     gba.bus.write16(0x0400_0102, 0x00C0);
     // 0x10 = 16 サイクルでオーバーフロー
     for _ in 0..16 {
-        gba.step();
+        step_gba(&mut gba);
     }
     assert_ne!(gba.bus.if_ & 0x08, 0);
 }
@@ -294,9 +332,19 @@ fn ppu_mode3_renders_pixel() {
     gba.bus.write16(0x0400_0000, 0x0403);
     // (x=10, y=5) に赤
     gba.bus.write16(0x0600_0000 + (5 * 240 + 10) * 2, 0x001F);
-    gba.run_frame();
-    assert_eq!(gba.framebuffer()[5 * 240 + 10], 0x001F);
-    assert_eq!(gba.framebuffer()[0], 0);
+    #[cfg(not(feature = "scanline-only"))]
+    {
+        gba.run_frame();
+        assert_eq!(gba.framebuffer()[5 * 240 + 10], encode_color(0x001F));
+        assert_eq!(gba.framebuffer()[0], 0);
+    }
+    #[cfg(feature = "scanline-only")]
+    {
+        let mut sink = CaptureSink::new();
+        gba.run_frame_with_sink(&mut sink);
+        assert_eq!(sink.fb[5 * 240 + 10], encode_color(0x001F));
+        assert_eq!(sink.fb[0], 0);
+    }
 }
 
 #[test]
@@ -326,10 +374,13 @@ fn ppu_vblank_irq_and_intr_wait() {
     gba.bus.write16(0x0400_0208, 1);
     gba.bus.write16(0x0400_0004, 0x0008);
 
+    #[cfg(not(feature = "scanline-only"))]
     gba.run_frame();
+    #[cfg(feature = "scanline-only")]
+    gba.run_frame_with_sink(&mut NullSink);
     // フレーム末尾の VBlank でハンドラが走り、IntrWait が解除されて r5 = 1
     for _ in 0..100 {
-        gba.step();
+        step_gba(&mut gba);
     }
     assert_eq!(gba.cpu.regs[5], 1);
 }

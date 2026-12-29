@@ -7,7 +7,7 @@
 //!   決定論的フレームバッファ検証テスト
 
 use gba_core::gba::Gba;
-use gba_core::ppu::{HEIGHT, Ppu, WIDTH};
+use gba_core::ppu::{HEIGHT, Ppu, ScanlineSink, WIDTH, encode_color};
 
 const IWRAM: u32 = 0x0300_0000;
 const EWRAM: u32 = 0x0200_0000;
@@ -22,13 +22,72 @@ fn fnv1a_u16(mut hash: u64, data: &[u16]) -> u64 {
     hash
 }
 
-/// `Gba::step()` で 1 フレーム進めるリファレンス実行。
-fn run_frame_by_step(gba: &mut Gba) {
-    while !gba.step() {}
+/// 参照用 RGB555 -> RGB565 変換（`core::ppu::encode_color` と同一式）。
+#[cfg(not(feature = "rgb565-output"))]
+const fn ref_rgb555_to_rgb565(rgb555: u16) -> u16 {
+    let r = rgb555 << 11;
+    let g = ((rgb555 & 0x03E0) << 1) | ((rgb555 >> 4) & 0x0020);
+    let b = (rgb555 >> 10) & 0x001F;
+    r | g | b
+}
+
+struct FrameCollector {
+    fb: Vec<u16>,
+    expected_y: usize,
+}
+
+impl FrameCollector {
+    fn new() -> Self {
+        Self { fb: vec![0; WIDTH * HEIGHT], expected_y: 0 }
+    }
+    #[cfg(not(feature = "scanline-only"))]
+    fn reset(&mut self) {
+        self.expected_y = 0;
+    }
+}
+
+impl ScanlineSink for FrameCollector {
+    fn on_scanline(&mut self, y: usize, line: &[u16; WIDTH]) {
+        assert_eq!(y, self.expected_y, "ScanlineSink received lines out of order");
+        self.fb[y * WIDTH..y * WIDTH + WIDTH].copy_from_slice(line);
+        self.expected_y += 1;
+    }
+}
+
+/// 1 命令単位のリファレンス実行で 1 フレーム進め、出力 38,400 px を返す。
+fn run_frame_by_step(gba: &mut Gba) -> Vec<u16> {
+    #[cfg(not(feature = "scanline-only"))]
+    {
+        while !gba.step() {}
+        gba.framebuffer().to_vec()
+    }
+    #[cfg(feature = "scanline-only")]
+    {
+        let mut sink = FrameCollector::new();
+        while !gba.step_with_sink(&mut sink) {}
+        assert_eq!(sink.expected_y, HEIGHT);
+        sink.fb
+    }
+}
+
+/// バッチ実行で 1 フレーム進め、出力 38,400 px を返す。
+fn run_frame_fast(gba: &mut Gba) -> Vec<u16> {
+    #[cfg(not(feature = "scanline-only"))]
+    {
+        gba.run_frame();
+        gba.framebuffer().to_vec()
+    }
+    #[cfg(feature = "scanline-only")]
+    {
+        let mut sink = FrameCollector::new();
+        gba.run_frame_with_sink(&mut sink);
+        assert_eq!(sink.expected_y, HEIGHT);
+        sink.fb
+    }
 }
 
 /// 2 つの `Gba` インスタンスの全観測可能状態が完全一致することを検証する。
-fn assert_gba_state_eq(a: &mut Gba, b: &mut Gba, context: &str) {
+fn assert_gba_state_eq(a: &mut Gba, fb_a: &[u16], b: &mut Gba, fb_b: &[u16], context: &str) {
     assert_eq!(a.cpu.regs, b.cpu.regs, "{context}: cpu.regs mismatch");
     assert_eq!(a.cpu.cpsr, b.cpu.cpsr, "{context}: cpu.cpsr mismatch");
     assert_eq!(a.cpu.halted, b.cpu.halted, "{context}: cpu.halted mismatch");
@@ -57,11 +116,7 @@ fn assert_gba_state_eq(a: &mut Gba, b: &mut Gba, context: &str) {
     }
 
     // フレームバッファ全 38,400 px
-    assert_eq!(
-        a.framebuffer(),
-        b.framebuffer(),
-        "{context}: framebuffer mismatch"
-    );
+    assert_eq!(fb_a, fb_b, "{context}: framebuffer mismatch");
 
     // VRAM / Palette / OAM 全領域
     assert_eq!(&*a.bus.ppu.vram, &*b.bus.ppu.vram, "{context}: VRAM mismatch");
@@ -457,9 +512,9 @@ fn step_vs_run_frame_thumb_halt_irq_dma_timer() {
     let mut g_ref = make_thumb_halt_irq_dma_gba();
     let mut g_fast = make_thumb_halt_irq_dma_gba();
     for f in 0..4 {
-        run_frame_by_step(&mut g_ref);
-        g_fast.run_frame();
-        assert_gba_state_eq(&mut g_ref, &mut g_fast, &format!("halt_irq_dma frame {f}"));
+        let fb_ref = run_frame_by_step(&mut g_ref);
+        let fb_fast = run_frame_fast(&mut g_fast);
+        assert_gba_state_eq(&mut g_ref, &fb_ref, &mut g_fast, &fb_fast, &format!("halt_irq_dma frame {f}"));
     }
     assert!(g_fast.bus.read32(IWRAM + 0x180) >= 8, "IRQs should have fired");
     assert_eq!(g_fast.bus.read32(IWRAM + 0x50C), 0xCAFE_0003, "VBlank DMA1 should have copied");
@@ -470,9 +525,9 @@ fn step_vs_run_frame_thumb_busy_io_polling() {
     let mut g_ref = make_thumb_busy_polling_gba();
     let mut g_fast = make_thumb_busy_polling_gba();
     for f in 0..3 {
-        run_frame_by_step(&mut g_ref);
-        g_fast.run_frame();
-        assert_gba_state_eq(&mut g_ref, &mut g_fast, &format!("busy_io_polling frame {f}"));
+        let fb_ref = run_frame_by_step(&mut g_ref);
+        let fb_fast = run_frame_fast(&mut g_fast);
+        assert_gba_state_eq(&mut g_ref, &fb_ref, &mut g_fast, &fb_fast, &format!("busy_io_polling frame {f}"));
     }
 }
 
@@ -481,9 +536,38 @@ fn step_vs_run_frame_arm_mode2_affine() {
     let mut g_ref = make_arm_mode2_gba();
     let mut g_fast = make_arm_mode2_gba();
     for f in 0..3 {
-        run_frame_by_step(&mut g_ref);
-        g_fast.run_frame();
-        assert_gba_state_eq(&mut g_ref, &mut g_fast, &format!("arm_mode2 frame {f}"));
+        let fb_ref = run_frame_by_step(&mut g_ref);
+        let fb_fast = run_frame_fast(&mut g_fast);
+        assert_gba_state_eq(&mut g_ref, &fb_ref, &mut g_fast, &fb_fast, &format!("arm_mode2 frame {f}"));
+    }
+}
+
+#[cfg(not(feature = "scanline-only"))]
+#[test]
+fn scanline_sink_matches_framebuffer_across_scenarios() {
+    let builders: [(&str, fn() -> Gba); 3] = [
+        ("halt_irq_dma", make_thumb_halt_irq_dma_gba),
+        ("busy_io_polling", make_thumb_busy_polling_gba),
+        ("arm_mode2", make_arm_mode2_gba),
+    ];
+    for (name, build) in builders {
+        let mut g_fb = build();
+        let mut g_sink = build();
+        let mut collector = FrameCollector::new();
+        for f in 0..2 {
+            g_fb.run_frame();
+            collector.reset();
+            g_sink.run_frame_with_sink(&mut collector);
+            assert_eq!(collector.expected_y, HEIGHT, "{name} frame {f}: missing scanlines");
+            let fb_a = g_fb.framebuffer().to_vec();
+            assert_gba_state_eq(
+                &mut g_fb,
+                &fb_a,
+                &mut g_sink,
+                &collector.fb,
+                &format!("{name} sink vs fb frame {f}"),
+            );
+        }
     }
 }
 
@@ -608,13 +692,62 @@ fn dma_modes_inc_dec_fixed_and_bulk() {
 
 // ---- PPU 全モード＆エフェクト ゴールデンフレームハッシュ検証 ----
 
-fn render_one_frame_hash(ppu: &mut Ppu) -> u64 {
-    loop {
-        if ppu.step(16).frame_done {
-            break;
+fn render_one_frame_fb(ppu: &mut Ppu) -> Vec<u16> {
+    #[cfg(not(feature = "scanline-only"))]
+    {
+        loop {
+            if ppu.step(16).frame_done {
+                break;
+            }
         }
+        ppu.framebuffer.to_vec()
     }
-    fnv1a_u16(FNV_OFFSET, &ppu.framebuffer)
+    #[cfg(feature = "scanline-only")]
+    {
+        let mut sink = FrameCollector::new();
+        loop {
+            if ppu.step_with_sink(16, &mut sink).frame_done {
+                break;
+            }
+        }
+        assert_eq!(sink.expected_y, HEIGHT);
+        sink.fb
+    }
+}
+
+fn render_one_frame_hash(ppu: &mut Ppu) -> (u64, u64) {
+    let fb = render_one_frame_fb(ppu);
+    let h = fnv1a_u16(FNV_OFFSET, &fb);
+    #[cfg(not(feature = "rgb565-output"))]
+    let h565 = {
+        let converted: Vec<u16> = fb.iter().map(|&c| ref_rgb555_to_rgb565(c)).collect();
+        fnv1a_u16(FNV_OFFSET, &converted)
+    };
+    #[cfg(feature = "rgb565-output")]
+    let h565 = h;
+    (h, h565)
+}
+
+#[test]
+fn encode_color_values() {
+    #[cfg(not(feature = "rgb565-output"))]
+    {
+        assert_eq!(encode_color(0x0000), 0x0000);
+        assert_eq!(encode_color(0x001F), 0x001F);
+        assert_eq!(encode_color(0x03E0), 0x03E0);
+        assert_eq!(encode_color(0x7C00), 0x7C00);
+        assert_eq!(encode_color(0x7FFF), 0x7FFF);
+    }
+    #[cfg(feature = "rgb565-output")]
+    {
+        assert_eq!(encode_color(0x0000), 0x0000); // 黒
+        assert_eq!(encode_color(0x001F), 0xF800); // 赤 (R=31)
+        assert_eq!(encode_color(0x03E0), 0x07E0); // 緑 (G=31 -> 6bit 63)
+        assert_eq!(encode_color(0x7C00), 0x001F); // 青 (B=31)
+        assert_eq!(encode_color(0x7FFF), 0xFFFF); // 白
+        // 中間色: R=16(10000), G=16(10000 -> 100001), B=8(01000)
+        assert_eq!(encode_color(16 | (16 << 5) | (8 << 10)), (16 << 11) | (33 << 5) | 8);
+    }
 }
 
 #[test]
@@ -745,21 +878,45 @@ fn ppu_golden_hashes_all_modes_and_effects() {
     };
     let h_blank = {
         let mut ppu = Ppu::new();
-        ppu.write_io(0x00, 0x0080, 0xFFFF); // Forced blank -> all 0x7FFF
-        let h = render_one_frame_hash(&mut ppu);
-        assert!(ppu.framebuffer.iter().all(|&p| p == 0x7FFF));
-        h
+        ppu.write_io(0x00, 0x0080, 0xFFFF); // Forced blank -> all white
+        let fb = render_one_frame_fb(&mut ppu);
+        let expected_white = encode_color(0x7FFF);
+        assert!(fb.iter().all(|&p| p == expected_white));
+        let h = fnv1a_u16(FNV_OFFSET, &fb);
+        #[cfg(not(feature = "rgb565-output"))]
+        let h565 = {
+            let converted: Vec<u16> = fb.iter().map(|&c| ref_rgb555_to_rgb565(c)).collect();
+            fnv1a_u16(FNV_OFFSET, &converted)
+        };
+        #[cfg(feature = "rgb565-output")]
+        let h565 = h;
+        (h, h565)
     };
 
-    // リファレンス実装 (#0 Baseline) で確定した全 38,400 px の FNV-1a ハッシュと完全一致を検証
-    assert_eq!(h_m0_nofx, 0x5db0_27bd_25d1_6dc6, "Mode0 nofx mismatch");
-    assert_eq!(h_m0_alpha_win, 0x4947_c505_4467_41f1, "Mode0 alpha+win mismatch");
-    assert_eq!(h_m0_fade_white, 0x5462_3a29_2de1_b72d, "Mode0 fade white mismatch");
-    assert_eq!(h_m0_fade_black, 0x8283_b082_a356_02ef, "Mode0 fade black mismatch");
-    assert_eq!(h_m1, 0xbec9_e531_7a50_5b89, "Mode1 mismatch");
-    assert_eq!(h_m2, 0x572f_264b_e804_a92b, "Mode2 mismatch");
-    assert_eq!(h_m3, 0x85f6_c4b8_2c54_6125, "Mode3 mismatch");
-    assert_eq!(h_m4_p1, 0x7d69_98e6_c04e_e425, "Mode4 page1 mismatch");
-    assert_eq!(h_m5_p1, 0x36bf_a67f_fa64_1325, "Mode5 page1 mismatch");
-    assert_eq!(h_blank, 0xa680_da2a_89bb_8525, "Forced blank mismatch");
+    #[cfg(not(feature = "rgb565-output"))]
+    {
+        // リファレンス実装 (#0 Baseline) で確定した全 38,400 px の RGB555 FNV-1a ハッシュ
+        assert_eq!(h_m0_nofx.0, 0x5db0_27bd_25d1_6dc6, "Mode0 nofx mismatch");
+        assert_eq!(h_m0_alpha_win.0, 0x4947_c505_4467_41f1, "Mode0 alpha+win mismatch");
+        assert_eq!(h_m0_fade_white.0, 0x5462_3a29_2de1_b72d, "Mode0 fade white mismatch");
+        assert_eq!(h_m0_fade_black.0, 0x8283_b082_a356_02ef, "Mode0 fade black mismatch");
+        assert_eq!(h_m1.0, 0xbec9_e531_7a50_5b89, "Mode1 mismatch");
+        assert_eq!(h_m2.0, 0x572f_264b_e804_a92b, "Mode2 mismatch");
+        assert_eq!(h_m3.0, 0x85f6_c4b8_2c54_6125, "Mode3 mismatch");
+        assert_eq!(h_m4_p1.0, 0x7d69_98e6_c04e_e425, "Mode4 page1 mismatch");
+        assert_eq!(h_m5_p1.0, 0x36bf_a67f_fa64_1325, "Mode5 page1 mismatch");
+        assert_eq!(h_blank.0, 0xa680_da2a_89bb_8525, "Forced blank mismatch");
+    }
+
+    // RGB555 厳密描画を事後変換したハッシュ（デフォルト時）と rgb565-output 直接生成ハッシュの一致を検証
+    assert_eq!(h_m0_nofx.1, 0xafbf_4ab6_c46b_973a, "Mode0 nofx RGB565 mismatch");
+    assert_eq!(h_m0_alpha_win.1, 0xab31_a3d7_fd13_0623, "Mode0 alpha+win RGB565 mismatch");
+    assert_eq!(h_m0_fade_white.1, 0x3295_f480_e8e1_e7f3, "Mode0 fade white RGB565 mismatch");
+    assert_eq!(h_m0_fade_black.1, 0xf648_bb9b_7140_a905, "Mode0 fade black RGB565 mismatch");
+    assert_eq!(h_m1.1, 0x5b9c_afb4_3194_2ae9, "Mode1 RGB565 mismatch");
+    assert_eq!(h_m2.1, 0x61a9_638e_c61d_8ee9, "Mode2 RGB565 mismatch");
+    assert_eq!(h_m3.1, 0x846f_6175_6f67_01a5, "Mode3 RGB565 mismatch");
+    assert_eq!(h_m4_p1.1, 0x09db_55a8_304f_4625, "Mode4 page1 RGB565 mismatch");
+    assert_eq!(h_m5_p1.1, 0x0bbf_33cb_0dc0_a585, "Mode5 page1 RGB565 mismatch");
+    assert_eq!(h_blank.1, 0x7fdc_5b7a_b6c2_8525, "Forced blank RGB565 mismatch");
 }

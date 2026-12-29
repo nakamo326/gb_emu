@@ -18,6 +18,29 @@ const TOTAL_LINES: u16 = 228;
 /// ラインバッファの透過画素。色は 15bit なので bit15 を番兵に使う
 const TRANSPARENT: u16 = 0x8000;
 
+/// PPU の出力ピクセル形式へ変換する。
+/// デフォルトは GBA ネイティブ RGB555、`rgb565-output` 有効時は LCD (ST7789 等) 向けの RGB565 を直接生成する。
+#[inline(always)]
+pub const fn encode_color(rgb555: u16) -> u16 {
+    #[cfg(feature = "rgb565-output")]
+    {
+        let r = rgb555 << 11;
+        let g = ((rgb555 & 0x03E0) << 1) | ((rgb555 >> 4) & 0x0020);
+        let b = (rgb555 >> 10) & 0x001F;
+        r | g | b
+    }
+    #[cfg(not(feature = "rgb565-output"))]
+    {
+        rgb555
+    }
+}
+
+/// PPU が 1 スキャンライン (240px) を描画完了するたびに呼び出される出力シンク。
+/// 組込み環境（Teensy 4.1 等）では 76.8KB フレームバッファを省略し、ライン単位で直接 LCD/DMA へ送出できる。
+pub trait ScanlineSink {
+    fn on_scanline(&mut self, y: usize, line: &[u16; WIDTH]);
+}
+
 /// [`Ppu::step`] の結果。呼び出し側（Gba）が IF・DMA へ配線する。
 #[derive(Default)]
 pub struct PpuEvents {
@@ -34,9 +57,13 @@ pub struct PpuEvents {
 pub struct Ppu {
     pub vram: Box<[u8]>,
     pub palette: Box<[u8]>,
-    /// パレット RAM の 16bit ミラーキャッシュ（& 0x7FFF 済み）。描画時の 2 バイト結合を排除する
+    /// パレット RAM の 16bit ミラーキャッシュ（RGB555, & 0x7FFF 済み）。描画時の 2 バイト結合を排除する
     pal_u16: [u16; 512],
+    /// `rgb565-output` 有効時の事前変換済み RGB565 パレットキャッシュ（ファストパス 0 コスト描画用）
+    #[cfg(feature = "rgb565-output")]
+    pal_out: [u16; 512],
     pub oam: Box<[u8]>,
+    #[cfg(not(feature = "scanline-only"))]
     pub framebuffer: Box<[u16]>,
 
     dispcnt: u16,
@@ -75,7 +102,10 @@ impl Ppu {
             vram: vec![0; 0x1_8000].into_boxed_slice(),
             palette: vec![0; 0x400].into_boxed_slice(),
             pal_u16: [0; 512],
+            #[cfg(feature = "rgb565-output")]
+            pal_out: [0; 512],
             oam: vec![0; 0x400].into_boxed_slice(),
+            #[cfg(not(feature = "scanline-only"))]
             framebuffer: vec![0; WIDTH * HEIGHT].into_boxed_slice(),
             dispcnt: 0x80, // 起動直後は forced blank
             dispstat: 0,
@@ -112,7 +142,13 @@ impl Ppu {
         let b = val.to_le_bytes();
         self.palette[a] = b[0];
         self.palette[a + 1] = b[1];
-        self.pal_u16[a >> 1] = val & 0x7FFF;
+        let c555 = val & 0x7FFF;
+        let idx = a >> 1;
+        self.pal_u16[idx] = c555;
+        #[cfg(feature = "rgb565-output")]
+        {
+            self.pal_out[idx] = encode_color(c555);
+        }
     }
 
     /// パレット RAM へワード (32bit) を書き込み、ミラーキャッシュを同期する。
@@ -125,14 +161,26 @@ impl Ppu {
         self.palette[a + 2] = b[2];
         self.palette[a + 3] = b[3];
         let idx = a >> 1;
-        self.pal_u16[idx] = (val as u16) & 0x7FFF;
-        self.pal_u16[idx + 1] = ((val >> 16) as u16) & 0x7FFF;
+        let c0 = (val as u16) & 0x7FFF;
+        let c1 = ((val >> 16) as u16) & 0x7FFF;
+        self.pal_u16[idx] = c0;
+        self.pal_u16[idx + 1] = c1;
+        #[cfg(feature = "rgb565-output")]
+        {
+            self.pal_out[idx] = encode_color(c0);
+            self.pal_out[idx + 1] = encode_color(c1);
+        }
     }
 
-    /// `self.palette` 生バイト列から `pal_u16` キャッシュ全体を再構築する（DMA や直接書込後用）。
+    /// `self.palette` 生バイト列から `pal_u16`（および `rgb565-output` 時 `pal_out`）を再構築する。
     pub fn sync_palette_cache(&mut self) {
-        for (dst, chunk) in self.pal_u16.iter_mut().zip(self.palette.chunks_exact(2)) {
-            *dst = u16::from_le_bytes([chunk[0], chunk[1]]) & 0x7FFF;
+        for (i, chunk) in self.palette.chunks_exact(2).enumerate() {
+            let c555 = u16::from_le_bytes([chunk[0], chunk[1]]) & 0x7FFF;
+            self.pal_u16[i] = c555;
+            #[cfg(feature = "rgb565-output")]
+            {
+                self.pal_out[i] = encode_color(c555);
+            }
         }
     }
 
@@ -140,6 +188,8 @@ impl Ppu {
     pub fn clear_palette(&mut self) {
         self.palette.fill(0);
         self.pal_u16.fill(0);
+        #[cfg(feature = "rgb565-output")]
+        self.pal_out.fill(0);
     }
 
     /// ビットマップモード（3-5）か。VRAM の OBJ 領域境界判定に使う
@@ -162,14 +212,31 @@ impl Ppu {
         self.line_cycles += cycles;
     }
 
+    /// 内部フレームバッファへスキャンライン描画しつつ PPU を進める（デフォルト API）。
+    #[cfg(not(feature = "scanline-only"))]
     pub fn step(&mut self, cycles: u32) -> PpuEvents {
+        self.step_inner(cycles, |ppu, ly| ppu.render_scanline_to_fb(ly))
+    }
+
+    /// 内部フレームバッファを使わず、可視スキャンラインごとに `sink.on_scanline(y, line)` へ直接出力する。
+    pub fn step_with_sink<S: ScanlineSink>(&mut self, cycles: u32, sink: &mut S) -> PpuEvents {
+        self.step_inner(cycles, |ppu, ly| {
+            let mut line = [0u16; WIDTH];
+            ppu.render_scanline_into(ly, &mut line);
+            sink.on_scanline(ly, &line);
+        })
+    }
+
+    #[inline(always)]
+    fn step_inner<F: FnOnce(&mut Self, usize)>(&mut self, cycles: u32, render: F) -> PpuEvents {
         let mut ev = PpuEvents::default();
         self.line_cycles += cycles;
 
         if !self.in_hblank && self.line_cycles >= HBLANK_START {
             self.in_hblank = true;
             if self.vcount < HEIGHT as u16 {
-                self.render_scanline();
+                let ly = self.vcount as usize;
+                render(self, ly);
                 // アフィン内部リファレンスをライン毎に進める
                 for i in 0..2 {
                     self.bgx_int[i] += self.bgpb[i] as i32;
@@ -280,13 +347,113 @@ impl Ppu {
         }
     }
 
-    fn render_scanline(&mut self) {
-        let ly = self.vcount as usize;
+    /// 内部フレームバッファの `ly` 行目へゼロコピー描画する。
+    #[cfg(not(feature = "scanline-only"))]
+    fn render_scanline_to_fb(&mut self, ly: usize) {
+        #[cfg(feature = "rgb565-output")]
+        let pal_painter = &self.pal_out;
+        #[cfg(not(feature = "rgb565-output"))]
+        let pal_painter = &self.pal_u16;
+
+        let view = PpuRenderView {
+            vram: &self.vram,
+            oam: &self.oam,
+            pal_u16: &self.pal_u16,
+            pal_painter,
+            dispcnt: self.dispcnt,
+            bgcnt: self.bgcnt,
+            bghofs: self.bghofs,
+            bgvofs: self.bgvofs,
+            bgpa: self.bgpa,
+            bgpc: self.bgpc,
+            bgx_int: self.bgx_int,
+            bgy_int: self.bgy_int,
+            win0h: self.win0h,
+            win1h: self.win1h,
+            win0v: self.win0v,
+            win1v: self.win1v,
+            winin: self.winin,
+            winout: self.winout,
+            bldcnt: self.bldcnt,
+            bldalpha: self.bldalpha,
+            bldy: self.bldy,
+        };
+        let fb_row: &mut [u16; WIDTH] =
+            (&mut self.framebuffer[ly * WIDTH..ly * WIDTH + WIDTH]).try_into().unwrap();
+        view.render_scanline(ly, fb_row);
+    }
+
+    /// 任意の 1 ラインバッファ (240px) へ現在状態の `ly` 行目を描画する。
+    pub fn render_scanline_into(&self, ly: usize, out: &mut [u16; WIDTH]) {
+        #[cfg(feature = "rgb565-output")]
+        let pal_painter = &self.pal_out;
+        #[cfg(not(feature = "rgb565-output"))]
+        let pal_painter = &self.pal_u16;
+
+        let view = PpuRenderView {
+            vram: &self.vram,
+            oam: &self.oam,
+            pal_u16: &self.pal_u16,
+            pal_painter,
+            dispcnt: self.dispcnt,
+            bgcnt: self.bgcnt,
+            bghofs: self.bghofs,
+            bgvofs: self.bgvofs,
+            bgpa: self.bgpa,
+            bgpc: self.bgpc,
+            bgx_int: self.bgx_int,
+            bgy_int: self.bgy_int,
+            win0h: self.win0h,
+            win1h: self.win1h,
+            win0v: self.win0v,
+            win1v: self.win1v,
+            winin: self.winin,
+            winout: self.winout,
+            bldcnt: self.bldcnt,
+            bldalpha: self.bldalpha,
+            bldy: self.bldy,
+        };
+        view.render_scanline(ly, out);
+    }
+}
+
+/// `Ppu::framebuffer` と分離借用するための読み取り専用レンダリングビュー。
+struct PpuRenderView<'a> {
+    vram: &'a [u8],
+    oam: &'a [u8],
+    pal_u16: &'a [u16; 512],
+    pal_painter: &'a [u16; 512],
+    dispcnt: u16,
+    bgcnt: [u16; 4],
+    bghofs: [u16; 4],
+    bgvofs: [u16; 4],
+    bgpa: [i16; 2],
+    bgpc: [i16; 2],
+    bgx_int: [i32; 2],
+    bgy_int: [i32; 2],
+    win0h: u16,
+    win1h: u16,
+    win0v: u16,
+    win1v: u16,
+    winin: u16,
+    winout: u16,
+    bldcnt: u16,
+    bldalpha: u16,
+    bldy: u16,
+}
+
+impl PpuRenderView<'_> {
+    #[inline(always)]
+    fn bitmap_mode(&self) -> bool {
+        self.dispcnt & 7 >= 3
+    }
+
+    fn render_scanline(&self, ly: usize, out: &mut [u16; WIDTH]) {
         let dispcnt = self.dispcnt;
 
         if dispcnt & 0x80 != 0 {
             // forced blank は白
-            self.framebuffer[ly * WIDTH..][..WIDTH].fill(0x7FFF);
+            out.fill(encode_color(0x7FFF));
             return;
         }
 
@@ -296,10 +463,10 @@ impl Ppu {
         let obj_on = dispcnt & 0x1000 != 0;
 
         // ウィンドウなし & 色特殊効果なしの場合、半透明 OBJ が無ければ Painter's algorithm で
-        // 中間 BG バッファ (1.9KB) と 240x4x5 コンポジット探索を完全にスキップできる
+        // 中間 BG バッファ (1.9KB) とコンポジット探索を完全にスキップできる
         if !windows_active && bld_mode == 0 {
             if !obj_on {
-                self.render_scanline_painter(ly, mode, None);
+                self.render_scanline_painter(ly, mode, None, out);
                 return;
             }
             let mut obj_color = [TRANSPARENT; WIDTH];
@@ -314,10 +481,10 @@ impl Ppu {
                 &mut obj_win,
             );
             if !meta.has_semi || (self.bldcnt & 0x3F00) == 0 {
-                self.render_scanline_painter(ly, mode, Some((&obj_color, &obj_prio, meta)));
+                self.render_scanline_painter(ly, mode, Some((&obj_color, &obj_prio, meta)), out);
                 return;
             }
-            self.render_scanline_full(ly, mode, &obj_color, &obj_prio, &obj_semi, &obj_win);
+            self.render_scanline_full(ly, mode, &obj_color, &obj_prio, &obj_semi, &obj_win, out);
             return;
         }
 
@@ -328,19 +495,21 @@ impl Ppu {
         if obj_on {
             self.render_objs(ly, &mut obj_color, &mut obj_prio, &mut obj_semi, &mut obj_win);
         }
-        self.render_scanline_full(ly, mode, &obj_color, &obj_prio, &obj_semi, &obj_win);
+        self.render_scanline_full(ly, mode, &obj_color, &obj_prio, &obj_semi, &obj_win, out);
     }
 
     /// ウィンドウ・色特殊効果なし時の高速パス（Painter's algorithm）。
-    /// バックドロップで塗った後、優先度 3→0 の昇順（同一優先度では BG3→BG0→OBJ）で直接上書きする。
+    /// バックドロップで塗った後、優先度 3→0 の降順（同一優先度では BG3→BG0→OBJ）で直接上書きする。
     fn render_scanline_painter(
-        &mut self,
+        &self,
         ly: usize,
         mode: u16,
         objs: Option<(&[u16; WIDTH], &[u8; WIDTH], ObjLineMeta)>,
+        fb_row: &mut [u16; WIDTH],
     ) {
         let dispcnt = self.dispcnt;
-        let backdrop = self.pal_u16[0];
+        let pal_out = self.pal_painter;
+        let backdrop = pal_out[0];
         let bgcnt = self.bgcnt;
         let bghofs = self.bghofs;
         let bgvofs = self.bgvofs;
@@ -348,10 +517,7 @@ impl Ppu {
         let bgpc = self.bgpc;
         let bgx_int = self.bgx_int;
         let bgy_int = self.bgy_int;
-        let vram = &*self.vram;
-        let pal_u16 = &self.pal_u16;
-        let fb_row: &mut [u16; WIDTH] =
-            (&mut self.framebuffer[ly * WIDTH..ly * WIDTH + WIDTH]).try_into().unwrap();
+        let vram = self.vram;
 
         fb_row.fill(backdrop);
 
@@ -368,23 +534,23 @@ impl Ppu {
             for &n in bg_order {
                 if dispcnt & (0x100 << n) != 0 && (bgcnt[n] & 3) as u8 == prio {
                     match mode {
-                        0 => render_text_bg_raw(vram, pal_u16, bgcnt[n], bghofs[n], bgvofs[n], ly, fb_row),
+                        0 => render_text_bg_raw(vram, pal_out, bgcnt[n], bghofs[n], bgvofs[n], ly, fb_row),
                         1 => {
                             if n < 2 {
-                                render_text_bg_raw(vram, pal_u16, bgcnt[n], bghofs[n], bgvofs[n], ly, fb_row);
+                                render_text_bg_raw(vram, pal_out, bgcnt[n], bghofs[n], bgvofs[n], ly, fb_row);
                             } else {
                                 render_affine_bg_raw(
-                                    vram, pal_u16, bgcnt[2], bgpa[0], bgpc[0], bgx_int[0], bgy_int[0], fb_row,
+                                    vram, pal_out, bgcnt[2], bgpa[0], bgpc[0], bgx_int[0], bgy_int[0], fb_row,
                                 );
                             }
                         }
                         2 => {
                             let i = n - 2;
                             render_affine_bg_raw(
-                                vram, pal_u16, bgcnt[n], bgpa[i], bgpc[i], bgx_int[i], bgy_int[i], fb_row,
+                                vram, pal_out, bgcnt[n], bgpa[i], bgpc[i], bgx_int[i], bgy_int[i], fb_row,
                             );
                         }
-                        3..=5 => render_bitmap_raw(vram, pal_u16, dispcnt, mode, ly, fb_row),
+                        3..=5 => render_bitmap_raw::<true>(vram, pal_out, dispcnt, mode, ly, fb_row),
                         _ => {}
                     }
                 }
@@ -393,7 +559,7 @@ impl Ppu {
                 if meta.prio_mask & (1 << prio) != 0 {
                     for x in meta.min_x..meta.max_x {
                         if obj_prio[x] == prio {
-                            fb_row[x] = obj_color[x];
+                            fb_row[x] = encode_color(obj_color[x]);
                         }
                     }
                 }
@@ -401,21 +567,23 @@ impl Ppu {
         }
     }
 
-    /// ウィンドウ・ブレンディング・半透明 OBJ 対応のフル合成パス。
+    /// ウィンドウ・ブレンディング・半透明 OBJ 対応のフル合成パス（RGB555 空間で厳密合成し最後に出力形式へ変換）。
+    #[allow(clippy::too_many_arguments)]
     fn render_scanline_full(
-        &mut self,
+        &self,
         ly: usize,
         mode: u16,
         obj_color: &[u16; WIDTH],
         obj_prio: &[u8; WIDTH],
         obj_semi: &[bool; WIDTH],
         obj_win: &[bool; WIDTH],
+        fb_row: &mut [u16; WIDTH],
     ) {
         let dispcnt = self.dispcnt;
         let mut bg = [[TRANSPARENT; WIDTH]; 4];
         let bg_on = |n: usize| dispcnt & (0x100 << n) != 0;
-        let vram = &*self.vram;
-        let pal_u16 = &self.pal_u16;
+        let vram = self.vram;
+        let pal_u16 = self.pal_u16;
         match mode {
             0 => {
                 for n in 0..4 {
@@ -454,7 +622,7 @@ impl Ppu {
             }
             3..=5 => {
                 if bg_on(2) {
-                    render_bitmap_raw(vram, pal_u16, dispcnt, mode, ly, &mut bg[2]);
+                    render_bitmap_raw::<false>(vram, pal_u16, dispcnt, mode, ly, &mut bg[2]);
                 }
             }
             _ => {}
@@ -515,7 +683,6 @@ impl Ppu {
         let bldy = (self.bldy as u32).min(16);
         let active_bgs = &sorted_bgs[..bg_count];
 
-        let fb_row = &mut self.framebuffer[ly * WIDTH..][..WIDTH];
         for x in 0..WIDTH {
             let ctl = if windows_active { win_ctl[x] } else { 0x3F };
             let enable = ctl & 0x1F;
@@ -577,7 +744,7 @@ impl Ppu {
                     }
                 }
             }
-            fb_row[x] = color;
+            fb_row[x] = encode_color(color);
         }
     }
 
@@ -595,9 +762,9 @@ impl Ppu {
             min_x: WIDTH,
             max_x: 0,
         };
-        let oam = &*self.oam;
-        let vram = &*self.vram;
-        let pal_u16 = &self.pal_u16;
+        let oam = self.oam;
+        let vram = self.vram;
+        let pal_u16 = self.pal_u16;
         let map_1d = self.dispcnt & 0x40 != 0;
         let bitmap_mode = self.bitmap_mode();
         let ly_i32 = ly as i32;
@@ -1001,7 +1168,7 @@ fn render_affine_bg_raw(
     }
 }
 
-fn render_bitmap_raw(
+fn render_bitmap_raw<const ENCODE: bool>(
     vram: &[u8],
     pal_u16: &[u16; 512],
     dispcnt: u16,
@@ -1015,7 +1182,8 @@ fn render_bitmap_raw(
         3 => {
             let src = &vram[ly * WIDTH * 2..][..WIDTH * 2];
             for (dst, px) in buf.iter_mut().zip(src.chunks_exact(2)) {
-                *dst = u16::from_le_bytes([px[0], px[1]]) & 0x7FFF;
+                let c = u16::from_le_bytes([px[0], px[1]]) & 0x7FFF;
+                *dst = if ENCODE { encode_color(c) } else { c };
             }
         }
         4 => {
@@ -1031,7 +1199,8 @@ fn render_bitmap_raw(
             if ly < 128 {
                 let src = &vram[page + ly * 160 * 2..][..160 * 2];
                 for (dst, px) in buf[..160].iter_mut().zip(src.chunks_exact(2)) {
-                    *dst = u16::from_le_bytes([px[0], px[1]]) & 0x7FFF;
+                    let c = u16::from_le_bytes([px[0], px[1]]) & 0x7FFF;
+                    *dst = if ENCODE { encode_color(c) } else { c };
                 }
             }
         }

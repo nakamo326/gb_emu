@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use crate::bus::Bus;
 use crate::cpu::Cpu;
 use crate::cpu::swi::BIOS_IRQ_FLAGS;
+use crate::ppu::{Ppu, PpuEvents, ScanlineSink};
 
 pub const CYCLES_PER_FRAME: u32 = 280_896;
 /// 16.777216 MHz
@@ -33,7 +34,18 @@ impl Gba {
     }
 
     /// 1 命令（halt 中は数サイクル）進める。フレーム完成で true を返す。
+    #[cfg(not(feature = "scanline-only"))]
     pub fn step(&mut self) -> bool {
+        self.step_inner(|ppu, cycles| ppu.step(cycles))
+    }
+
+    /// 1 命令（halt 中は数サイクル）進め、可視スキャンラインを `sink` へ直出力する。
+    pub fn step_with_sink<S: ScanlineSink>(&mut self, sink: &mut S) -> bool {
+        self.step_inner(|ppu, cycles| ppu.step_with_sink(cycles, sink))
+    }
+
+    #[inline(always)]
+    fn step_inner<F: FnMut(&mut Ppu, u32) -> PpuEvents>(&mut self, mut step_ppu: F) -> bool {
         let pending = self.bus.ie & self.bus.if_ != 0;
         if pending {
             self.cpu.halted = false;
@@ -63,7 +75,7 @@ impl Gba {
 
         self.bus.dma_service();
         self.bus.if_ |= self.bus.timers.step(cycles);
-        let ev = self.bus.ppu.step(cycles);
+        let ev = step_ppu(&mut self.bus.ppu, cycles);
         self.bus.if_ |= ev.irq;
         if ev.vblank_dma {
             self.bus.dma_trigger(1);
@@ -75,12 +87,25 @@ impl Gba {
         ev.frame_done
     }
 
-    /// イベント駆動バッチ実行で 1 フレーム分を進める。
+    /// イベント駆動バッチ実行で 1 フレーム分を進める（内部フレームバッファ描画）。
     ///
     /// PPU の次イベント（HBlank 開始 / ライン終端）およびタイマーの次オーバーフロー境界まで
     /// CPU を一括実行し、境界や状態変化時（DMA/Timer/IRQ/HALT）のみ周辺を更新する。
     /// 挙動は [`Gba::step`] の 1 命令刻み実行と完全一致する。
+    #[cfg(not(feature = "scanline-only"))]
     pub fn run_frame(&mut self) {
+        self.run_frame_inner(|ppu, cycles| ppu.step(cycles));
+    }
+
+    /// イベント駆動バッチ実行で 1 フレーム分を進め、可視スキャンラインごとに `sink` へ直出力する。
+    ///
+    /// 76.8KB 内部フレームバッファを経由せず 1 ライン (480B) 単位で LCD/DMA へ送出できる。
+    pub fn run_frame_with_sink<S: ScanlineSink>(&mut self, sink: &mut S) {
+        self.run_frame_inner(|ppu, cycles| ppu.step_with_sink(cycles, sink));
+    }
+
+    #[inline(always)]
+    fn run_frame_inner<F: FnMut(&mut Ppu, u32) -> PpuEvents>(&mut self, mut step_ppu: F) {
         loop {
             // 1. 割り込み・IntrWait・HALT 要求・保留 DMA のチェック
             let pending_irq = self.bus.ie & self.bus.if_ != 0;
@@ -121,7 +146,7 @@ impl Gba {
                 }
                 // 境界を踏む 1 ステップ（16 サイクル）
                 self.bus.if_ |= self.bus.timers.step(16);
-                let ev = self.bus.ppu.step(16);
+                let ev = step_ppu(&mut self.bus.ppu, 16);
                 self.bus.if_ |= ev.irq;
                 if ev.vblank_dma {
                     self.bus.dma_trigger(1);
@@ -145,7 +170,7 @@ impl Gba {
                 let cycles = self.cpu.step(&mut self.bus);
                 self.bus.dma_service();
                 self.bus.if_ |= self.bus.timers.step(cycles);
-                let ev = self.bus.ppu.step(cycles);
+                let ev = step_ppu(&mut self.bus.ppu, cycles);
                 self.bus.if_ |= ev.irq;
                 if ev.vblank_dma {
                     self.bus.dma_trigger(1);
@@ -174,7 +199,7 @@ impl Gba {
             // バッチ終了後に DMA / Timer / PPU を一括同期
             self.bus.dma_service();
             self.bus.flush_timers();
-            let ev = self.bus.ppu.step(elapsed);
+            let ev = step_ppu(&mut self.bus.ppu, elapsed);
             self.bus.if_ |= ev.irq;
             if ev.vblank_dma {
                 self.bus.dma_trigger(1);
@@ -189,7 +214,8 @@ impl Gba {
         }
     }
 
-    /// 240x160 の RGB555 フレームバッファ。
+    /// 240x160 のフレームバッファ（デフォルトは RGB555、`rgb565-output` 有効時は RGB565）。
+    #[cfg(not(feature = "scanline-only"))]
     pub fn framebuffer(&self) -> &[u16] {
         &self.bus.ppu.framebuffer
     }
