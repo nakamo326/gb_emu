@@ -1,11 +1,14 @@
 /// CGB: 32KB WRAM（バンク 0 固定 0xC000–0xCFFF + バンク 1–7 を SVBK で 0xD000–0xDFFF に切替）
 /// DMG: 8KB 相当（バンク 0 + バンク 1 固定）
+///
+/// 即値オフセットで届くよう、大きな `data` は末尾に置く（[`crate::mmu::Mmu`] と同じ理由）。
+#[repr(C)]
 pub struct WRam {
-    data: [u8; 0x8000],
-    /// 現在選択中のバンク番号（1–7、0 を書いたら 1 として扱う）
-    svbk: u8,
     /// `svbk * 0x1000` を事前計算した 0xD000 域のベースオフセット（0x1000..=0x7000）
     bank1_offset: usize,
+    /// 現在選択中のバンク番号（1–7、0 を書いたら 1 として扱う）
+    svbk: u8,
+    data: [u8; 0x8000],
 }
 
 impl WRam {
@@ -96,6 +99,14 @@ impl WRam {
     fn write16_cross(&mut self, addr: u16, val: u16) {
         self.write(addr.wrapping_add(1), (val >> 8) as u8);
         self.write(addr, val as u8);
+    }
+
+    /// 16 バイト境界の `addr` (`0xC000..=0xFDFF`) から始まる 16 バイト（HDMA の 1 ブロック）。
+    #[inline(always)]
+    pub fn block(&self, addr: u16) -> &[u8; 16] {
+        let base = if (addr & 0x1000) == 0 { 0 } else { self.bank1_offset };
+        let off = (base | (addr as usize & 0x0FF0)) & 0x7FF0;
+        self.data[off..off + 16].try_into().unwrap()
     }
 
     /// 256 バイト境界 (`addr & 0xFF == 0`) から 160 バイト分の OAM DMA ソーススライスを返す。

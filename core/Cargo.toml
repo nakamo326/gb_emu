@@ -12,3 +12,6 @@ default = []
 test-harness = []
 # PPU の出力バッファを GBC ネイティブ RGB555 ではなく LCD 向け RGB565 で直接生成する（Teensy 向け）
 rgb565-output = []
+
+[dev-dependencies]
+png = "0.18"

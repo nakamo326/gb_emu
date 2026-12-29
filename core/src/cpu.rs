@@ -110,6 +110,13 @@ impl Cpu {
         (self.regs.a(), self.regs.hl(), self.regs.sp)
     }
 
+    /// 全レジスタ (AF, BC, DE, HL, SP, PC)。
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> [u16; 6] {
+        let r = &self.regs;
+        [r.af(), r.bc(), r.de(), r.hl(), r.sp, r.pc]
+    }
+
     /// 次のオペコードを先読みする（実機同様のオーバーラップ fetch）
     #[inline(always)]
     pub fn fetch<B: MemoryBus>(&mut self, bus: &B) {

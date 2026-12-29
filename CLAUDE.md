@@ -19,6 +19,13 @@ cargo test
 cargo check
 ```
 
+高速パス（`run_frame`）を変更したら、差分ファジングのシードを増やして `step()` との一致を確認し、効果は `tools/m7_bench`（QEMU 上の Cortex-M7 命令数）で測る。
+
+```bash
+FUZZ_BASE=1000000 FUZZ_SEEDS=5000 cargo test -p gb-core --release fuzz
+cd tools/m7_bench && cargo run --release
+```
+
 実行には作業ディレクトリに `dmg_bootrom.bin` が必要。起動時に `test_rom.gb` または `cpu_instrs.gb` があれば自動ロードする。
 
 ## アーキテクチャ

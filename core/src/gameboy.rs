@@ -21,14 +21,17 @@ pub struct StepResult {
 ///
 /// タイミング駆動（M-cycle 周期のスリープ等）は行わず、[`GameBoy::step`] を
 /// 各プラットフォームの main ループが必要なペースで呼ぶ。
+///
+/// 毎命令触れる `cpu` と `mmu` の先頭部が即値オフセットで届くよう、この順に固定する（[`Mmu`] と同じ理由）。
+#[repr(C)]
 pub struct GameBoy<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> {
     cpu: Cpu,
-    mmu: Mmu<C>,
-    display: D,
-    audio: A,
-    input: I,
     /// CGB ダブルスピード時に PPU/APU を 1 step おきに進めるための位相フラグ。
     av_phase: bool,
+    mmu: Mmu<C>,
+    input: I,
+    audio: A,
+    display: D,
 }
 
 impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A, I> {
@@ -88,6 +91,11 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         }
     }
 
+    #[cfg(all(test, not(feature = "rgb565-output")))]
+    pub(crate) fn mmu_mut(&mut self) -> &mut Mmu<C> {
+        &mut self.mmu
+    }
+
     /// MMU への不変参照（test-harness の出力監視等に使用）。
     pub fn mmu(&self) -> &Mmu<C> {
         &self.mmu
@@ -106,6 +114,16 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     /// デバッグ用: CPU の (A, HL, SP)。
     pub fn debug_regs(&self) -> (u8, u16, u16) {
         self.cpu.debug_regs()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn audio_mut(&mut self) -> &mut A {
+        &mut self.audio
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cpu_snapshot(&self) -> [u16; 6] {
+        self.cpu.snapshot()
     }
 
     /// `cpu_cycles` CPU M-cycle 分だけ Timer と PPU を一括進行し、経過した AV サイクル数と
@@ -160,7 +178,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 self.mmu.if_ |= 0x02;
             }
             if self.mmu.ppu.hblank_trigger {
-                self.mmu.step_hblank_dma();
+                self.step_hblank_dma(pending_apu);
             }
         }
         if *pending_apu >= 1024 {
@@ -170,6 +188,17 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             *pending_apu = 0;
         }
         (frame_ready, quit)
+    }
+
+    /// HBlank DMA を 1 ブロック進める。転送元が I/O 域なら APU レジスタも読むため、先に同期する。
+    #[inline(always)]
+    fn step_hblank_dma(&mut self, pending_apu: &mut u32) {
+        if self.mmu.hblank_dma_reads_io() && *pending_apu > 0 {
+            self.mmu.cancel_cart_prefetch();
+            self.mmu.apu.advance(*pending_apu, &mut self.audio);
+            *pending_apu = 0;
+        }
+        self.mmu.step_hblank_dma();
     }
 
     /// VSync (フレーム完成・60Hz) 時の APU フラッシュ・画面描画・入力ポーリング。
@@ -225,7 +254,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                         self.mmu.if_ |= 0x02;
                     }
                     if self.mmu.ppu.hblank_trigger {
-                        self.mmu.step_hblank_dma();
+                        self.step_hblank_dma(pending_apu);
                     }
                     return Some(StepResult {
                         frame_ready: true,
@@ -242,7 +271,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                     self.mmu.if_ |= 0x02;
                 }
                 if self.mmu.ppu.hblank_trigger {
-                    self.mmu.step_hblank_dma();
+                    self.step_hblank_dma(pending_apu);
                 }
                 if *pending_apu >= 1024 {
                     self.mmu.apu.advance(*pending_apu, &mut self.audio);

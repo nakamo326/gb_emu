@@ -33,16 +33,12 @@ pub trait MemoryBus {
     fn read_rom(&self, addr: u16) -> u8 {
         self.read(addr)
     }
-    /// PPU レジスタ (`0xFF40..=0xFF4B`) の直通読み出し（`reg` は下位バイト `0x40..=0x4B`）。
-    #[inline(always)]
-    fn read_ppu_reg(&self, reg: u8) -> u8 {
-        self.read(0xFF00 | reg as u16)
-    }
-    /// PPU レジスタ (`0xFF42/0xFF43/0xFF47..=0xFF4B`) の直通書き込み（`reg` は下位バイト）。
-    #[inline(always)]
-    fn write_ppu_reg(&mut self, reg: u8, val: u8) {
-        self.write(0xFF00 | reg as u16, val);
-    }
+    /// 次の Timer / PPU イベントまで値が不変で、読み出し副作用もない番地だけを読み出す。
+    /// Timer・APU など時間とともに変わるレジスタは `None`（呼び出し側が周辺回路を同期して読む）。
+    fn read_stable(&self, addr: u16) -> Option<u8>;
+    /// 次の Timer / PPU イベントの時刻や割り込み要求に影響しない番地だけに書き込む。
+    /// 影響しうるレジスタなら何もせず `false`。
+    fn write_stable(&mut self, addr: u16, val: u8) -> bool;
     /// WRAM/Echo 域 (`0xC000..=0xFDFE`) の 16bit 直通読み出し（スタック操作高速化用）。
     #[inline(always)]
     fn read_wram16(&self, addr: u16) -> u16 {
@@ -63,15 +59,67 @@ pub trait MemoryBus {
     fn perform_speed_switch(&mut self);
 }
 
+/// 0xFF00..=0xFFFF の各番地に 1bit を割り当てた集合を作る。
+const fn io_set(ranges: &[(u8, u8)]) -> [u32; 8] {
+    let mut set = [0u32; 8];
+    let mut i = 0;
+    while i < ranges.len() {
+        let mut r = ranges[i].0 as usize;
+        while r <= ranges[i].1 as usize {
+            set[r >> 5] |= 1 << (r & 31);
+            r += 1;
+        }
+        i += 1;
+    }
+    set
+}
+
+#[inline(always)]
+fn io_bit(set: &[u32; 8], addr: u16) -> bool {
+    let r = (addr & 0xFF) as usize;
+    set[r >> 5] >> (r & 31) & 1 != 0
+}
+
+/// 次の Timer / PPU イベントまで値が変わらない I/O レジスタ。
+/// DIV/TIMA (0x04–0x05) と APU (0x10–0x3F) はサイクルごとに進むため含めない。
+static IO_READ_STABLE: [u32; 8] = io_set(&[
+    (0x00, 0x02), // P1 / SB / SC（ボタン状態はフレーム完成時にしか更新されない）
+    (0x0F, 0x0F), // IF
+    (0x40, 0x4B), // PPU レジスタ
+    (0x4D, 0x4D), // KEY1
+    (0x4F, 0x4F), // VBK
+    (0x51, 0x55), // HDMA
+    (0x68, 0x6C), // CGB パレット / OPRI
+    (0x70, 0x70), // SVBK
+    (0xFF, 0xFF), // IE
+]);
+
+/// 書き込んでも次の Timer / PPU イベントの時刻・割り込み要求が変わらない I/O レジスタ。
+/// - LCDC (0x40) と OAM DMA (0x46) は値次第なので [`Mmu::write_stable_slow`] で個別判定する。
+/// - HDMA5 (0x55) は HBlank DMA の開始で `run_fast` の境界またぎ可否が変わるため含めない。
+/// - IF / IE は書き込み直後に割り込みが成立しうるため含めない。
+static IO_WRITE_STABLE: [u32; 8] = io_set(&[
+    (0x00, 0x01), // P1 / SB
+    (0x41, 0x43), // STAT / SCY / SCX
+    (0x45, 0x45), // LYC
+    (0x47, 0x4B), // DMG パレット / WY / WX
+    (0x4D, 0x4D), // KEY1（速度が変わるのは STOP 実行時）
+    (0x4F, 0x4F), // VBK
+    (0x51, 0x54), // HDMA 転送元・先
+    (0x68, 0x6C), // CGB パレット / OPRI
+    (0x70, 0x70), // SVBK
+]);
+
+/// フィールド順は意図的: ARM のロード/ストア即値オフセットは 4KB までしか届かないため、
+/// 毎命令触れる小さなフィールドを先頭に集め、大きな配列を持つ `wram` / `ppu` を末尾に置く。
+/// 既定の `repr(Rust)` では並びが保証されず、97KB 先への `movw/movt` が各所に展開される。
+#[repr(C)]
 pub struct Mmu<C: CartridgeBus> {
-    pub bootrom: Bootrom,
-    pub cart: C,
-    pub wram: WRam,
-    pub hram: HRam,
-    pub ppu: Ppu,
     pub timer: Timer,
-    pub joypad: Joypad,
-    pub apu: Apu,
+    /// 割り込みフラグ (0xFF0F)
+    pub if_: u8,
+    /// 割り込み許可 (0xFFFF)
+    pub ie: u8,
     /// CGB モードで動作しているか
     pub cgb_mode: bool,
     /// KEY1 (0xFF4D): bit7=現在の速度(0=通常, 1=倍速), bit0=切替準備
@@ -84,12 +132,15 @@ pub struct Mmu<C: CartridgeBus> {
     hdma_remaining: u8,
     /// true = HBlank DMA、false = 汎用 DMA（汎用は即座に完了するので状態は不要）
     hdma_hblank_mode: bool,
-    /// 割り込みフラグ (0xFF0F)
-    pub if_: u8,
-    /// 割り込み許可 (0xFFFF)
-    pub ie: u8,
     /// シリアルデータ (0xFF01)
     serial_data: u8,
+    pub joypad: Joypad,
+    pub cart: C,
+    pub hram: HRam,
+    pub bootrom: Bootrom,
+    pub apu: Apu,
+    pub wram: WRam,
+    pub ppu: Ppu,
     /// blargg テスト ROM の出力監視（host のみ）
     #[cfg(feature = "test-harness")]
     pub test: TestHarness,
@@ -177,10 +228,37 @@ impl<C: CartridgeBus> Mmu<C> {
         self.hdma_hblank_mode && self.hdma_remaining > 0
     }
 
+    /// 進行中の HBlank DMA の転送元が I/O レジスタ域か。
+    #[inline(always)]
+    pub fn hblank_dma_reads_io(&self) -> bool {
+        self.has_pending_hblank_dma() && self.hdma_src >= 0xFF00
+    }
+
     /// 実カートリッジの先行アドレス発行（プリフェッチ）を解除する。
     #[inline(always)]
     pub fn cancel_cart_prefetch(&self) {
         self.cart.cancel_prefetch();
+    }
+
+    /// HDMA の 1 ブロック (16 バイト) を VRAM オフセット `dst` へ転送する。`src` / `dst` は 16 バイト境界。
+    fn copy_hdma_block(&mut self, src: u16, dst: u16) {
+        let Some(vram) = self.ppu.vram_block_mut(dst) else {
+            return;
+        };
+        match src {
+            0x0100..=0x7FFF => {
+                for (i, byte) in vram.iter_mut().enumerate() {
+                    *byte = self.cart.read_rom(src + i as u16);
+                }
+            }
+            0xC000..=0xFDFF => *vram = *self.wram.block(src),
+            _ => {
+                let block: [u8; 16] = core::array::from_fn(|i| self.read(src + i as u16));
+                if let Some(vram) = self.ppu.vram_block_mut(dst) {
+                    *vram = block;
+                }
+            }
+        }
     }
 
     /// HBlank タイミングで 16 バイトブロックを VRAM に転送する（HBlank DMA）。
@@ -189,12 +267,7 @@ impl<C: CartridgeBus> Mmu<C> {
         if !self.hdma_hblank_mode || self.hdma_remaining == 0 {
             return;
         }
-        let src = self.hdma_src;
-        let dst = 0x8000 | self.hdma_dst;
-        for i in 0..16u16 {
-            let byte = self.read(src + i);
-            self.ppu.write(dst + i, byte);
-        }
+        self.copy_hdma_block(self.hdma_src, self.hdma_dst);
         self.hdma_src = self.hdma_src.wrapping_add(16);
         self.hdma_dst = (self.hdma_dst.wrapping_add(16)) & 0x1FF0;
         self.hdma_remaining -= 1;
@@ -332,6 +405,39 @@ impl<C: CartridgeBus> Mmu<C> {
         }
     }
 
+    #[inline(never)]
+    fn read_stable_slow(&self, addr: u16) -> Option<u8> {
+        if (0x8000..0xA000).contains(&addr) {
+            return Some(self.ppu.read_vram(addr));
+        }
+        if addr >= 0xFF00 && !io_bit(&IO_READ_STABLE, addr) {
+            return None;
+        }
+        Some(self.read(addr))
+    }
+
+    #[inline(never)]
+    fn write_stable_slow(&mut self, addr: u16, val: u8) -> bool {
+        if (0x8000..0xA000).contains(&addr) {
+            self.ppu.write_vram(addr, val);
+            return true;
+        }
+        if addr >= 0xFF00 {
+            let stable = match addr {
+                // LCDC は LCD の ON/OFF が変わらない限り、次の描画で参照されるだけ
+                0xFF40 => (self.ppu.lcdc() ^ val) & 0x80 == 0,
+                // I/O 域を転送元にした OAM DMA は DIV / TIMA / APU を読んでしまう
+                0xFF46 => val != 0xFF,
+                _ => io_bit(&IO_WRITE_STABLE, addr),
+            };
+            if !stable {
+                return false;
+            }
+        }
+        self.write(addr, val);
+        true
+    }
+
     #[inline(always)]
     pub fn write(&mut self, addr: u16, val: u8) {
         if addr.wrapping_sub(0xC000) < 0x3E00 {
@@ -400,12 +506,10 @@ impl<C: CartridgeBus> Mmu<C> {
                         // 汎用 DMA: 全ブロックを即時転送
                         let blocks = (val & 0x7F) as u16 + 1;
                         for b in 0..blocks {
-                            let src = self.hdma_src + b * 16;
-                            let dst = 0x8000 | (self.hdma_dst + b * 16);
-                            for i in 0..16u16 {
-                                let byte = self.read(src + i);
-                                self.ppu.write(dst + i, byte);
-                            }
+                            self.copy_hdma_block(
+                                self.hdma_src.wrapping_add(b * 16),
+                                self.hdma_dst + b * 16,
+                            );
                         }
                         self.hdma_src = self.hdma_src.wrapping_add(blocks * 16);
                         self.hdma_dst = (self.hdma_dst.wrapping_add(blocks * 16)) & 0x1FF0;
@@ -518,12 +622,29 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
         self.cart.read_rom(addr)
     }
     #[inline(always)]
-    fn read_ppu_reg(&self, reg: u8) -> u8 {
-        self.ppu.read(0xFF00 | reg as u16)
+    fn read_stable(&self, addr: u16) -> Option<u8> {
+        if (0x0100..0x8000).contains(&addr) {
+            return Some(self.cart.read_rom(addr));
+        }
+        if addr.wrapping_sub(0xC000) < 0x3E00 {
+            return Some(self.wram.read(addr));
+        }
+        if addr.wrapping_sub(0xFF80) < 0x7F {
+            return Some(self.hram.read(addr));
+        }
+        self.read_stable_slow(addr)
     }
     #[inline(always)]
-    fn write_ppu_reg(&mut self, reg: u8, val: u8) {
-        self.ppu.write(0xFF00 | reg as u16, val);
+    fn write_stable(&mut self, addr: u16, val: u8) -> bool {
+        if addr.wrapping_sub(0xC000) < 0x3E00 {
+            self.wram.write(addr, val);
+            return true;
+        }
+        if addr.wrapping_sub(0xFF80) < 0x7F {
+            self.hram.write(addr, val);
+            return true;
+        }
+        self.write_stable_slow(addr, val)
     }
     #[inline(always)]
     fn read_wram16(&self, addr: u16) -> u16 {

@@ -1,0 +1,23 @@
+[package]
+name = "m7-bench"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "m7-bench"
+test = false
+bench = false
+
+[dependencies]
+gb-core = { path = "../../core", features = ["rgb565-output"] }
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+cortex-m-semihosting = "0.5"
+panic-semihosting = "0.6"
+
+# teensy/Cargo.toml と同じ最適化条件で測る。
+[profile.release]
+codegen-units = 1
+debug = true
+lto = true
+opt-level = 3

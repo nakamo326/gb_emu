@@ -1,8 +1,13 @@
 #![cfg_attr(not(test), no_std)]
 
+// 正解画像は RGB555 と対応するため、RGB565 出力では比較しない
+#[cfg(all(test, not(feature = "rgb565-output")))]
+mod acid2_tests;
 pub mod apu;
 pub mod bootrom;
 pub mod cpu;
+#[cfg(test)]
+mod fuzz_tests;
 pub mod gameboy;
 pub mod hram;
 pub mod input;
