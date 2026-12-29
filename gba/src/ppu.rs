@@ -461,67 +461,114 @@ impl Ppu {
         }
 
         let backdrop = self.pal_u16[0];
-        // このモードで有効になり得る BG（優先度タイの解決を BG 番号順で行うため昇順）
+        // 有効かつこのモードで描画される BG だけを (prio_key = (prio << 3) | (n + 1)) 昇順に事前ソート
         let bg_avail: &[usize] = match mode {
             0 => &[0, 1, 2, 3],
             1 => &[0, 1, 2],
             2 => &[2, 3],
             _ => &[2],
         };
+        let mut sorted_bgs = [(0u8, 0usize); 4];
+        let mut bg_count = 0usize;
+        for &n in bg_avail {
+            if bg_on(n) {
+                let key = ((self.bgcnt[n] & 3) as u8) << 3 | (n as u8 + 1);
+                sorted_bgs[bg_count] = (key, n);
+                bg_count += 1;
+            }
+        }
+        // 最大 4 要素の挿入ソート
+        for i in 1..bg_count {
+            let item = sorted_bgs[i];
+            let mut j = i;
+            while j > 0 && sorted_bgs[j - 1].0 > item.0 {
+                sorted_bgs[j] = sorted_bgs[j - 1];
+                j -= 1;
+            }
+            sorted_bgs[j] = item;
+        }
+
         let windows_active = dispcnt & 0xE000 != 0;
-        let bgcnt = self.bgcnt;
+        let mut win_ctl = [0x3Fu8; WIDTH];
+        if windows_active {
+            win_ctl.fill((self.winout & 0x3F) as u8);
+            if dispcnt & 0x8000 != 0 {
+                let ow = ((self.winout >> 8) & 0x3F) as u8;
+                for x in 0..WIDTH {
+                    if obj_win[x] {
+                        win_ctl[x] = ow;
+                    }
+                }
+            }
+            if dispcnt & 0x4000 != 0 && in_window_v(self.win1v, ly) {
+                fill_window_h(&mut win_ctl, self.win1h, ((self.winin >> 8) & 0x3F) as u8);
+            }
+            if dispcnt & 0x2000 != 0 && in_window_v(self.win0v, ly) {
+                fill_window_h(&mut win_ctl, self.win0h, (self.winin & 0x3F) as u8);
+            }
+        }
+
         let bldcnt = self.bldcnt;
         let bld_mode = (bldcnt >> 6) & 3;
         let eva = (self.bldalpha & 0x1F).min(16) as u32;
         let evb = (self.bldalpha >> 8 & 0x1F).min(16) as u32;
-        let bldy = self.bldy as u32;
-        let (win0h, win1h, win0v, win1v, winin, winout) =
-            (self.win0h, self.win1h, self.win0v, self.win1v, self.winin, self.winout);
+        let bldy = (self.bldy as u32).min(16);
+        let active_bgs = &sorted_bgs[..bg_count];
 
         let fb_row = &mut self.framebuffer[ly * WIDTH..][..WIDTH];
         for x in 0..WIDTH {
-            let (enable, blend_ok) = if windows_active {
-                window_ctl_raw(dispcnt, win0h, win1h, win0v, win1v, winin, winout, x, ly, obj_win[x])
-            } else {
-                (0x3F, true)
-            };
+            let ctl = if windows_active { win_ctl[x] } else { 0x3F };
+            let enable = ctl & 0x1F;
+            let blend_ok = ctl & 0x20 != 0;
 
-            // 優先度順に最前面と 2 番目のレイヤーを求める（レイヤー番号: 0-3=BG, 4=OBJ, 5=バックドロップ）
-            let mut layers = [(backdrop, 5usize); 2];
-            let mut found = 0;
-            'search: for prio in 0..4u8 {
-                if enable & 0x10 != 0 && obj_prio[x] == prio && obj_color[x] != TRANSPARENT {
-                    layers[found] = (obj_color[x], 4);
-                    found += 1;
-                    if found == 2 {
-                        break 'search;
-                    }
-                }
-                for &n in bg_avail {
-                    if enable & (1 << n) != 0
-                        && bgcnt[n] & 3 == prio as u16
-                        && bg[n][x] != TRANSPARENT
-                    {
-                        layers[found] = (bg[n][x], n);
-                        found += 1;
-                        if found == 2 {
-                            break 'search;
+            // 事前ソート済み BG から最前面・2 番目を取得し、最後に OBJ を優先度キーで挿入する
+            let mut top_color = backdrop;
+            let mut top_layer = 5usize;
+            let mut top_key = 255u8;
+            let mut bot_color = backdrop;
+            let mut bot_layer = 5usize;
+            let mut bot_key = 255u8;
+
+            for &(key, n) in active_bgs {
+                if enable & (1 << n) != 0 {
+                    let c = bg[n][x];
+                    if c != TRANSPARENT {
+                        if top_layer == 5 {
+                            top_color = c;
+                            top_layer = n;
+                            top_key = key;
+                        } else {
+                            bot_color = c;
+                            bot_layer = n;
+                            bot_key = key;
+                            break;
                         }
                     }
                 }
             }
 
-            let (top_color, top_layer) = layers[0];
-            let (bot_color, bot_layer) = layers[1];
-            let top_sel = bldcnt & (1 << top_layer) != 0;
-            let bot_sel = bldcnt & (0x100 << bot_layer) != 0;
+            let op = obj_prio[x];
+            if enable & 0x10 != 0 && op < 4 {
+                let obj_key = op << 3; // 同一優先度では常に BG0 (= prio<<3 | 1) より小さい
+                let oc = obj_color[x];
+                if obj_key < top_key {
+                    bot_color = top_color;
+                    bot_layer = top_layer;
+                    top_color = oc;
+                    top_layer = 4;
+                } else if obj_key < bot_key {
+                    bot_color = oc;
+                    bot_layer = 4;
+                }
+            }
 
             let mut color = top_color;
             if blend_ok {
+                let bot_sel = bldcnt & (0x100 << bot_layer) != 0;
                 if top_layer == 4 && obj_semi[x] && bot_sel {
                     // 半透明 OBJ は BLDCNT のモードに関係なく αブレンド
                     color = alpha_blend(top_color, bot_color, eva, evb);
-                } else if top_sel {
+                } else if bldcnt & (1 << top_layer) != 0 {
                     match bld_mode {
                         1 if bot_sel => color = alpha_blend(top_color, bot_color, eva, evb),
                         2 => color = fade(top_color, bldy, true),
@@ -911,28 +958,45 @@ fn render_affine_bg_raw(
 ) {
     let char_base = ((cnt >> 2 & 3) as usize) * 0x4000;
     let screen_base = ((cnt >> 8 & 0x1F) as usize) * 0x800;
-    let size = 128i32 << (cnt >> 14);
-    let wrap = cnt & 0x2000 != 0;
+    let size_shift = 7 + (cnt >> 14) as usize;
+    let size = 1i32 << size_shift;
+    let size_mask = size - 1;
+    let map_stride_shift = size_shift - 3;
+    let pa = pa as i32;
+    let pc = pc as i32;
+    // char_base <= 0xC000, tile <= 255 なので char_base + tile*64 + 63 <= 0xFFFF < 0x10000 が常に保証される
+    let tile_map = &vram[screen_base..];
+    let char_mem = &vram[char_base..];
 
-    for x in 0..WIDTH {
-        let mut px = fx >> 8;
-        let mut py = fy >> 8;
-        fx += pa as i32;
-        fy += pc as i32;
-        if wrap {
-            px &= size - 1;
-            py &= size - 1;
-        } else if px < 0 || px >= size || py < 0 || py >= size {
-            continue;
+    if cnt & 0x2000 != 0 {
+        for dst in buf.iter_mut() {
+            let px = ((fx >> 8) & size_mask) as usize;
+            let py = ((fy >> 8) & size_mask) as usize;
+            fx += pa;
+            fy += pc;
+            let tile = tile_map[((py >> 3) << map_stride_shift) + (px >> 3)] as usize;
+            let idx = char_mem[(tile << 6) + ((py & 7) << 3) + (px & 7)] as usize;
+            if idx != 0 {
+                *dst = pal_u16[idx];
+            }
         }
-        let tile = vram[screen_base + (py as usize / 8) * (size as usize / 8) + px as usize / 8] as usize;
-        let off = char_base + tile * 64 + (py as usize & 7) * 8 + (px as usize & 7);
-        if off >= 0x1_0000 {
-            continue;
-        }
-        let idx = vram[off] as usize;
-        if idx != 0 {
-            buf[x] = pal_u16[idx];
+    } else {
+        let size_u = size as u32;
+        for dst in buf.iter_mut() {
+            let px_i = fx >> 8;
+            let py_i = fy >> 8;
+            fx += pa;
+            fy += pc;
+            if (px_i as u32) >= size_u || (py_i as u32) >= size_u {
+                continue;
+            }
+            let px = px_i as usize;
+            let py = py_i as usize;
+            let tile = tile_map[((py >> 3) << map_stride_shift) + (px >> 3)] as usize;
+            let idx = char_mem[(tile << 6) + ((py & 7) << 3) + (px & 7)] as usize;
+            if idx != 0 {
+                *dst = pal_u16[idx];
+            }
         }
     }
 }
@@ -949,25 +1013,25 @@ fn render_bitmap_raw(
     let page = if dispcnt & 0x10 != 0 { 0xA000 } else { 0 };
     match mode {
         3 => {
-            for x in 0..WIDTH {
-                let off = (ly * WIDTH + x) * 2;
-                buf[x] = (vram[off] as u16 | (vram[off + 1] as u16) << 8) & 0x7FFF;
+            let src = &vram[ly * WIDTH * 2..][..WIDTH * 2];
+            for (dst, px) in buf.iter_mut().zip(src.chunks_exact(2)) {
+                *dst = u16::from_le_bytes([px[0], px[1]]) & 0x7FFF;
             }
         }
         4 => {
-            for x in 0..WIDTH {
-                let idx = vram[page + ly * WIDTH + x] as usize;
+            let src = &vram[page + ly * WIDTH..][..WIDTH];
+            for (dst, &idx) in buf.iter_mut().zip(src.iter()) {
                 if idx != 0 {
-                    buf[x] = pal_u16[idx];
+                    *dst = pal_u16[idx as usize];
                 }
             }
         }
         5 => {
             // 160x128 の縮小フレーム
             if ly < 128 {
-                for x in 0..160 {
-                    let off = page + (ly * 160 + x) * 2;
-                    buf[x] = (vram[off] as u16 | (vram[off + 1] as u16) << 8) & 0x7FFF;
+                let src = &vram[page + ly * 160 * 2..][..160 * 2];
+                for (dst, px) in buf[..160].iter_mut().zip(src.chunks_exact(2)) {
+                    *dst = u16::from_le_bytes([px[0], px[1]]) & 0x7FFF;
                 }
             }
         }
@@ -981,62 +1045,56 @@ const OBJ_SIZES: [[(i32, i32); 4]; 3] = [
     [(8, 16), (8, 32), (16, 32), (32, 64)],   // 縦長
 ];
 
-/// ウィンドウ判定。返り値: (レイヤー有効ビット bit0-4, 色特殊効果の可否)
-#[allow(clippy::too_many_arguments)]
+/// WINxV の垂直範囲判定（y1 > y2 のときは画面端をまたぐ）
 #[inline]
-fn window_ctl_raw(
-    dispcnt: u16,
-    win0h: u16,
-    win1h: u16,
-    win0v: u16,
-    win1v: u16,
-    winin: u16,
-    winout: u16,
-    x: usize,
-    y: usize,
-    obj_win: bool,
-) -> (u16, bool) {
-    let ctl = if dispcnt & 0x2000 != 0 && in_window(win0h, win0v, x, y) {
-        winin & 0x3F
-    } else if dispcnt & 0x4000 != 0 && in_window(win1h, win1v, x, y) {
-        winin >> 8
-    } else if dispcnt & 0x8000 != 0 && obj_win {
-        winout >> 8
-    } else {
-        winout & 0x3F
-    };
-    (ctl & 0x1F, ctl & 0x20 != 0)
-}
-
-/// WINxH/WINxV の範囲判定。x1 > x2 のときは画面端をまたぐ
-fn in_window(h: u16, v: u16, x: usize, y: usize) -> bool {
-    let (x1, x2) = ((h >> 8) as usize, (h & 0xFF) as usize);
+fn in_window_v(v: u16, y: usize) -> bool {
     let (y1, y2) = ((v >> 8) as usize, (v & 0xFF) as usize);
-    let in_h = if x1 <= x2 { x1 <= x && x < x2 } else { x >= x1 || x < x2 };
-    let in_v = if y1 <= y2 { y1 <= y && y < y2 } else { y >= y1 || y < y2 };
-    in_h && in_v
+    if y1 <= y2 { y1 <= y && y < y2 } else { y >= y1 || y < y2 }
 }
 
-fn alpha_blend(top: u16, bot: u16, eva: u32, evb: u32) -> u16 {
-    let mut out = 0u16;
-    for shift in [0, 5, 10] {
-        let a = (top >> shift & 0x1F) as u32;
-        let b = (bot >> shift & 0x1F) as u32;
-        out |= (((a * eva + b * evb) / 16).min(31) as u16) << shift;
+/// WINxH の水平範囲に対して制御バイトを一括設定する
+#[inline]
+fn fill_window_h(buf: &mut [u8; WIDTH], h: u16, ctl: u8) {
+    let x1 = (h >> 8) as usize;
+    let x2 = (h & 0xFF) as usize;
+    if x1 <= x2 {
+        let s = x1.min(WIDTH);
+        let e = x2.min(WIDTH);
+        buf[s..e].fill(ctl);
+    } else {
+        buf[..x2.min(WIDTH)].fill(ctl);
+        buf[x1.min(WIDTH)..].fill(ctl);
     }
-    out
+}
+
+#[inline(always)]
+fn alpha_blend(top: u16, bot: u16, eva: u32, evb: u32) -> u16 {
+    let r = ((((top & 0x1F) as u32) * eva + ((bot & 0x1F) as u32) * evb) >> 4).min(31);
+    let g = (((((top >> 5) & 0x1F) as u32) * eva + (((bot >> 5) & 0x1F) as u32) * evb) >> 4).min(31);
+    let b = (((((top >> 10) & 0x1F) as u32) * eva + (((bot >> 10) & 0x1F) as u32) * evb) >> 4).min(31);
+    (r | (g << 5) | (b << 10)) as u16
 }
 
 /// evy による白フェード（to_white=true）/ 黒フェード
+#[inline(always)]
 fn fade(color: u16, evy: u32, to_white: bool) -> u16 {
-    let evy = evy.min(16);
-    let mut out = 0u16;
-    for shift in [0, 5, 10] {
-        let c = (color >> shift & 0x1F) as u32;
-        let v = if to_white { c + (31 - c) * evy / 16 } else { c - c * evy / 16 };
-        out |= (v.min(31) as u16) << shift;
-    }
-    out
+    let r = (color & 0x1F) as u32;
+    let g = ((color >> 5) & 0x1F) as u32;
+    let b = ((color >> 10) & 0x1F) as u32;
+    let (nr, ng, nb) = if to_white {
+        (
+            (r + (((31 - r) * evy) >> 4)).min(31),
+            (g + (((31 - g) * evy) >> 4)).min(31),
+            (b + (((31 - b) * evy) >> 4)).min(31),
+        )
+    } else {
+        (
+            r - ((r * evy) >> 4),
+            g - ((g * evy) >> 4),
+            b - ((b * evy) >> 4),
+        )
+    };
+    (nr | (ng << 5) | (nb << 10)) as u16
 }
 
 /// BG リファレンスレジスタ（28bit 符号付き固定小数点）の半語書き込みマージ
