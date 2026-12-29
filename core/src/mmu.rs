@@ -228,6 +228,12 @@ impl<C: CartridgeBus> Mmu<C> {
         self.hdma_hblank_mode && self.hdma_remaining > 0
     }
 
+    /// 進行中の HBlank DMA の転送元が I/O レジスタ域か。
+    #[inline(always)]
+    pub fn hblank_dma_reads_io(&self) -> bool {
+        self.has_pending_hblank_dma() && self.hdma_src >= 0xFF00
+    }
+
     /// 実カートリッジの先行アドレス発行（プリフェッチ）を解除する。
     #[inline(always)]
     pub fn cancel_cart_prefetch(&self) {
