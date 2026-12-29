@@ -978,6 +978,11 @@ impl Ppu {
         &self.buffer[LINE_PAD..LINE_PAD + LCD_WIDTH * LCD_HEIGHT]
     }
 
+    /// STAT のモードが 0 か（LCD OFF 中も 0）。
+    pub fn in_hblank(&self) -> bool {
+        self.mode == Mode::HBlank
+    }
+
     /// OAM DMA (0xFF46) 用に 160 バイトを一括コピーする。CPU からの書き込みと違い PPU のモードに制限されない。
     #[inline(always)]
     pub fn oam_dma_copy_from(&mut self, src: &[u8]) {

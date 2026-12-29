@@ -417,12 +417,10 @@ impl<C: CartridgeBus> Mmu<C> {
             // HDMA: ソース/デスティネーションは書き込みのみ、読み出しは 0xFF
             0xFF51..=0xFF54 => 0xFF,
             0xFF55 => {
-                if self.hdma_remaining == 0 {
-                    0xFF // 転送なし
-                } else {
-                    // bit7=0: 転送中、bits 0-6: 残りブロック数-1
-                    (self.hdma_remaining - 1) & 0x7F
-                }
+                // bit7=0: 転送中、bits 0-6: 残りブロック数-1。
+                // 途中で止めると bit7=1 で止めたときに書いた値が、完了後は 0xFF が見える
+                let idle = if self.hdma_hblank_mode { 0 } else { 0x80 };
+                idle | (self.hdma_remaining.wrapping_sub(1) & 0x7F)
             }
             0xFF70 => self.wram.read_svbk(),
             0xFF50 => 0xFF,
@@ -520,7 +518,11 @@ impl<C: CartridgeBus> Mmu<C> {
             0xFF54 => self.hdma_dst = (self.hdma_dst & 0xFF00) | (val as u16 & 0xF0),
             0xFF55 => {
                 if self.cgb_mode {
-                    if val & 0x80 == 0 {
+                    if val & 0x80 == 0 && self.has_pending_hblank_dma() {
+                        // 進行中の HBlank DMA を止めるだけで、転送はしない
+                        self.hdma_hblank_mode = false;
+                        self.hdma_remaining = (val & 0x7F) + 1;
+                    } else if val & 0x80 == 0 {
                         // 汎用 DMA: 全ブロックを即時転送
                         let blocks = (val & 0x7F) as u16 + 1;
                         for b in 0..blocks {
@@ -536,6 +538,10 @@ impl<C: CartridgeBus> Mmu<C> {
                         // HBlank DMA: 16 バイト/HBlank ずつ転送
                         self.hdma_remaining = (val & 0x7F) + 1;
                         self.hdma_hblank_mode = true;
+                        // HBlank 中（LCD OFF を含む）に始めると、次の HBlank を待たず最初の 1 ブロックを送る
+                        if self.ppu.in_hblank() {
+                            self.step_hblank_dma();
+                        }
                     }
                 }
             }
@@ -687,5 +693,58 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     #[inline(always)]
     fn perform_speed_switch(&mut self) {
         Mmu::perform_speed_switch(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::NullCartridge;
+
+    /// WRAM 0xC000 から VRAM 0x8000 への転送を設定した CGB。
+    fn cgb_with_hdma_setup() -> Mmu<NullCartridge> {
+        let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
+        mmu.set_cgb_mode(true);
+        for i in 0..0x100u16 {
+            mmu.write(0xC000 + i, i as u8 + 1);
+        }
+        for (reg, val) in [(0x51, 0xC0), (0x52, 0x00), (0x53, 0x80), (0x54, 0x00)] {
+            mmu.write(0xFF00 | reg, val);
+        }
+        mmu
+    }
+
+    fn transferred_blocks(mmu: &Mmu<NullCartridge>) -> usize {
+        let (vram, _) = mmu.ppu.memory_snapshot();
+        (0..16).filter(|b| vram[0][b * 16] == (b * 16) as u8 + 1).count()
+    }
+
+    #[test]
+    fn general_dma_completes_immediately() {
+        let mut mmu = cgb_with_hdma_setup();
+        mmu.write(0xFF55, 0x02);
+        assert_eq!(transferred_blocks(&mmu), 3);
+        assert_eq!(mmu.read(0xFF55), 0xFF);
+    }
+
+    #[test]
+    fn hblank_dma_can_be_stopped_and_reports_remaining() {
+        let mut mmu = cgb_with_hdma_setup();
+        mmu.write(0xFF40, 0x80); // モード 2 で始めるので、最初の 1 ブロックは次の HBlank
+        mmu.write(0xFF55, 0x84);
+        assert_eq!((transferred_blocks(&mmu), mmu.read(0xFF55)), (0, 0x04));
+        mmu.step_hblank_dma();
+        assert_eq!((transferred_blocks(&mmu), mmu.read(0xFF55)), (1, 0x03));
+        // bit7=0 の書き込みは停止であり、汎用 DMA を始めない
+        mmu.write(0xFF55, 0x03);
+        mmu.step_hblank_dma();
+        assert_eq!((transferred_blocks(&mmu), mmu.read(0xFF55)), (1, 0x83));
+    }
+
+    #[test]
+    fn hblank_dma_started_with_lcd_off_sends_first_block() {
+        let mut mmu = cgb_with_hdma_setup();
+        mmu.write(0xFF55, 0x81);
+        assert_eq!((transferred_blocks(&mmu), mmu.read(0xFF55)), (1, 0x00));
     }
 }
