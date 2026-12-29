@@ -216,9 +216,11 @@ impl<C: CartridgeBus> Mmu<C> {
 
     /// STOP 命令によるダブルスピード切替を実行する。
     /// bit0（切替準備）が立っている場合のみ bit7（速度）を反転し、bit0 をクリアする。
+    /// STOP は DIV もリセットする。
     fn perform_speed_switch(&mut self) {
         if self.cgb_mode && self.key1 & 0x01 != 0 {
             self.key1 = (self.key1 ^ 0x80) & !0x01;
+            self.timer.write(0xFF04, 0);
         }
     }
 
