@@ -47,7 +47,6 @@ check_teensy() {
 # 命令数と、映像・音声が変わっていないこと
 check_bench() {
     command -v qemu-system-arm >/dev/null || { echo "qemu-system-arm がない (apt install qemu-system-arm)"; return 1; }
-    rustup target add thumbv7em-none-eabihf &&
     (cd tools/m7_bench && cargo run --release) &&
     (cd tools/gba_m7_bench && cargo run --release)
 }
@@ -57,6 +56,11 @@ names=("$@")
 for name in "${names[@]}"; do
     declare -F "check_$name" >/dev/null || { echo "不明なチェック: $name"; exit 2; }
 done
+
+# 足りないターゲットを各チェックに任せると、並列に走る rustup が同じツールチェインを書き換えて壊す
+case " ${names[*]} " in
+    *" teensy "* | *" bench "*) rustup target add thumbv7em-none-eabihf || exit 1 ;;
+esac
 
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
