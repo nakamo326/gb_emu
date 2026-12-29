@@ -1497,6 +1497,7 @@ mod tests {
             mmu.write(0xC200 + i, (i as u8).wrapping_mul(3).wrapping_add(7));
         }
         mmu.write(0xFF46, 0xC2);
+        mmu.advance_oam_dma(162);
         for i in 0..0xA0u16 {
             assert_eq!(mmu.read(0xFE00 + i), (i as u8).wrapping_mul(3).wrapping_add(7));
         }
@@ -1672,6 +1673,7 @@ mod tests {
                 mmu.write(0xFF40, PPU_ENABLE);
                 count_stat_irqs(&mut mmu.ppu, cycles);
                 mmu.write(0xFF46, page);
+                mmu.advance_oam_dma(2);
                 assert!(mmu.ppu.oam.iter().enumerate().all(|(i, &b)| b == i as u8 ^ page));
                 assert_eq!(mmu.read(0xFF46), page);
             }

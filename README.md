@@ -1,0 +1,81 @@
+# gb_emu
+
+[![check](https://github.com/nakamo326/gb_emu/actions/workflows/ci.yml/badge.svg)](https://github.com/nakamo326/gb_emu/actions/workflows/ci.yml)
+
+A Game Boy / Game Boy Color emulator in Rust for the Teensy 4.1. It can read a physical cartridge directly over GPIO,
+with no FPGA, and drives an SPI LCD and I2S audio. The repository also contains a handheld PCB and shell.
+
+## Status
+
+| Part | State |
+|---|---|
+| GB / GBC core (`core/`) | Works. `no_std`, no heap allocation |
+| Teensy 4.1 with the ROM embedded in flash | DMG and CGB games were confirmed running on real hardware in July 2026; the core has changed since. Saves are lost at power-off |
+| Teensy 4.1 reading a physical cartridge | Implemented. The current version has **not been fully verified on real hardware**; see the [open checks](docs/hardware_verification.md) (Japanese) |
+| Handheld PCB and shell (`pcb/`, `shell/`) | Designed. The pre-order checklist is not finished |
+| GBA core (`gba/`) | **Experimental**. No sound, simplified timing |
+
+## Accuracy
+
+The CPU and its memory accesses are timed to the M-cycle. The PPU draws a whole line at a time with a fixed mode 3
+length, so effects that change registers in the middle of a line are not reproduced.
+
+The core has two ways to run: `step()` advances one M-cycle at a time, and `run_frame()` executes whole instructions
+between hardware events so that it is fast enough for the Teensy. Tests run thousands of random programs on both and
+require the CPU state, memory, video, and audio to match.
+
+[Test ROM results](docs/test_rom_results.md) lists every ROM that passes or fails. CI reruns them and fails if the list
+is out of date.
+
+## Building
+
+You need [rustup](https://rustup.rs/). There is no desktop front end; the host tools run a ROM without a display:
+
+```bash
+cargo run -p gb-host --release --example test_rom path/to/test.gb        # print the result of a blargg test ROM
+cargo run -p gb-host --release --example conformance path/to/test-roms   # run a whole collection
+```
+
+To flash a Teensy 4.1, install [teensy_loader_cli](https://www.pjrc.com/teensy/loader_cli.html), then:
+
+```bash
+cd teensy
+make ROM=/path/to/game.gb flash    # embed a ROM
+make FEATURES=real-cart flash      # read a physical cartridge
+```
+
+The [setup guide](docs/teensy_setup_guide.md) covers parts and wiring. The cartridge runs at 5 V and the Teensy is not
+5 V tolerant, so a physical cartridge needs the [level shifters](docs/real_cart_wiring.md). Both guides are in Japanese.
+
+No game ROMs or boot ROM are included, and none are needed to build: the core starts from the state the boot ROM
+leaves behind.
+
+## Development
+
+`tools/check.sh` runs everything CI does: tests, test ROM results, Teensy builds, and an instruction-count benchmark on
+an emulated Cortex-M7. It needs `qemu-system-arm`, `python3`, and `curl`.
+
+| Directory | Contents |
+|---|---|
+| `core/` | GB / GBC core |
+| `gba/` | GBA core |
+| `teensy/` | Firmware |
+| `host/` | Command-line tools for investigation |
+| `tools/` | Checks and benchmarks |
+| `pcb/`, `shell/` | Scripts that generate the board and the shell, and their output |
+| `docs/` | Wiring, design decisions, and hardware notes (Japanese) |
+
+Code comments and commit messages are in Japanese.
+
+## Similar projects
+
+- [Game Bub](https://github.com/elipsitz/gamebub): an FPGA handheld that plays physical GB, GBC, and GBA cartridges
+- [PicoDMG](https://github.com/dodger-one/PicoDMG): a Game Boy emulator for RP2040 and RP2350 boards that picks the ROM by scanning a cartridge's NFC tag
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option, except for the
+[third-party material](THIRD_PARTY.md). Unless you state otherwise, any contribution you submit is dual licensed as
+above, without additional terms.
+
+Game Boy is a trademark of Nintendo. This project is not affiliated with Nintendo.

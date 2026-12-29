@@ -4,7 +4,7 @@
 #   tools/check.sh              # すべて並列に実行する（ビルド済みなら 1 分ほど）
 #   tools/check.sh test bench   # 一部だけ
 #
-# 必要なもの: rustup、python3、bench に qemu-system-arm
+# 必要なもの: rustup、python3、bench に qemu-system-arm、conformance に curl
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -37,6 +37,11 @@ check_test() {
     cargo test -p gba-core --release --no-default-features --test no_alloc
 }
 
+# 公開している検証 ROM の合否の表が、今の結果と一致すること。初回は ROM を取得する
+check_conformance() {
+    tools/conformance.sh
+}
+
 # どの構成も警告以外で落ちないこと。実機でしか分からないことは確かめられない
 check_teensy() {
     make -C teensy ROM="$PWD/core/testdata/acid2/cgb-acid2.gbc" build &&
@@ -52,7 +57,7 @@ check_bench() {
 }
 
 names=("$@")
-[ $# -gt 0 ] || names=(repo commits test teensy bench)
+[ $# -gt 0 ] || names=(repo commits test conformance teensy bench)
 for name in "${names[@]}"; do
     declare -F "check_$name" >/dev/null || { echo "不明なチェック: $name"; exit 2; }
 done

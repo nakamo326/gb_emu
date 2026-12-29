@@ -1,0 +1,9 @@
+# Third-party material
+
+Everything in this repository is licensed under MIT OR Apache-2.0, at your option, except the material below.
+
+| Files | Source | License |
+|---|---|---|
+| Cartridge slot footprint in `pcb/generate_pcb.py`, and the board files generated from it in `pcb/gb_teensy_handheld/` | `GameBoy_Cartridge_AGS_1x32-1MP_P1.50mm_Socket_Horizontal` from [gekkio-kicad-libs](https://github.com/Gekkio/gekkio-kicad-libs) by Joonas Javanainen. Changed: pad coordinates transcribed to Python, mounting pads left unnumbered, silkscreen text added | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `Opcodes.json` | [gb-opcodes](https://github.com/gbdev/gb-opcodes), unchanged | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `core/testdata/`, `gba/testdata/` | Test ROMs. Each directory has a README with the source | See the `LICENSE` in each directory |

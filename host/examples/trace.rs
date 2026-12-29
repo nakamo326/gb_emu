@@ -8,7 +8,6 @@ use gb_core::input::NullInput;
 use gb_core::mmu::Mmu;
 use gb_core::platform::{CartridgeBus, NullAudio};
 use std::env;
-use std::path::Path;
 
 fn region(pc: u16) -> &'static str {
     match pc {
@@ -47,9 +46,6 @@ fn main() {
         0
     };
 
-    if Path::new("dmg_bootrom.bin").exists() {
-        eprintln!("(dmg_bootrom.bin が存在しますが、trace では常に無効化して CGB init を使います)");
-    }
     let bootrom = Bootrom::disabled();
 
     let cart = gb_host::load_cartridge(rom_path).expect("failed to load ROM");
