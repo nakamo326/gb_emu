@@ -273,6 +273,8 @@ pub struct Ppu {
     stat_line: bool,
     /// LCD を止めてから経過した行数（LCD 動作中は 0）
     off_lines: u8,
+    /// LCD ON 直後、最初の描画が始まるまでの間か。OAM 走査は行われず、CPU からはモード 0 に見える
+    starting: bool,
     /// HBlank 突入フラグ（HBlank DMA のトリガーに使用）
     pub hblank_trigger: bool,
     /// DMG パレットキャッシュ (`0xFF47`/`0xFF48`/`0xFF49` 書込時にのみ更新)
@@ -344,6 +346,7 @@ impl Ppu {
             stat_irq: false,
             stat_line: false,
             off_lines: 0,
+            starting: false,
             hblank_trigger: false,
             dmg_bgp_cache: dmg0,
             dmg_obp0_cache: obp0,
@@ -442,14 +445,14 @@ impl Ppu {
         match addr {
             0x8000..=0x9FFF => self.read_vram(addr),
             0xFE00..=0xFE9F => {
-                if self.mode == Mode::Drawing || self.mode == Mode::OAMScan {
+                if matches!(self.visible_mode(), Mode::Drawing | Mode::OAMScan) {
                     0xFF
                 } else {
                     self.oam[addr as usize & 0xFF]
                 }
             }
             0xFF40 => self.lcdc,
-            0xFF41 => 0x80 | self.stat | self.mode as u8,
+            0xFF41 => 0x80 | self.stat | self.visible_mode() as u8,
             0xFF42 => self.scy,
             0xFF43 => self.scx,
             0xFF44 => self.ly,
@@ -474,7 +477,7 @@ impl Ppu {
         match addr {
             0x8000..=0x9FFF => self.write_vram(addr, val),
             0xFE00..=0xFE9F => {
-                if self.mode != Mode::Drawing && self.mode != Mode::OAMScan {
+                if !matches!(self.visible_mode(), Mode::Drawing | Mode::OAMScan) {
                     let off = addr as usize & 0xFF;
                     self.oam[off] = val;
                     if (off & 3) == 0 {
@@ -778,6 +781,7 @@ impl Ppu {
     /// `ly` = 0 は 153 行目の後半を表す。`cycle` は次の行までの残り M-cycle 数。
     pub fn set_boot_position(&mut self, ly: u8, cycle: u8) {
         self.mode = Mode::VBlank;
+        self.starting = false;
         self.ly = ly;
         self.cycle = cycle;
         self.compare_lyc();
@@ -798,12 +802,20 @@ impl Ppu {
             // LY=LYC フラグは直前の値が残る
             self.mode = Mode::HBlank;
             self.cycle = 114;
-            self.stat_line = false;
+            self.starting = false;
+            // 残った LY=LYC は割り込み線も保つので、ON にして成立したままなら割り込みは起きない
+            self.stat_line = self.stat & LYC_EQ_LY != 0 && self.stat & LYC_EQ_LY_INT != 0;
         } else {
+            self.starting = true;
             self.mode = Mode::OAMScan;
             self.cycle = 20;
             self.update_stat_line(0);
         }
+    }
+
+    /// CPU から見えるモード。
+    fn visible_mode(&self) -> Mode {
+        if self.starting { Mode::HBlank } else { self.mode }
     }
 
     /// LY=WY の比較。実機は行の間ずっと比べているが、途中で書き換えられた WY を拾えるよう
@@ -947,6 +959,7 @@ impl Ppu {
             Mode::OAMScan => {
                 self.check_window_trigger();
                 self.collect_sprites();
+                self.starting = false;
                 self.mode = Mode::Drawing;
                 self.cycle = 43;
             }
@@ -1689,5 +1702,38 @@ mod tests {
         assert_eq!(visible_lines(&[(0, 50)]), Some((50, 94)));
         assert_eq!(visible_lines(&[(0, 50), (60, 200)]), Some((50, 94)), "後から WY を増やす");
         assert_eq!(visible_lines(&[(60, 50)]), None, "通り過ぎた行を WY にする");
+    }
+
+    /// LCD を ON にした直後は OAM 走査がなく、CPU からはモード 0 に見えて OAM にも触れる。
+    #[test]
+    fn first_line_after_lcd_on_has_no_oam_scan() {
+        let mut ppu = lcd_on();
+        assert_eq!(ppu.read(0xFF41) & 3, 0);
+        ppu.write(0xFE00, 0x5A);
+        assert_eq!(ppu.read(0xFE00), 0x5A);
+        count_stat_irqs(&mut ppu, 20);
+        assert_eq!(ppu.read(0xFF41) & 3, 3);
+        count_stat_irqs(&mut ppu, 114);
+        assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (1, 3));
+    }
+
+    /// LY=LYC が LCD OFF の前後を通して成立しているなら、割り込みは起きない。
+    #[test]
+    fn lyc_match_kept_across_lcd_off_does_not_raise_irq() {
+        for lyc_while_off in [0, 1] {
+            let mut ppu = lcd_on();
+            ppu.write(0xFF45, 5);
+            ppu.write(0xFF41, LYC_EQ_LY_INT);
+            while ppu.ly != 5 {
+                ppu.emulate_cycle();
+            }
+            ppu.stat_irq = false;
+            ppu.write(0xFF40, 0);
+            ppu.write(0xFF45, lyc_while_off);
+            assert_ne!(ppu.read(0xFF41) & LYC_EQ_LY, 0, "OFF 中は比較が止まる");
+            ppu.write(0xFF40, PPU_ENABLE);
+            assert!(!ppu.stat_irq);
+            assert_eq!(ppu.read(0xFF41) & LYC_EQ_LY != 0, lyc_while_off == 0);
+        }
     }
 }
