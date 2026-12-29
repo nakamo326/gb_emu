@@ -1,4 +1,4 @@
-use bsp::hal::gpio::Port;
+use bsp::hal::{gpio::Port, iomuxc::gpio};
 use bsp::pins::t41::{
     P0, P1, P5, P6, P7, P10, P12, P14, P15, P16, P17, P18, P19, P20, P21, P22, P23, P24, P25,
     P33, P34, P35, P36, P37, P38, P39, P40, P41,
@@ -81,29 +81,65 @@ pub struct CartPins {
     pub n_reset: P37,
 }
 
-const DATA_SHIFT: u32 = 18;
+/// `CartPins` のフィールドが指すピンの (GPIO ポート番号 1/2/4, ビット位置) を型から求める。
+/// Fast GPIO では 1→GPIO6, 2→GPIO7, 4→GPIO9 に対応する。
+const fn gpio_bit<const PORT: u8, P: gpio::Pin<PORT>>(_: fn(&CartPins) -> &P) -> (u8, u32) {
+    (PORT, P::OFFSET)
+}
+
+const DATA_MAP: [(u8, u32); 8] = [
+    gpio_bit(|p| &p.d0),
+    gpio_bit(|p| &p.d1),
+    gpio_bit(|p| &p.d2),
+    gpio_bit(|p| &p.d3),
+    gpio_bit(|p| &p.d4),
+    gpio_bit(|p| &p.d5),
+    gpio_bit(|p| &p.d6),
+    gpio_bit(|p| &p.d7),
+];
+
+const ADDR_MAP: [(u8, u32); 16] = [
+    gpio_bit(|p| &p.a0),
+    gpio_bit(|p| &p.a1),
+    gpio_bit(|p| &p.a2),
+    gpio_bit(|p| &p.a3),
+    gpio_bit(|p| &p.a4),
+    gpio_bit(|p| &p.a5),
+    gpio_bit(|p| &p.a6),
+    gpio_bit(|p| &p.a7),
+    gpio_bit(|p| &p.a8),
+    gpio_bit(|p| &p.a9),
+    gpio_bit(|p| &p.a10),
+    gpio_bit(|p| &p.a11),
+    gpio_bit(|p| &p.a12),
+    gpio_bit(|p| &p.a13),
+    gpio_bit(|p| &p.a14),
+    gpio_bit(|p| &p.a15),
+];
+
+const DATA_SHIFT: u32 = DATA_MAP[0].1;
 const DATA_MASK: u32 = 0xFF << DATA_SHIFT;
 
-/// A0-A15 各ビットの (GPIO ポート番号 1/2/4, ビット位置) 対応表。
-/// Fast GPIO では 1→GPIO6, 2→GPIO7, 4→GPIO9 に対応する。
-const ADDR_MAP: [(u8, u32); 16] = [
-    (1, 3),  // A0  = P0  (L2,  GPIO_AD_B0_03)
-    (1, 2),  // A1  = P1  (L3,  GPIO_AD_B0_02)
-    (4, 8),  // A2  = P5  (L7,  GPIO_EMC_08)
-    (2, 10), // A3  = P6  (L8,  GPIO_B0_10)
-    (2, 17), // A4  = P7  (L9,  GPIO_B1_01)
-    (2, 0),  // A5  = P10 (L12, GPIO_B0_00)
-    (2, 1),  // A6  = P12 (L14, GPIO_B0_01)
-    (1, 12), // A7  = P24 (L16, GPIO_AD_B0_12)
-    (1, 13), // A8  = P25 (L17, GPIO_AD_B0_13)
-    (1, 27), // A9  = P21 (R6,  GPIO_AD_B1_11)
-    (1, 26), // A10 = P20 (R7,  GPIO_AD_B1_10)
-    (1, 16), // A11 = P19 (R8,  GPIO_AD_B1_00)
-    (1, 17), // A12 = P18 (R9,  GPIO_AD_B1_01)
-    (1, 29), // A13 = P39 (R18, GPIO_AD_B1_13)
-    (1, 28), // A14 = P38 (R19, GPIO_AD_B1_12)
-    (4, 7),  // A15 = P33 (R24, GPIO_EMC_07)
-];
+// バスの読み書きを 1 回のレジスタアクセスで済ませるため、ピンの選び方に課している条件。
+const _: () = {
+    let mut i = 0;
+    while i < 8 {
+        assert!(
+            DATA_MAP[i].0 == 1 && DATA_MAP[i].1 == DATA_SHIFT + i as u32,
+            "D0-D7 は GPIO1 の連続した 8 ビットに昇順で並べる",
+        );
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 16 {
+        let (port, _) = ADDR_MAP[i];
+        assert!(i < 8 || port != 2, "A8-A15 は GPIO2 に置けない (G2_HI_LUT を持たない)");
+        assert!(port != 4 || i == 2 || i == 15, "GPIO4 に置けるのは A2 と A15 だけ");
+        i += 1;
+    }
+    assert!(ADDR_MAP[2].0 == 4 && ADDR_MAP[2].1 == 8, "set_address_full() は A2=GPIO4[8] を前提とする");
+    assert!(ADDR_MAP[15].0 == 4 && ADDR_MAP[15].1 == 7, "set_address_full() は A15=GPIO4[7] を前提とする");
+};
 
 const fn port_mask(port: u8) -> u32 {
     let mut mask = 0;
@@ -144,17 +180,21 @@ const GPIO4_ADDR_MASK: u32 = port_mask(4);
 
 // GPIO2/GPIO7 には上位アドレス線 (A8-A15) が無いため G2_LO_LUT のみ。
 // GPIO4/GPIO9 は A2(bit8) と A15(bit7) の 2 本だけなので直接ビット操作する。
-const A15_BIT: u32 = 1 << 7;
+const A15_BIT: u32 = 1 << ADDR_MAP[15].1;
 
 static G1_LO_LUT: [u32; 256] = build_byte_lut(1, 0);
 static G1_HI_LUT: [u32; 256] = build_byte_lut(1, 8);
 static G2_LO_LUT: [u32; 256] = build_byte_lut(2, 0);
 
-// 制御 4 線はすべて GPIO2/GPIO7 (右側下端 R20-R23 連続)。
-const N_RD: u32 = 1 << 29;    // P34 (GPIO_B1_13)
-const N_WR: u32 = 1 << 28;    // P35 (GPIO_B1_12)
-const N_CS: u32 = 1 << 18;    // P36 (GPIO_B1_02)
-const N_RESET: u32 = 1 << 19; // P37 (GPIO_B1_03)
+/// 制御線のビット。4 本とも GPIO2 にないとコンパイルできない。
+const fn ctrl_bit<P: gpio::Pin<2>>(_: fn(&CartPins) -> &P) -> u32 {
+    1 << P::OFFSET
+}
+
+const N_RD: u32 = ctrl_bit(|p| &p.n_rd);
+const N_WR: u32 = ctrl_bit(|p| &p.n_wr);
+const N_CS: u32 = ctrl_bit(|p| &p.n_cs);
+const N_RESET: u32 = ctrl_bit(|p| &p.n_reset);
 const CTRL_MASK: u32 = N_RD | N_WR | N_CS | N_RESET;
 
 /// 8 バイトアライン固定の精密サイクル待機 (Cortex-M7 上 2.0 cycle/iter)。
@@ -268,7 +308,7 @@ impl GpioCart {
         gpio2.output(n_reset);
 
         // Safety: 以後このドライバはカート担当ビットだけを Fast GPIO (GPIO6/7/9) 経由で操作する。
-        // ディスプレイ DC (P9=GPIO2[9]) やボタン入力は引き続き GPIO1/2/3/4 側に残るため干渉しない。
+        // ディスプレイ DC (P9) やボタン入力は引き続き GPIO1/2/3/4 側に残るため干渉しない。
         let cart = unsafe {
             let gpio6 = GPIO6::instance();
             let gpio7 = GPIO7::instance();
