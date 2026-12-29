@@ -224,7 +224,7 @@ impl Cpu {
         self.extra_cycles = 0;
         if self.thumb() {
             let addr = self.regs[15] & !1;
-            let op = bus.read16(addr);
+            let op = bus.fetch16_fast(addr);
             self.regs[15] = addr.wrapping_add(4);
             self.exec_thumb(bus, op);
             if !self.branched {
@@ -236,9 +236,10 @@ impl Cpu {
             }
         } else {
             let addr = self.regs[15] & !3;
-            let op = bus.read32(addr);
+            let op = bus.fetch32_fast(addr);
             self.regs[15] = addr.wrapping_add(8);
-            if self.check_cond(op >> 28) {
+            let cond = op >> 28;
+            if cond == 0xE || self.check_cond(cond) {
                 self.exec_arm(bus, op);
             }
             if !self.branched {
@@ -374,90 +375,115 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn check_cond(&self, cond: u32) -> bool {
-        let n = self.cpsr & FLAG_N != 0;
-        let z = self.cpsr & FLAG_Z != 0;
-        let c = self.cpsr & FLAG_C != 0;
-        let v = self.cpsr & FLAG_V != 0;
-        match cond & 0xF {
-            0x0 => z,
-            0x1 => !z,
-            0x2 => c,
-            0x3 => !c,
-            0x4 => n,
-            0x5 => !n,
-            0x6 => v,
-            0x7 => !v,
-            0x8 => c && !z,
-            0x9 => !c || z,
-            0xA => n == v,
-            0xB => n != v,
-            0xC => !z && n == v,
-            0xD => z || n != v,
-            0xE => true,
-            _ => false,
-        }
+        ((COND_LUT[(cond & 0xF) as usize] >> (self.cpsr >> 28)) & 1) != 0
     }
 
-    // ---- フラグ計算ヘルパー（ARM / Thumb 共用） ----
+    // ---- フラグ計算ヘルパー（ARM / Thumb 共用、単一 RMW 化） ----
 
+    #[inline(always)]
     fn set_nz(&mut self, v: u32) {
-        self.cpsr = self.cpsr & !(FLAG_N | FLAG_Z)
-            | if v == 0 { FLAG_Z } else { 0 }
-            | v & FLAG_N;
+        let nz = (v & FLAG_N) | (((v == 0) as u32) << 30);
+        self.cpsr = (self.cpsr & !(FLAG_N | FLAG_Z)) | nz;
     }
 
-    fn set_c(&mut self, c: bool) {
-        self.cpsr = self.cpsr & !FLAG_C | if c { FLAG_C } else { 0 };
+    #[inline(always)]
+    fn set_nzc(&mut self, v: u32, c: bool) {
+        let nzc = (v & FLAG_N) | (((v == 0) as u32) << 30) | ((c as u32) << 29);
+        self.cpsr = (self.cpsr & !(FLAG_N | FLAG_Z | FLAG_C)) | nzc;
     }
 
+    #[inline(always)]
+    fn set_nzcv(&mut self, r: u32, c: bool, v_sign_bit: u32) {
+        let nzcv = (r & FLAG_N)
+            | (((r == 0) as u32) << 30)
+            | ((c as u32) << 29)
+            | ((v_sign_bit >> 31) << 28);
+        self.cpsr = (self.cpsr & !0xF000_0000) | nzcv;
+    }
+
+    #[inline(always)]
     fn add_flags(&mut self, a: u32, b: u32, set: bool) -> u32 {
         let (r, c) = a.overflowing_add(b);
         if set {
-            self.set_nz(r);
-            self.set_c(c);
-            let v = (!(a ^ b) & (a ^ r)) & 0x8000_0000 != 0;
-            self.cpsr = self.cpsr & !FLAG_V | if v { FLAG_V } else { 0 };
+            self.set_nzcv(r, c, !(a ^ b) & (a ^ r));
         }
         r
     }
 
+    #[inline(always)]
     fn sub_flags(&mut self, a: u32, b: u32, set: bool) -> u32 {
         let r = a.wrapping_sub(b);
         if set {
-            self.set_nz(r);
-            self.set_c(a >= b); // C = ボローなし
-            let v = ((a ^ b) & (a ^ r)) & 0x8000_0000 != 0;
-            self.cpsr = self.cpsr & !FLAG_V | if v { FLAG_V } else { 0 };
+            self.set_nzcv(r, a >= b, (a ^ b) & (a ^ r));
         }
         r
     }
 
+    #[inline(always)]
     fn adc_flags(&mut self, a: u32, b: u32, set: bool) -> u32 {
-        let carry = (self.cpsr & FLAG_C != 0) as u32;
-        let r = a.wrapping_add(b).wrapping_add(carry);
+        let carry = (self.cpsr >> 29) & 1;
+        let sum = (a as u64) + (b as u64) + (carry as u64);
+        let r = sum as u32;
         if set {
-            self.set_nz(r);
-            let c = (a as u64 + b as u64 + carry as u64) > 0xFFFF_FFFF;
-            self.set_c(c);
-            let v = (!(a ^ b) & (a ^ r)) & 0x8000_0000 != 0;
-            self.cpsr = self.cpsr & !FLAG_V | if v { FLAG_V } else { 0 };
+            self.set_nzcv(r, sum > 0xFFFF_FFFF, !(a ^ b) & (a ^ r));
         }
         r
     }
 
+    #[inline(always)]
     fn sbc_flags(&mut self, a: u32, b: u32, set: bool) -> u32 {
-        let borrow = (self.cpsr & FLAG_C == 0) as u32;
+        let borrow = ((self.cpsr >> 29) & 1) ^ 1;
         let r = a.wrapping_sub(b).wrapping_sub(borrow);
         if set {
-            self.set_nz(r);
-            self.set_c(a as u64 >= b as u64 + borrow as u64);
-            let v = ((a ^ b) & (a ^ r)) & 0x8000_0000 != 0;
-            self.cpsr = self.cpsr & !FLAG_V | if v { FLAG_V } else { 0 };
+            self.set_nzcv(r, (a as u64) >= (b as u64) + (borrow as u64), (a ^ b) & (a ^ r));
         }
         r
     }
 }
+
+/// ARM/Thumb 条件コード判定 LUT (32B)。
+/// `COND_LUT[cond]` の bit `nzcv` (bit3=N, bit2=Z, bit1=C, bit0=V) が 1 なら条件成立。
+const COND_LUT: [u16; 16] = {
+    let mut t = [0u16; 16];
+    let mut cond = 0usize;
+    while cond < 16 {
+        let mut mask = 0u16;
+        let mut f = 0usize;
+        while f < 16 {
+            let n = (f & 8) != 0;
+            let z = (f & 4) != 0;
+            let c = (f & 2) != 0;
+            let v = (f & 1) != 0;
+            let ok = match cond {
+                0x0 => z,
+                0x1 => !z,
+                0x2 => c,
+                0x3 => !c,
+                0x4 => n,
+                0x5 => !n,
+                0x6 => v,
+                0x7 => !v,
+                0x8 => c && !z,
+                0x9 => !c || z,
+                0xA => n == v,
+                0xB => n != v,
+                0xC => !z && n == v,
+                0xD => z || n != v,
+                0xE => true,
+                _ => false,
+            };
+            if ok {
+                mask |= 1 << f;
+            }
+            f += 1;
+        }
+        t[cond] = mask;
+        cond += 1;
+    }
+    t
+};
 
 /// リセット時は FIQ 無効。GBA では FIQ は使われないため以後固定
 const FLAG_F_INIT: u32 = 1 << 6;

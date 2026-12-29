@@ -33,8 +33,7 @@ impl Cpu {
                         &mut carry,
                     );
                     self.regs[rd] = r;
-                    self.set_nz(r);
-                    self.set_c(carry);
+                    self.set_nzc(r, carry);
                 }
             }
             0x2 | 0x3 => {
@@ -205,8 +204,7 @@ impl Cpu {
                 };
                 let r = shift_by_register(a, ty, b & 0xFF, &mut carry);
                 self.regs[rd] = r;
-                self.set_nz(r);
-                self.set_c(carry);
+                self.set_nzc(r, carry);
                 self.extra_cycles += 1;
             }
             0x5 => self.regs[rd] = self.adc_flags(a, b, true),
@@ -270,11 +268,12 @@ impl Cpu {
         let n = list.count_ones() + extra as u32;
         if op & 1 << 11 != 0 {
             let mut addr = self.regs[13];
-            for r in 0..8 {
-                if list & 1 << r != 0 {
-                    self.regs[r] = bus.read32(addr);
-                    addr = addr.wrapping_add(4);
-                }
+            let mut m = list;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                self.regs[r] = bus.read32(addr);
+                addr = addr.wrapping_add(4);
             }
             if extra {
                 self.regs[15] = bus.read32(addr) & !1;
@@ -285,11 +284,12 @@ impl Cpu {
         } else {
             let mut addr = self.regs[13].wrapping_sub(4 * n);
             self.regs[13] = addr;
-            for r in 0..8 {
-                if list & 1 << r != 0 {
-                    bus.write32(addr, self.regs[r]);
-                    addr = addr.wrapping_add(4);
-                }
+            let mut m = list;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                bus.write32(addr, self.regs[r]);
+                addr = addr.wrapping_add(4);
             }
             if extra {
                 bus.write32(addr, self.regs[14]);
@@ -311,18 +311,19 @@ impl Cpu {
         if op & 1 << 11 != 0 {
             // LDMIA: ライトバックはロード前（rb がリストにあればロード値が勝つ）
             self.regs[rb] = new_base;
-            for r in 0..8 {
-                if list & 1 << r != 0 {
-                    self.regs[r] = bus.read32(addr);
-                    addr = addr.wrapping_add(4);
-                }
+            let mut m = list;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                self.regs[r] = bus.read32(addr);
+                addr = addr.wrapping_add(4);
             }
         } else {
             let first = list.trailing_zeros() as usize;
-            for r in 0..8 {
-                if list & 1 << r == 0 {
-                    continue;
-                }
+            let mut m = list;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
                 // rb 自身の格納値: リスト先頭なら旧値、以降なら書き戻し後の値
                 let v = if r == rb && r != first { new_base } else { self.regs[r] };
                 bus.write32(addr, v);

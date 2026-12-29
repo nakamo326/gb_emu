@@ -119,8 +119,7 @@ impl Cpu {
             _ => !op2,                                  // MVN
         };
         if s && matches!(opcode, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD | 0xE | 0xF) {
-            self.set_nz(result);
-            self.set_c(carry);
+            self.set_nzc(result, carry);
         }
         if !(0x8..=0xB).contains(&opcode) {
             self.regs[rd] = result;
@@ -339,47 +338,63 @@ impl Cpu {
         };
         // S ビット: LDM で r15 を含む場合は SPSR 復帰、それ以外はユーザーバンク転送
         let user_bank = s && !(load && list & 0x8000 != 0);
-        let first = list.trailing_zeros() as usize;
-
         if load {
             if wb && list & 1 << rn == 0 {
                 self.regs[rn] = new_base;
             }
-            for r in 0..16 {
-                if list & 1 << r == 0 {
-                    continue;
+            if !user_bank {
+                let mut m = list & 0x7FFF;
+                while m != 0 {
+                    let r = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    self.regs[r] = bus.read32(addr);
+                    addr = addr.wrapping_add(4);
                 }
-                let v = bus.read32(addr);
-                addr = addr.wrapping_add(4);
-                if user_bank {
-                    self.set_user_reg(r, v);
-                } else {
-                    self.regs[r] = v;
-                }
-                if r == 15 {
+                if list & 0x8000 != 0 {
+                    self.regs[15] = bus.read32(addr);
                     self.branched = true;
                     if s {
                         self.restore_cpsr();
                     }
                 }
+            } else {
+                let mut m = list;
+                while m != 0 {
+                    let r = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let v = bus.read32(addr);
+                    addr = addr.wrapping_add(4);
+                    self.set_user_reg(r, v);
+                }
             }
         } else {
-            for r in 0..16 {
-                if list & 1 << r == 0 {
-                    continue;
+            if !user_bank && (list & (0x8000 | (1 << rn))) == 0 {
+                let mut m = list;
+                while m != 0 {
+                    let r = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    bus.write32(addr, self.regs[r]);
+                    addr = addr.wrapping_add(4);
                 }
-                let v = if r == 15 {
-                    self.regs[15].wrapping_add(4) // PC+12
-                } else if r == rn {
-                    // ベースがリスト先頭なら旧値、それ以外は書き戻し後の値が格納される
-                    if r == first { base } else { new_base }
-                } else if user_bank {
-                    self.user_reg(r)
-                } else {
-                    self.regs[r]
-                };
-                bus.write32(addr, v);
-                addr = addr.wrapping_add(4);
+            } else {
+                let first = list.trailing_zeros() as usize;
+                let mut m = list;
+                while m != 0 {
+                    let r = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let v = if r == 15 {
+                        self.regs[15].wrapping_add(4) // PC+12
+                    } else if r == rn {
+                        // ベースがリスト先頭なら旧値、それ以外は書き戻し後の値が格納される
+                        if r == first { base } else { new_base }
+                    } else if user_bank {
+                        self.user_reg(r)
+                    } else {
+                        self.regs[r]
+                    };
+                    bus.write32(addr, v);
+                    addr = addr.wrapping_add(4);
+                }
             }
             if wb {
                 self.regs[rn] = new_base;
