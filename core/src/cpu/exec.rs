@@ -88,51 +88,31 @@ impl Cpu {
     // ── 8bit ALU(A レジスタ対象) ──
     #[inline(always)]
     pub(super) fn alu_add(&mut self, v: u8) {
-        let a = self.regs.a();
-        let (r, c) = a.overflowing_add(v);
-        self.regs.set_f(
-            (((r == 0) as u8) << 7)
-                | ((((a & 0x0F) + (v & 0x0F) > 0x0F) as u8) << 5)
-                | ((c as u8) << 4),
-        );
-        self.regs.set_a(r);
+        let (a, v) = (self.regs.a() as u32, v as u32);
+        let r = a + v;
+        self.regs.set_f(arith_flags(a, v, r));
+        self.regs.set_a(r as u8);
     }
     #[inline(always)]
     pub(super) fn alu_adc(&mut self, v: u8) {
-        let a = self.regs.a();
-        let c = self.regs.cf() as u8;
-        let r = a.wrapping_add(v).wrapping_add(c);
-        self.regs.set_f(
-            (((r == 0) as u8) << 7)
-                | ((((a & 0x0F) + (v & 0x0F) + c > 0x0F) as u8) << 5)
-                | ((((a as u16) + (v as u16) + (c as u16) > 0xFF) as u8) << 4),
-        );
-        self.regs.set_a(r);
+        let (a, v) = (self.regs.a() as u32, v as u32);
+        let r = a + v + self.regs.cf() as u32;
+        self.regs.set_f(arith_flags(a, v, r));
+        self.regs.set_a(r as u8);
     }
     #[inline(always)]
     pub(super) fn alu_sub(&mut self, v: u8) {
-        let a = self.regs.a();
-        let (r, c) = a.overflowing_sub(v);
-        self.regs.set_f(
-            0x40
-                | (((r == 0) as u8) << 7)
-                | ((((a & 0x0F) < (v & 0x0F)) as u8) << 5)
-                | ((c as u8) << 4),
-        );
-        self.regs.set_a(r);
+        let (a, v) = (self.regs.a() as u32, v as u32);
+        let r = a.wrapping_sub(v);
+        self.regs.set_f(0x40 | arith_flags(a, v, r));
+        self.regs.set_a(r as u8);
     }
     #[inline(always)]
     pub(super) fn alu_sbc(&mut self, v: u8) {
-        let a = self.regs.a();
-        let c = self.regs.cf() as u8;
-        let r = a.wrapping_sub(v).wrapping_sub(c);
-        self.regs.set_f(
-            0x40
-                | (((r == 0) as u8) << 7)
-                | ((((a & 0x0F) < (v & 0x0F) + c) as u8) << 5)
-                | ((((a as u16) < (v as u16) + (c as u16)) as u8) << 4),
-        );
-        self.regs.set_a(r);
+        let (a, v) = (self.regs.a() as u32, v as u32);
+        let r = a.wrapping_sub(v).wrapping_sub(self.regs.cf() as u32);
+        self.regs.set_f(0x40 | arith_flags(a, v, r));
+        self.regs.set_a(r as u8);
     }
     #[inline(always)]
     pub(super) fn alu_and(&mut self, v: u8) {
@@ -154,34 +134,21 @@ impl Cpu {
     }
     #[inline(always)]
     pub(super) fn alu_cp(&mut self, v: u8) {
-        let a = self.regs.a();
-        let (r, c) = a.overflowing_sub(v);
-        self.regs.set_f(
-            0x40
-                | (((r == 0) as u8) << 7)
-                | ((((a & 0x0F) < (v & 0x0F)) as u8) << 5)
-                | ((c as u8) << 4),
-        );
+        let (a, v) = (self.regs.a() as u32, v as u32);
+        self.regs.set_f(0x40 | arith_flags(a, v, a.wrapping_sub(v)));
     }
     #[inline(always)]
     pub(super) fn inc8_val(&mut self, v: u8) -> u8 {
         let r = v.wrapping_add(1);
-        self.regs.set_f(
-            (self.regs.f() & 0x10)
-                | (((r == 0) as u8) << 7)
-                | ((((v & 0x0F) == 0x0F) as u8) << 5),
-        );
+        self.regs
+            .set_f((self.regs.f() & 0x10) | zero_flag(r) | (((v ^ r) & 0x10) << 1));
         r
     }
     #[inline(always)]
     pub(super) fn dec8_val(&mut self, v: u8) -> u8 {
         let r = v.wrapping_sub(1);
-        self.regs.set_f(
-            (self.regs.f() & 0x10)
-                | 0x40
-                | (((r == 0) as u8) << 7)
-                | ((((v & 0x0F) == 0) as u8) << 5),
-        );
+        self.regs
+            .set_f((self.regs.f() & 0x10) | 0x40 | zero_flag(r) | (((v ^ r) & 0x10) << 1));
         r
     }
 
@@ -252,6 +219,18 @@ impl Cpu {
         self.regs
             .set_f((self.regs.f() & 0x10) | 0x20 | ((((v & (1 << n)) == 0) as u8) << 7));
     }
+}
+
+#[inline(always)]
+fn zero_flag(r: u8) -> u8 {
+    ((r == 0) as u8) << 7
+}
+
+/// 8bit 加減算 `r = a ± v (± C)` の Z/H/C。`r` は 32bit のまま（借りは上位ビットへ符号拡張）渡す。
+/// `a ^ v ^ r` の bit4 が下位ニブルからの桁上がり／借り、`r` の bit8 が全体の桁上がり／借りになる。
+#[inline(always)]
+fn arith_flags(a: u32, v: u32, r: u32) -> u8 {
+    zero_flag(r as u8) | ((((a ^ v ^ r) & 0x10) << 1) | ((r >> 4) & 0x10)) as u8
 }
 
 /// src オペランドの値を `cpu.wz` に読み込む。
