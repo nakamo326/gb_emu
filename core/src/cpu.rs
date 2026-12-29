@@ -409,4 +409,41 @@ mod tests {
         run(&mut c, &mut m, 1); // NOP 完了。境界で IME 有効化されるが直後割り込みは次境界
         assert!(c.ime);
     }
+
+    #[test]
+    fn repeated_ei_does_not_postpone_interrupt() {
+        let (mut c, mut m) = setup(&[0xFB, 0xFB, 0xFB]); // EI; EI; EI
+        m.ie = 0x01;
+        m.if_ = 0x01;
+        run(&mut c, &mut m, 2 + 5);
+        assert_eq!(c.regs.pc, 0x0041);
+        // 2 個目の EI の直後に受け付ける
+        assert_eq!(m.read(STACK - 2), PROG as u8 + 2);
+    }
+
+    #[test]
+    fn interrupt_pending_at_ei_halt_returns_to_halt() {
+        let (mut c, mut m) = setup(&[0xFB, 0x76]); // EI; HALT
+        m.ie = 0x01;
+        m.if_ = 0x01;
+        run(&mut c, &mut m, 2 + 5);
+        assert_eq!(c.regs.pc, 0x0041);
+        assert_eq!(m.read(STACK - 2), PROG as u8 + 1);
+        assert!(!c.halted);
+    }
+
+    /// PCH のプッシュが IE を書き換えると、応じる割り込みが変わる（なくなれば 0x0000 へ飛ぶ）。
+    #[test]
+    fn pushing_pch_onto_ie_changes_vector() {
+        for (ie_after, vector, if_after) in [(0xC0u8, 0x0000u16, 0x03u8), (0xC2, 0x0048, 0x01)] {
+            let (mut c, mut m) = setup(&[]);
+            c.regs.pc = (ie_after as u16) << 8 | 0x01; // 戻り先は PC - 1
+            c.regs.sp = 0x0000;
+            c.ime = true;
+            m.ie = 0x01;
+            m.if_ = 0x03;
+            run(&mut c, &mut m, 5);
+            assert_eq!((c.regs.pc, m.if_), (vector + 1, if_after));
+        }
+    }
 }
