@@ -253,6 +253,127 @@ impl Cpu {
         3 + self.extra_cycles
     }
 
+    /// イベント境界 (`budget` サイクル) または `bus.batch_break` / `self.halted` まで
+    /// Thumb/ARM モード分離＋ローカル `pc` 保持のタイトなループで命令を連続実行する。
+    /// 挙動は [`Cpu::step`] の繰り返しと完全一致する。
+    pub fn run_batch(&mut self, bus: &mut Bus, budget: u32) -> u32 {
+        let mut elapsed = 0u32;
+        while elapsed < budget && !bus.batch_break && !self.halted {
+            if self.hle_bios && self.regs[15] == HLE_IRQ_RETURN {
+                self.hle_irq_return(bus);
+                let c = 4;
+                elapsed += c;
+                if bus.timers.active_mask != 0 {
+                    bus.pending_cycles += c;
+                }
+                continue;
+            }
+            if self.thumb() {
+                elapsed = self.run_thumb_batch(bus, budget, elapsed);
+            } else {
+                elapsed = self.run_arm_batch(bus, budget, elapsed);
+            }
+        }
+        elapsed
+    }
+
+    fn run_thumb_batch(&mut self, bus: &mut Bus, budget: u32, mut elapsed: u32) -> u32 {
+        let timers_active = bus.timers.active_mask != 0;
+        let mut pc = self.regs[15] & !1;
+        loop {
+            let op = bus.fetch16_fast(pc);
+            self.regs[15] = pc.wrapping_add(4);
+            self.branched = false;
+            self.extra_cycles = 0;
+            self.exec_thumb(bus, op);
+            let c = 3 + self.extra_cycles;
+            elapsed += c;
+            if timers_active {
+                bus.pending_cycles += c;
+            }
+            if !self.branched {
+                pc = pc.wrapping_add(2);
+                if elapsed >= budget || bus.batch_break || self.halted {
+                    self.regs[15] = pc;
+                    if !timers_active && bus.timers.active_mask != 0 {
+                        bus.pending_cycles += c;
+                    }
+                    return elapsed;
+                }
+            } else {
+                if !self.thumb() {
+                    self.regs[15] &= !3;
+                    if !timers_active && bus.timers.active_mask != 0 {
+                        bus.pending_cycles += c;
+                    }
+                    return elapsed;
+                }
+                pc = self.regs[15] & !1;
+                if elapsed >= budget
+                    || bus.batch_break
+                    || self.halted
+                    || (self.hle_bios && pc == HLE_IRQ_RETURN)
+                {
+                    self.regs[15] = pc;
+                    if !timers_active && bus.timers.active_mask != 0 {
+                        bus.pending_cycles += c;
+                    }
+                    return elapsed;
+                }
+            }
+        }
+    }
+
+    fn run_arm_batch(&mut self, bus: &mut Bus, budget: u32, mut elapsed: u32) -> u32 {
+        let timers_active = bus.timers.active_mask != 0;
+        let mut pc = self.regs[15] & !3;
+        loop {
+            let op = bus.fetch32_fast(pc);
+            self.regs[15] = pc.wrapping_add(8);
+            self.branched = false;
+            self.extra_cycles = 0;
+            let cond = op >> 28;
+            if cond == 0xE || self.check_cond(cond) {
+                self.exec_arm(bus, op);
+            }
+            let c = 3 + self.extra_cycles;
+            elapsed += c;
+            if timers_active {
+                bus.pending_cycles += c;
+            }
+            if !self.branched {
+                pc = pc.wrapping_add(4);
+                if elapsed >= budget || bus.batch_break || self.halted {
+                    self.regs[15] = pc;
+                    if !timers_active && bus.timers.active_mask != 0 {
+                        bus.pending_cycles += c;
+                    }
+                    return elapsed;
+                }
+            } else {
+                if self.thumb() {
+                    self.regs[15] &= !1;
+                    if !timers_active && bus.timers.active_mask != 0 {
+                        bus.pending_cycles += c;
+                    }
+                    return elapsed;
+                }
+                pc = self.regs[15] & !3;
+                if elapsed >= budget
+                    || bus.batch_break
+                    || self.halted
+                    || (self.hle_bios && pc == HLE_IRQ_RETURN)
+                {
+                    self.regs[15] = pc;
+                    if !timers_active && bus.timers.active_mask != 0 {
+                        bus.pending_cycles += c;
+                    }
+                    return elapsed;
+                }
+            }
+        }
+    }
+
     pub(crate) fn check_cond(&self, cond: u32) -> bool {
         let n = self.cpsr & FLAG_N != 0;
         let z = self.cpsr & FLAG_Z != 0;

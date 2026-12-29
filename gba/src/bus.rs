@@ -127,6 +127,60 @@ impl Bus {
         &mut *self.iwram
     }
 
+    /// アライン済み PC からの高速命令フェッチ（Thumb 用 16bit）。ROM → IWRAM → EWRAM の順で直読。
+    #[inline(always)]
+    pub(crate) fn fetch16_fast(&mut self, addr: u32) -> u16 {
+        let region = addr >> 24;
+        if (0x08..=0x0D).contains(&region) {
+            let a = addr as usize & 0x1FF_FFFE;
+            if let Some(c) = self.rom.get(a..a + 2) {
+                return u16::from_le_bytes([c[0], c[1]]);
+            }
+            return self.read_rom_oob16(addr);
+        }
+        if region == 0x03 {
+            let a = addr as usize & (IWRAM_SIZE - 2);
+            return u16::from_le_bytes([self.iwram[a], self.iwram[a + 1]]);
+        }
+        if region == 0x02 {
+            let a = addr as usize & (EWRAM_SIZE - 2);
+            return u16::from_le_bytes([self.ewram[a], self.ewram[a + 1]]);
+        }
+        self.read16_slow(addr)
+    }
+
+    /// アライン済み PC からの高速命令フェッチ（ARM 用 32bit）。IWRAM → ROM → EWRAM の順で直読。
+    #[inline(always)]
+    pub(crate) fn fetch32_fast(&mut self, addr: u32) -> u32 {
+        let region = addr >> 24;
+        if region == 0x03 {
+            let a = addr as usize & (IWRAM_SIZE - 4);
+            return u32::from_le_bytes([
+                self.iwram[a],
+                self.iwram[a + 1],
+                self.iwram[a + 2],
+                self.iwram[a + 3],
+            ]);
+        }
+        if (0x08..=0x0D).contains(&region) {
+            let a = addr as usize & 0x1FF_FFFC;
+            if let Some(c) = self.rom.get(a..a + 4) {
+                return u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            return self.read_rom_oob32(addr);
+        }
+        if region == 0x02 {
+            let a = addr as usize & (EWRAM_SIZE - 4);
+            return u32::from_le_bytes([
+                self.ewram[a],
+                self.ewram[a + 1],
+                self.ewram[a + 2],
+                self.ewram[a + 3],
+            ]);
+        }
+        self.read32_slow(addr)
+    }
+
     /// キー状態を更新し、KEYCNT の条件を満たせば割り込みを要求する。
     pub fn set_keys(&mut self, keys: u16) {
         self.keys = keys & 0x3FF;

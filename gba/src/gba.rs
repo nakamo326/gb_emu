@@ -169,15 +169,7 @@ impl Gba {
             self.bus.batch_break = false;
             self.bus.pending_cycles = 0;
 
-            let mut elapsed = 0u32;
-            while elapsed < budget {
-                let c = self.cpu.step(&mut self.bus);
-                elapsed += c;
-                self.bus.pending_cycles += c;
-                if self.bus.batch_break || self.cpu.halted {
-                    break;
-                }
-            }
+            let elapsed = self.cpu.run_batch(&mut self.bus, budget);
 
             // バッチ終了後に DMA / Timer / PPU を一括同期
             self.bus.dma_service();
