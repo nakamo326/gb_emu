@@ -27,7 +27,7 @@ const SPI_MAX_CHUNK: usize = 512;
 
 // --- 情報オーバーレイ (FPS など) ---
 const OVERLAY_SCALE: u16 = 2; // フォント拡大率 (5x7 → 10x14)
-const OVERLAY_X: u16 = 4; // GB 領域上の余白バンド内の描画位置
+const OVERLAY_X: u16 = 2; // GB 領域上の余白バンド内の描画位置
 const OVERLAY_Y: u16 = 12;
 const OVERLAY_FG: u16 = rgb565(0xFF, 0xFF, 0xFF);
 const OVERLAY_BG: u16 = rgb565(0x00, 0x00, 0x00);
@@ -43,6 +43,32 @@ const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
 const LPSPI4_TX_DMA_SOURCE: u32 = 80;
 
 static mut FB: [[u32; BUF_U32]; 2] = [[0; BUF_U32]; 2];
+
+/// CASET / RASET のパラメータに、消灯やスリープのコマンドと同じ値 (0x28 DISPOFF, 0x10 SLPIN) が
+/// 現れないか。送出は DC を low→high に戻した直後なので、SAI からの結合グリッチで DC が low に
+/// 引き戻されるとコマンドとして実行され、画面が消える (docs/blackscreen_investigation.md)。
+const fn is_safe_coordinate(v: u16) -> bool {
+    let low = v as u8;
+    low != 0x28 && low != 0x10
+}
+
+/// オーバーレイの 2 行に並びうる全セルの座標を調べる。
+const fn overlay_is_safe(width: u16, col_offset: u16, row_offset: u16) -> bool {
+    let cell_w = (font::WIDTH as u16 + 1) * OVERLAY_SCALE;
+    let cell_h = (font::HEIGHT as u16 + 1) * OVERLAY_SCALE;
+    let mut x = OVERLAY_X;
+    while x + cell_w <= width {
+        if !is_safe_coordinate(x + col_offset) || !is_safe_coordinate(x + col_offset + cell_w - 1) {
+            return false;
+        }
+        x += cell_w;
+    }
+    let y = OVERLAY_Y + row_offset;
+    is_safe_coordinate(y)
+        && is_safe_coordinate(y + cell_h - 1)
+        && is_safe_coordinate(y + cell_h)
+        && is_safe_coordinate(y + cell_h * 2 - 1)
+}
 
 /// パネルの RST は 3.3V 固定配線とし、GPIO では駆動しない (pin 8 はカートの A15 に転用)。
 /// リセットは初期化シーケンス先頭の SWRESET で代替する。
@@ -79,6 +105,13 @@ where
     DC: OutputPin,
 {
     pub fn new(spi: SPI, dc: DC, channel: Channel) -> Self {
+        // render_overlay() は呼び出しを止めてあり検査されないため、必ず使われる new() で確かめる。
+        const {
+            assert!(
+                overlay_is_safe(P::WIDTH, P::COL_OFFSET, P::ROW_OFFSET),
+                "OVERLAY_X/Y のどこかのセルの座標が 0x28 (DISPOFF) か 0x10 (SLPIN) になり、画面が消えうる",
+            );
+        }
         let mut d = Self {
             spi,
             dc,
@@ -495,6 +528,8 @@ where
         //      ここは GB の DMA が走っていない区間なので SPI バスは空いている。
         // 検証のため一時的に PIO 描画 (render_overlay) を無効化 (2026-07-09)。
         // 音切れ・全体的な遅延の原因がここにあるかどうかを切り分けるため。
+        // 再開すると、描画のたびに set_window() が x0=0x28 を送り直す。文字の座標は overlay_is_safe() が
+        // 検査するが、こちらは対象外なので、GB 領域の位置もずらす必要がある。
         self.update_fps();
         if self.fps_dirty {
             self.fps_dirty = false;

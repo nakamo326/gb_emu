@@ -11,6 +11,8 @@ pub mod cartridge;
 pub mod cpu;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod known_limitations_tests;
 pub mod gameboy;
 pub mod hram;
 pub mod input;

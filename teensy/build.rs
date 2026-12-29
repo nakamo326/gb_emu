@@ -37,7 +37,7 @@ fn resolve_rom_path() {
             let p = PathBuf::from(&p);
             if p.is_absolute() { p } else { manifest_dir.join(p) }
         }
-        Err(_) => manifest_dir.join("../../roms/game.gb"),
+        Err(_) => manifest_dir.join("../roms/game.gb"),
     };
     let rom_path = rom_path.canonicalize().unwrap_or_else(|e| {
         panic!("ROM not found at {}: {}", rom_path.display(), e)

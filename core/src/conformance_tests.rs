@@ -1,7 +1,7 @@
 //! 実機で確認された検証 ROM [Mooneye Test Suite](https://github.com/Gekkio/mooneye-test-suite) /
 //! [SameSuite](https://github.com/LIJI32/SameSuite) のうち、合格しているものの回帰テスト。
 //!
-//! 合格していない ROM は同梱しない。理由は `docs/IMPLEMENTATION_STATUS.md` にまとめてある。
+//! 合格していない ROM は同梱しない。理由は `known_limitations_tests.rs` にまとめてある。
 
 use std::path::{Path, PathBuf};
 

@@ -193,6 +193,9 @@ struct TileCursor {
 
 /// `dst` をタイル 1 行ずつ (8px 単位) で埋める。BG と Window の共通処理。
 /// `MASK` はスプライトのある行でだけ必要になる `mask` を生成するか。
+///
+/// VRAM を 1 本の配列として索引すると、Cortex-M7 ではレジスタが足りず退避が増えて遅くなる。
+/// 128bit 単位の書き込みは 0.2% しか縮まず、`unsafe` を増やすほどではない（いずれも m7_bench で計測）。
 fn draw_tiles<const CGB: bool, const MASK: bool, const PALETTES: usize>(
     vram: &[[u8; 0x2000]; 2],
     pairs: &[[u32; 16]; PALETTES],

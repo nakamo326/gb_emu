@@ -7,7 +7,8 @@
 //! QEMU `-icount shift=0` で決定論的に計測する。
 //! 測れるのは実行命令数（デュアルイシュー・分岐予測ミス・キャッシュ/PSRAM 待ちは含まない）で、
 //! Teensy 4.1 @ 600 MHz の 1 フレーム予算 (10,045,624 cycles @ 59.7275 Hz) との比較および
-//! 最適化前後の相対比較・映像/CPU ハッシュ不変性確認に使う。
+//! 最適化前後の相対比較に使う。命令数がシナリオごとの上限を超えるか、映像・CPU のハッシュが
+//! 変わると失敗で終わる。
 #![no_std]
 #![no_main]
 
@@ -403,7 +404,15 @@ const WARMUP_FRAMES: usize = 5;
 const MEASURE_FRAMES: usize = 20;
 const HASH_FRAMES: usize = 4;
 
-fn measure_scenario(name: &str, gba: &mut Gba) {
+/// `max_insns` は実測に約 3% の余裕を足した値。速くしたときは、元に戻ったことに気づけるよう下げる。
+struct Expected {
+    max_insns: u64,
+    video: u32,
+    cpu: u32,
+}
+
+/// 期待どおりなら `true`。
+fn measure_scenario(name: &str, gba: &mut Gba, expected: Expected) -> bool {
     let mut sink = HashSink { enabled: false, hash: FNV_OFFSET };
     for _ in 0..WARMUP_FRAMES {
         gba.run_frame_with_sink(&mut sink);
@@ -436,6 +445,15 @@ fn measure_scenario(name: &str, gba: &mut Gba) {
         sink.hash,
         cpu_hash
     );
+    let slow = insns_per_frame > expected.max_insns;
+    if slow {
+        hprintln!("NG: 命令数が上限 {} を超えた", expected.max_insns);
+    }
+    let changed = (sink.hash, cpu_hash) != (expected.video, expected.cpu);
+    if changed {
+        hprintln!("NG: 映像か CPU の状態が変わった。意図した変更なら期待値のハッシュを更新する");
+    }
+    !slow && !changed
 }
 
 #[entry]
@@ -454,6 +472,8 @@ fn main() -> ! {
         core::mem::size_of::<gba_core::cpu::Cpu>(),
     );
     hprintln!("1 GBA frame @ Teensy 4.1 600MHz = {} cycles (59.73 Hz)", TEENSY_CYCLES_PER_FRAME);
+
+    let mut ok = true;
 
     // 1. 典型ゲーム: Thumb ROM + HALT + VBlank/Timer IRQ + HBlank DMA + Mode0 2BG + 32 OBJ
     {
@@ -477,7 +497,11 @@ fn main() -> ! {
         gba.bus.write16(0x0400_00BA, 0xA240);
         gba.bus.write16(0x0400_0200, 0x0009);
         gba.bus.write16(0x0400_0208, 1);
-        measure_scenario("1. Thumb+Mode0 (HALT+IRQ+DMA, 2BG)", &mut gba);
+        ok &= measure_scenario(
+            "1. Thumb+Mode0 (HALT+IRQ+DMA, 2BG)",
+            &mut gba,
+            Expected { max_insns: 3_270_000, video: 0x1e36_1e04, cpu: 0xc4c0_fe56 },
+        );
     }
 
     // 2. PPU フルエフェクト: Thumb HALT + 4BG + 32 OBJ (半透明) + αブレンド + 3 ウィンドウ
@@ -504,7 +528,11 @@ fn main() -> ! {
         gba.bus.write16(0x0400_0004, 0x0008);
         gba.bus.write16(0x0400_0200, 0x0001);
         gba.bus.write16(0x0400_0208, 1);
-        measure_scenario("2. Thumb+Mode0 (HALT, 4BG+Win+Bld)", &mut gba);
+        ok &= measure_scenario(
+            "2. Thumb+Mode0 (HALT, 4BG+Win+Bld)",
+            &mut gba,
+            Expected { max_insns: 7_750_000, video: 0xdfc9_0ab8, cpu: 0xc4c0_fe56 },
+        );
     }
 
     // 3. CPU 100% ビジー (Thumb ROM + Mode0 2BG + 32 OBJ)
@@ -518,7 +546,11 @@ fn main() -> ! {
         gba.bus.write16(0x0400_0008, 24 << 8);
         gba.bus.write16(0x0400_000A, 1 | (25 << 8));
         gba.bus.write16(0x0400_0014, 7);
-        measure_scenario("3. Thumb+Mode0 (100% busy CPU)", &mut gba);
+        ok &= measure_scenario(
+            "3. Thumb+Mode0 (100% busy CPU)",
+            &mut gba,
+            Expected { max_insns: 8_610_000, video: 0xc59e_c433, cpu: 0xe5ac_cc0d },
+        );
     }
 
     // 4. ワーストケース: ARM IWRAM 100% ビジー + Mode2 2 Affine BG + 16 OBJ (4 Affine)
@@ -539,9 +571,13 @@ fn main() -> ! {
         gba.bus.write16(0x0400_0032, (-0x0040i16) as u16);
         gba.bus.write16(0x0400_0034, 0x0040);
         gba.bus.write16(0x0400_0036, 0x0120);
-        measure_scenario("4. ARM+Mode2 Affine (100% busy CPU)", &mut gba);
+        ok &= measure_scenario(
+            "4. ARM+Mode2 Affine (100% busy CPU)",
+            &mut gba,
+            Expected { max_insns: 9_150_000, video: 0x48e7_06e5, cpu: 0x326d_d25e },
+        );
     }
 
-    debug::exit(debug::EXIT_SUCCESS);
+    debug::exit(if ok { debug::EXIT_SUCCESS } else { debug::EXIT_FAILURE });
     loop {}
 }

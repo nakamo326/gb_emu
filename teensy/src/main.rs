@@ -70,7 +70,6 @@ use input::GpioInput;
 /// ROM の供給元は feature で切り替える:
 ///   - デフォルト: Flash に埋め込んだ ROM (include_bytes!)。
 ///   - `real-cart`: GPIO バス経由で実カートリッジを読む (`make FEATURES=real-cart build`)。
-/// SDカード対応は docs/teensy_setup_guide.md を参照。
 
 // デフォルトは roms/game.gb。GB_ROM 環境変数または Makefile の ROM 変数で上書き可能:
 //   make ROM=/path/to/game.gbc build
