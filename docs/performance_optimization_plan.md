@@ -75,16 +75,34 @@
 
 ---
 
-## 2. 実機検証が必要な改善項目（今後の候補）
+## 2. 実機検証が必要な改善項目（今後の候補・検証待ち）
 
-実カートリッジ・ST7789 液晶・MAX98357A DAC・自作 PCB での動作確認が必要なため、今回はドキュメント化に留め、実機環境が揃った段階で着手する。
+実カートリッジ・ST7789 液晶・MAX98357A DAC・自作 PCB での動作確認が必要な項目。項目 A は先行実装済みで実機検証待ち、項目 B〜D は未着手。
 
-| # | 項目 | 対象 | 期待効果 | 実機検証が必要な理由 |
+| # | 項目 | 対象 | 期待効果 | 状態・実機検証が必要な理由 |
 |---|---|---|---|---|
-| A | 実カート ROM 読出の先行アドレス発行（パイプライン化） | `teensy/src/cartridge.rs`, `core/src/platform.rs`, `core/src/gameboy.rs`, `core/src/mmu.rs` | 命令実行時間と ROM 応答待ち（約 232ns）を並列化し、100% 直読のまま読出待ちを大幅隠蔽（Teensy ITCM も -14KB 縮小） | **🔧 実装済（実機検証待ち）**: 実カート（DMG マスク ROM / MBC1・3・5）での `/RD` 保持・アドレス遷移タイミング・割り込み競合の実機動作検証が必要 |
-| B | PPU → SPI DMA ゼロコピー化（`FB[back]` への直接描画） | `core/src/ppu.rs`, `core/src/platform.rs`, `teensy/src/display/mod.rs` | 毎フレーム 46KB の `fill_buffer` コピーと PPU 内 46KB バッファを撤去 | ST7789 向け 32bit SPI ワード内のハーフワード順・DMA 転送中のバッファ切替競合・画面テアリングの実機確認が必要 |
-| C | 自作 4 層 PCB 実装後の `ROM_SETUP_ITERS` / `ROM_ACCESS_ITERS` 再チューニング | `teensy/src/cartridge.rs` | 4 層 PCB による配線長・寄生容量低減を活かし、ブレッドボード基準（約 232ns）から待機サイクルを短縮 | 4 層 PCB 実機＋複数タイトル実カートでの 32KB 全ビット反転スイープ実測が必要 |
-| D | LPSPI4 DMA の `FCR.TXWATER` 調整・オーバーレイ描画の非ブロッキング化 | `teensy/src/display/mod.rs` | DMA バースト効率向上および FPS オーバーレイ再有効化時のフレームスパイク回避 | ST7789 での SPI グリッチ／ブラックアウト現象（`docs/blackscreen_investigation.md`）が再発しないことの実機確認が必要 |
+| A | 実カート ROM 読出の先行アドレス発行（パイプライン化） | `teensy/src/cartridge.rs`, `core/src/platform.rs`, `core/src/gameboy.rs`, `core/src/mmu.rs` | 命令実行時間と ROM 応答待ち（約 232ns）を並列化し、100% 直読のまま読出待ちを大幅隠蔽（Teensy ITCM も -14KB 縮小、ローカル試算で約 35〜55% 削減） | **🔧 実装済（実機検証待ち）**: 実カート（DMG マスク ROM / MBC1・3・5）での `/RD` 保持・アドレス遷移タイミング・割り込み競合の実機動作検証が必要 |
+| B | PPU → SPI DMA ゼロコピー化（`FB[back]` への直接描画） | `core/src/ppu.rs`, `core/src/platform.rs`, `teensy/src/display/mod.rs` | 毎フレーム 46KB の `fill_buffer` コピーと PPU 内 46KB バッファを撤去 | ⏳ 未着手: ST7789 向け 32bit SPI ワード内のハーフワード順・DMA 転送中のバッファ切替競合・画面テアリングの実機確認が必要 |
+| C | 自作 4 層 PCB 実装後の `ROM_SETUP_ITERS` / `ROM_ACCESS_ITERS` 再チューニング | `teensy/src/cartridge.rs` | 4 層 PCB による配線長・寄生容量低減を活かし、ブレッドボード基準（約 232ns）から待機サイクルを短縮 | ⏳ 未着手: 4 層 PCB 実機＋複数タイトル実カートでの 32KB 全ビット反転スイープ実測が必要 |
+| D | LPSPI4 DMA の `FCR.TXWATER` 調整・オーバーレイ描画の非ブロッキング化 | `teensy/src/display/mod.rs` | DMA バースト効率向上および FPS オーバーレイ再有効化時のフレームスパイク回避 | ⏳ 未着手: ST7789 での SPI グリッチ／ブラックアウト現象（`docs/blackscreen_investigation.md`）が再発しないことの実機確認が必要 |
+
+### 実機検証チェックリスト（Teensy 4.1 `real-cart`）
+
+実機環境（ブレッドボードまたは 4 層 PCB）へ書き込んだ際に以下を順番に確認する：
+
+#### 1. 項目 A（1 バイト先行アドレス発行・`72dbc84`）の動作確認
+- [ ] **起動ヘッダ検査**: USB シリアルログに `header_checksum=ok` と正常な `cgb_flag` / `cart_type` / `rom_size` が出ること（`0x134..=0x14C` の連続読出でプリフェッチ HIT が連続発生する最初の関門）
+- [ ] **複数マッパー実カートでの動作**: DMG (ROM only / MBC1)・MBC3（RTC 含む）・MBC5（CGB 倍速対応タイトル含む）で起動・グラフィック化け・フリーズがないこと
+- [ ] **バンク切替と SRAM セーブ**: 頻繁なバンク切替・SRAM セーブ書込後に電源再投入してセーブデータが破損していないこと（`write()` 前の `/RD=H` 解除＋100ns ターンアラウンド確認）
+- [ ] **性能効果の実測**: 従来実装（`89fce19` 以前）と `72dbc84` 以降で `record_work`（1 フレーム実処理時間 [µs]）を比較し、フレーム負荷低下を確認する（ローカル試算: `cargo run -p gb-core --release --features rgb565-output --example prefetch_sim`）
+- **不具合時の切り分け手順**:
+  - 読出ビット化けが出る場合: `teensy/src/cartridge.rs` の `ROM_ACCESS_CYCLES`（現在 `112` ≒ 187ns）を `128`〜`140` へ増やして再確認
+  - バンク切替／SRAM 書込で化ける場合: `ROM_BUS_TURNAROUND_ITERS`（現在 `30` = 100ns）を `45`〜`60` へ増やす、または `72dbc84` を一時リバートして A/B 切り分け
+
+#### 2. 第 1〜5 弾 Teensy 側最適化（#4, #5, #6, #17, #24）の実機回帰確認
+- [ ] **起動・メモリ安定性**: `cortex-m7` ターゲット（#5）・`.rodata` DTCM 配置（#6）・`GameBoy::init_in_place`（#17）でクラッシュやスタック異常が起きないこと
+- [ ] **音声品質・ペーシング**: `SaiAudio::push_raw` / `push_raw_const`（#4, #24）で 4ch 発音・無音遷移・効果音にノイズや音飛びがなく、59.7fps の WFI ペーシングが安定すること
+- [ ] **画面表示**: PPU `[u32; 16]` 2px ペア LUT・Window 遮蔽クリッピング・OAM 144bit マスク（#20, #21, #23）で BG・Window・スプライトの描画乱れやちらつきがないこと
 
 ### 補足: GB/GBC 実カートプリフェッチの最適解（Teensy 4.1 vs RP2350B）
 
