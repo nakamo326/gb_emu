@@ -1245,6 +1245,12 @@ impl Ppu {
         self.oam_y_dirty = true;
     }
 
+    /// モードによるアクセス制限を受けない VRAM (両バンク) と OAM の内容。
+    #[cfg(test)]
+    pub(crate) fn memory_snapshot(&self) -> (&[[u8; 0x2000]; 2], &[u8; 0xA0]) {
+        (&self.vram, &self.oam)
+    }
+
     /// デバッグ用: 現在の LCDC 値。
     pub fn lcdc(&self) -> u8 {
         self.lcdc

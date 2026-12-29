@@ -3,6 +3,8 @@
 pub mod apu;
 pub mod bootrom;
 pub mod cpu;
+#[cfg(test)]
+mod fuzz_tests;
 pub mod gameboy;
 pub mod hram;
 pub mod input;

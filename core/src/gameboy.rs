@@ -108,6 +108,16 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         self.cpu.debug_regs()
     }
 
+    #[cfg(test)]
+    pub(crate) fn audio_mut(&mut self) -> &mut A {
+        &mut self.audio
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cpu_snapshot(&self) -> [u16; 6] {
+        self.cpu.snapshot()
+    }
+
     /// `cpu_cycles` CPU M-cycle 分だけ Timer と PPU を一括進行し、経過した AV サイクル数と
     /// フレーム完成・終了フラグを返す。
     /// `cpu_cycles` は次の Timer IRQ および次の PPU モード遷移を超えない値であること。
