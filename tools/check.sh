@@ -23,7 +23,7 @@ check_commits() {
     local base ok=0 subject
     base=$(git merge-base HEAD origin/master 2>/dev/null || git merge-base HEAD master) || return 1
     while IFS= read -r subject; do
-        [[ $subject =~ ^(feat|fix|docs|style|refactor|test|chore|perf|revert)(\([^\)]+\))?!?:\  ]] &&
+        [[ $subject =~ ^(feat|fix|docs|style|refactor|test|chore|perf|ci|revert)(\([^\)]+\))?!?:\  ]] &&
         python3 -c 'import re, sys; sys.exit(not re.search("[ぁ-んァ-ヶ一-龠]", sys.argv[1]))' "$subject" ||
         { echo "件名を <type>(<scope>): <日本語> の形にする: $subject"; ok=1; }
     done < <(git log --no-merges --format=%s "$base..HEAD")
