@@ -109,6 +109,10 @@ pub struct Ppu {
 
     line_cycles: u32,
     in_hblank: bool,
+    /// WIN0V/WIN1V の実機準拠ライン開始ラッチ（VBlank 含む毎ラインで y1 一致=true / y2 一致=false）
+    win0_in_v: bool,
+    win1_in_v: bool,
+    win_v_init: bool,
 }
 
 impl Ppu {
@@ -182,6 +186,9 @@ impl Ppu {
             bldy: 0,
             line_cycles: 0,
             in_hblank: false,
+            win0_in_v: false,
+            win1_in_v: false,
+            win_v_init: false,
         }
     }
 
@@ -277,6 +284,23 @@ impl Ppu {
         })
     }
 
+    #[inline]
+    fn update_window_v(&mut self) {
+        let y = self.vcount;
+        if y == (self.win0v >> 8) {
+            self.win0_in_v = true;
+        }
+        if y == (self.win0v & 0xFF) {
+            self.win0_in_v = false;
+        }
+        if y == (self.win1v >> 8) {
+            self.win1_in_v = true;
+        }
+        if y == (self.win1v & 0xFF) {
+            self.win1_in_v = false;
+        }
+    }
+
     #[inline(always)]
     fn step_inner<F: FnOnce(&mut Self, usize)>(&mut self, cycles: u32, render: F) -> PpuEvents {
         let mut ev = PpuEvents::default();
@@ -285,6 +309,10 @@ impl Ppu {
         if !self.in_hblank && self.line_cycles >= HBLANK_START {
             self.in_hblank = true;
             if self.vcount < HEIGHT as u16 {
+                if !self.win_v_init {
+                    self.win_v_init = true;
+                    self.update_window_v();
+                }
                 let ly = self.vcount as usize;
                 render(self, ly);
                 // アフィン内部リファレンスをライン毎に進める
@@ -309,6 +337,8 @@ impl Ppu {
                 self.bgx_int = self.bgx;
                 self.bgy_int = self.bgy;
             }
+            self.win_v_init = true;
+            self.update_window_v();
             if self.vcount == HEIGHT as u16 {
                 ev.frame_done = true;
                 ev.vblank_dma = true;
@@ -420,8 +450,8 @@ impl Ppu {
             bgy_int: self.bgy_int,
             win0h: self.win0h,
             win1h: self.win1h,
-            win0v: self.win0v,
-            win1v: self.win1v,
+            win0_in_v: self.win0_in_v,
+            win1_in_v: self.win1_in_v,
             winin: self.winin,
             winout: self.winout,
             bldcnt: self.bldcnt,
@@ -455,8 +485,8 @@ impl Ppu {
             bgy_int: self.bgy_int,
             win0h: self.win0h,
             win1h: self.win1h,
-            win0v: self.win0v,
-            win1v: self.win1v,
+            win0_in_v: self.win0_in_v,
+            win1_in_v: self.win1_in_v,
             winin: self.winin,
             winout: self.winout,
             bldcnt: self.bldcnt,
@@ -483,8 +513,8 @@ struct PpuRenderView<'a> {
     bgy_int: [i32; 2],
     win0h: u16,
     win1h: u16,
-    win0v: u16,
-    win1v: u16,
+    win0_in_v: bool,
+    win1_in_v: bool,
     winin: u16,
     winout: u16,
     bldcnt: u16,
@@ -718,10 +748,10 @@ impl PpuRenderView<'_> {
                     }
                 }
             }
-            if dispcnt & 0x4000 != 0 && in_window_v(self.win1v, ly) {
+            if dispcnt & 0x4000 != 0 && self.win1_in_v {
                 fill_window_h(&mut win_ctl, self.win1h, ((self.winin >> 8) & 0x3F) as u8);
             }
-            if dispcnt & 0x2000 != 0 && in_window_v(self.win0v, ly) {
+            if dispcnt & 0x2000 != 0 && self.win0_in_v {
                 fill_window_h(&mut win_ctl, self.win0h, (self.winin & 0x3F) as u8);
             }
         }
@@ -1263,13 +1293,6 @@ const OBJ_SIZES: [[(i32, i32); 4]; 3] = [
     [(16, 8), (32, 8), (32, 16), (64, 32)],   // 横長
     [(8, 16), (8, 32), (16, 32), (32, 64)],   // 縦長
 ];
-
-/// WINxV の垂直範囲判定（y1 > y2 のときは画面端をまたぐ）
-#[inline]
-fn in_window_v(v: u16, y: usize) -> bool {
-    let (y1, y2) = ((v >> 8) as usize, (v & 0xFF) as usize);
-    if y1 <= y2 { y1 <= y && y < y2 } else { y >= y1 || y < y2 }
-}
 
 /// WINxH の水平範囲に対して制御バイトを一括設定する
 #[inline]
