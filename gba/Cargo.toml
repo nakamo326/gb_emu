@@ -6,3 +6,15 @@ edition = "2024"
 [dependencies]
 # no_std での浮動小数点関数（HLE BIOS の三角関数・平方根に使用）
 libm = "0.2"
+
+[dev-dependencies]
+png = "0.18"
+
+[features]
+default = ["alloc"]
+# ヒープ割当 (Box/Vec) を使うホスト向け構成。--no-default-features で完全 no_std / ゼロ alloc ビルド可能
+alloc = []
+# PPU 出力を GBA ネイティブ RGB555 ではなく LCD (ST7789 等) 向け RGB565 で直接生成する
+rgb565-output = []
+# PPU 内部の 76.8KB フレームバッファを省略し、スキャンライン直出力 (ScanlineSink) のみとする
+scanline-only = []

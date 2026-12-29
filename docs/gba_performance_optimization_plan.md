@@ -121,9 +121,9 @@ GBA の総 RAM は約 466KB（フレームバッファ 76.8KB 別）。Teensy 4.
 | 10 | Phase 3: CPU | `check_cond` 32B ビットマスク LUT + `AL` 高速パス ＋ CPSR フラグ一括更新 ＋ `LDM/STM/PUSH/POP` `trailing_zeros` 化 | `gba/src/cpu/mod.rs`, `arm.rs`, `thumb.rs` | 条件判定・フラグ更新・ブロック転送のオーバーヘッド削減 | ✅ 完了 |
 | 11 | Phase 3: CPU | Thumb 10bit LUT (`op >> 6`, 1024 エントリ) テーブル駆動デコード化 | `gba/src/cpu/thumb.rs` | 多段 `match` 解消、命令ディスパッチ 1 回化（DTCM 1KB） | ✅ 完了 |
 | 12 | Phase 3: CPU | ARM 12bit LUT (`4096` エントリ) テーブル駆動デコード化 | `gba/src/cpu/arm.rs` | 13 段 `if-else` チェーン撤廃、`S` ビット・即値/レジスタシフト特殊化（DTCM 4KB） | ✅ 完了 |
-| 13 | Phase 4: 組込み | PPU スキャンライン直出力 (`ScanlineSink`) ＋ `rgb565-output` feature（パレット書込時 RGB565 変換） | `gba/src/ppu.rs`, `gba/src/gba.rs`, `gba/Cargo.toml` | 76.8KB フレームバッファ撤去、Teensy ST7789 向け色変換コストゼロ化 | ⏳ 次着手 |
-| 14 | Phase 4: 組込み | `alloc` 依存の分離（`feature = "alloc"` デフォルト有効）、`swi::lz77`/`rl_uncomp` ゼロアロケーション化、固定配列 / 外部バッファ注入＋`init_in_place` | `gba/src/lib.rs`, `bus.rs`, `ppu.rs`, `cpu/swi.rs` | DTCM/OCRAM2/PSRAM への静的セクション配置を可能にし、Teensy 4.1 移植準備を完了 | ⏳ 未着手 |
-| 15 | Phase 4: 組込み | Teensy 4.1 (`thumbv7em-none-eabihf`, `cortex-m7`) クロスビルド・ELF セクション/コードサイズ検証 | `gba/`, 検証用クレート or ビルド確認 | ITCM / DTCM / OCRAM2 収まりと Cortex-M7 逆アセンブル品質を定量確認 | ⏳ 未着手 |
+| 13 | Phase 4: 組込み | PPU スキャンライン直出力 (`ScanlineSink`) ＋ `rgb565-output` / `scanline-only` feature（パレット書込時 RGB565 変換） | `gba/src/ppu.rs`, `gba/src/gba.rs`, `gba/Cargo.toml` | 76.8KB フレームバッファ撤去、Teensy ST7789 向け色変換コストゼロ化 | ✅ 完了 |
+| 14 | Phase 4: 組込み | `alloc` 依存の分離（`feature = "alloc"` デフォルト有効）、`swi::lz77`/`rl_uncomp` ゼロアロケーション化、`GbaMemory` による DTCM/OCRAM2 外部静的配置 | `gba/src/lib.rs`, `bus.rs`, `ppu.rs`, `gba.rs`, `cpu/swi.rs` | DTCM/OCRAM2/PSRAM への静的セクション配置を可能にし、Teensy 4.1 移植準備を完了 | ✅ 完了 |
+| 15 | Phase 4: 組込み | Teensy 4.1 (`thumbv7em-none-eabihf`, `cortex-m7`) & RP2350B (`thumbv8m.main-none-eabihf`, `cortex-m33`) クロスビルド・セクション/シンボルサイズ検証 | `gba/` | ITCM / DTCM / OCRAM2 収まりとゼロ `alloc` リンクを定量確認 | ✅ 完了 |
 
 ---
 
@@ -192,3 +192,91 @@ GBA の総 RAM は約 466KB（フレームバッファ 76.8KB 別）。Teensy 4.
 | **#10 Cond/Flags** | 81.4 | 45.3 | 2419.9 fps | 1599.5 fps | 2479.8 fps | 726.6 fps | 512.6 fps | COND_LUT(32B)・単一RMWフラグ・trailing_zerosブロック転送 |
 | **#11 Thumb LUT** | 95.4 | 47.5 | 2391.3 fps | 1581.1 fps | 2538.9 fps | **973.6 fps** | 523.9 fps | Thumb 10bit LUT (1KB) + インライン融合 (+34%) |
 | **#12 ARM LUT** | **107.8** | **80.4** | **2331.1 fps** | **1587.2 fps** | **2447.6 fps** | **1023.7 fps** | **795.6 fps** | ARM 12bit LUT (4KB) + 最頻出命令特化 (**7.00× / 5.40× vs Baseline**) |
+| **#14 Embedded** | **107.9** | **75.4** | **2322.3 fps** | **1724.9 fps** | **2395.0 fps** | **979.0 fps** | **828.8 fps** | #13 ScanlineSink/RGB565 + #14 alloc分離/固定長配列 (Mode0空 **6322.7 fps = 11.0×**, Mode3 **5622.9 fps = 5.0×**, ARM+Mode2 **5.62×**) |
+
+---
+
+## 6. 組込みターゲット検証結果（#15）
+
+完全 `no_std` / ゼロ `alloc` かつ 76.8KB フレームバッファなし・RGB565 直接出力構成：
+
+```bash
+RUSTFLAGS="-C target-cpu=cortex-m7" cargo build -p gba-core --lib --release \
+  --target thumbv7em-none-eabihf --no-default-features --features "rgb565-output,scanline-only"
+```
+
+### バイナリサイズ・シンボル検証
+
+| ターゲット | `.text + .rodata` | `.data` | `.bss` | 未解決 `alloc`/`malloc` | ITCM (128 KB) 余裕 |
+|---|---:|---:|---:|---:|---:|
+| **Teensy 4.1 (`thumbv7em-none-eabihf`, `cortex-m7`)** | **65,313 B (63.8 KB)** | 0 B | 0 B | **0 件** | **+64.2 KB (約 50% 空き)** |
+| **RP2350B (`thumbv8m.main-none-eabihf`, `cortex-m33`)** | **63,463 B (62.0 KB)** | 0 B | 0 B | **0 件** | — (Flash XIP) |
+
+主要ホット関数・LUT サイズ（Cortex-M7 リリースビルド実測）:
+- `Cpu::run_batch`: **10,832 B (10.6 KB)**
+- `ARM_LUT`: **4,096 B (4.0 KB)** / `THUMB_LUT`: **1,024 B (1.0 KB)** / `COND_LUT`: **32 B**（LUT 合計 **5.03 KB**）
+- `PpuRenderView::render_scanline_painter`: **2,694 B** / `render_objs`: **3,298 B** / `render_text_bg_raw`: **1,544 B** / `render_scanline_full`: **4,464 B**
+
+### Teensy 4.1 推奨メモリ配置 (`GbaMemory` + `Gba::new_static`)
+
+| 配置領域 | 内容 | サイズ | 備考 |
+|---|---|---:|---|
+| **ITCM (128 KB)** | `gba-core` コード＋ホット関数 | ~60 KB | ゼロウェイト実行、半分以上空き |
+| **DTCM (384 KB)** | `iwram` (32KB) + `vram` (96KB) + `palette` (1KB) + `oam` (1KB) + `Gba` 本体 (~2.7KB) + LUT (5KB) + スタック | **~150 KB** | ゼロウェイト、**~234 KB 空き** |
+| **OCRAM2 (512 KB, `.dmamem`)** | `ewram` (256KB) + `sram` (64KB) + 任意 BIOS (16KB) + LCD DMA ラインバッファ | **~336 KB** | **~176 KB 空き** |
+| **PSRAM / Flash (`&'static [u8]`)** | `rom` (最大 16MB〜32MB) | ROM サイズ | ゼロコピー参照 |
+
+### QEMU Cortex-M7 実命令数計測 (`tools/gba_m7_bench`)
+
+`tools/m7_bench` と同じ QEMU `mps2-an500` (`-icount shift=0`, `thumbv7em-none-eabihf`, `-C target-cpu=cortex-m7`, `lto=true`, `rgb565-output,scanline-only`, ゼロ `alloc`) による決定論的な 1 フレーム実行命令数（Teensy 4.1 @ 600 MHz の 1 GBA フレーム予算 = **10,045,624 cycles** @ 59.73 Hz）:
+
+| ワークロード | 1 フレーム命令数 | @600 MHz 予算比 (IPC=1.0) | 推定 FPS (IPC=1.0) | 映像ハッシュ | CPU ハッシュ |
+|---|---:|---:|---:|---|---|
+| **1. Thumb+Mode0 (HALT+IRQ+DMA, 2BG+32OBJ)** | **3,164,288 insns/f** | **31.4%** | **~189.6 fps** | `1e361e04` | `c4c0fe56` |
+| **2. Thumb+Mode0 (HALT, 4BG+Win+Blend)** | **7,536,728 insns/f** | **75.0%** | **~79.6 fps** | `dfc90ab8` | `c4c0fe56` |
+| **3. Thumb+Mode0 (100% busy CPU)** | **8,351,692 insns/f** | **83.1%** | **~71.8 fps** | `c59ec433` | `e5accc0d` |
+| **4. ARM+Mode2 Affine (100% busy CPU)** | **8,878,862 insns/f** | **88.3%** | **~67.5 fps** | `48e706e5` | `326dd25e` |
+
+※ 実行コマンド: `cd tools/gba_m7_bench && cargo run --release`。デュアルイシューによる IPC > 1 の恩恵と、キャッシュミス・PSRAM 待ち・分岐予測ミスのペナルティは実機で別途確認する。
+
+---
+
+## 7. 公開テストスイート自動検証 (`gba/tests/suite.rs`)
+
+MIT License の公開 GBA テストスイート 2 種（計 10 ROM）を同梱し、`run_frame()` と `step()` の両方で結果レジスタ・テキスト出力・全 38,400 px 画面一致を `cargo test -p gba-core` で自動検証している：
+
+- **[jsmolka/gba-tests](https://github.com/jsmolka/gba-tests)** (`a7113b6`, `gba/testdata/jsmolka/`):
+  - `arm.gba` (ARM 命令全般 500+ ケース): ✅ PASS
+  - `thumb.gba` (Thumb 命令全般 233 ケース): ✅ PASS
+  - `memory.gba` (メモリミラー・VRAM/Palette/OAM バイト書込): ✅ PASS
+  - `sram.gba` (SRAM 8bit バス 9 ケース): ✅ PASS
+  - `ppu_hello.gba` / `ppu_shades.gba` / `ppu_stripes.gba` (Mode 0 / Mode 4 画面検証): ✅ PASS
+- **[destoer/gba_tests](https://github.com/destoer/gba_tests)** (`d714cda`, `gba/testdata/destoer/`):
+  - `cond_invalid.gba` (ARM 無効条件コード `0xF` 全 16 フラグ組合せ): ✅ PASS
+  - `if_ack.gba` (VBlank `IF` 検出と 1 書込クリア): ✅ PASS
+  - `window_midframe.gba` (フレーム途中 `WIN0V` 動的書換＋VBlank ラッチ、`expected.png` と全 38,400 px 0 ミスマッチ一致): ✅ PASS
+
+---
+
+## 8. Teensy 4.1 実機ランナー (`teensy` / `gba-teensy`)
+
+既存の `gb-teensy` 構成を壊さず、`--bin gba-teensy --features gba` として GBA 向け実機バイナリを追加し、`imxrt-rt` 実機リンカスクリプトでのリリース ELF リンクを検証済み：
+
+```bash
+cd teensy
+make GBA_ROM=/path/to/game.gba gba-build   # ビルド（省略時は同梱 ppu_shades.gba）
+make GBA_ROM=/path/to/game.gba gba-flash   # .hex 生成＆Teensy 4.1 へ書き込み
+```
+
+### `gba-teensy` 実 ELF セクション実測 (`readelf -SW` / `size -A`)
+
+| セクション | 配置メモリ | 実測サイズ | 上限 | 余裕 |
+|---|---|---:|---:|---:|
+| `.text` (`0x0000_0000`) | **ITCM (ゼロウェイト)** | **101,164 B (98.8 KB)** | 128 KB | **+29.2 KB** |
+| `.stack` + `.vector_table` + `.data` + `.bss` (`0x2000_0000`) | **DTCM (ゼロウェイト)** | **312,968 B (305.6 KB)** | 384 KB | **+78.4 KB** |
+| `.uninit` (`0x2020_0000`, `EWRAM` 256KB + `SRAM` 64KB) | **OCRAM2** | **327,680 B (320.0 KB)** | 512 KB | **+192.0 KB** |
+| `.boot` + `.rodata` (`0x6000_0000`, ROM 含む) | **QSPI Flash (XIP)** | **19,500 B (19.0 KB)** | 7,936 KB | **+7.7 MB** |
+| `.heap` | — | **0 B** | — | 完全ゼロ `alloc` |
+
+
+

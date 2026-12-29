@@ -20,13 +20,19 @@ ROM ?= $(abspath ../roms/game.gb)
 # 実カートリッジから読む場合: make FEATURES=real-cart build  (ROM は無視される)
 FEATURES ?=
 
-.PHONY: build build-debug hex flash deploy clean
+GBA_ELF := target/$(TARGET)/release/gba-teensy
+GBA_HEX := target/$(TARGET)/release/gba-teensy.hex
+# GBA 用 ROM パス（未指定時は同梱の jsmolka/ppu_shades.gba を埋め込む）。
+# 例: make GBA_ROM=/path/to/game.gba gba-flash
+GBA_ROM ?=
+
+.PHONY: build build-debug hex flash deploy clean gba-build gba-hex gba-flash
 
 build:
-	GB_ROM="$(ROM)" RUSTC="$(RUSTC)" $(CARGO) build --target $(TARGET) --release --features "$(FEATURES)"
+	GB_ROM="$(ROM)" RUSTC="$(RUSTC)" $(CARGO) build --bin gb-teensy --target $(TARGET) --release --features "$(FEATURES)"
 
 build-debug:
-	GB_ROM="$(ROM)" RUSTC="$(RUSTC)" $(CARGO) build --target $(TARGET) --features "$(FEATURES)"
+	GB_ROM="$(ROM)" RUSTC="$(RUSTC)" $(CARGO) build --bin gb-teensy --target $(TARGET) --features "$(FEATURES)"
 
 hex: build
 	LD_LIBRARY_PATH="$(RUSTC_SYSROOT)/lib" $(OBJCOPY) -O ihex $(ELF) $(HEX)
@@ -42,6 +48,22 @@ flash: hex
 	$(TEENSY_CLI) --mcu=$(TEENSY_MCU) -w -v "$$HEX_ARG"
 
 deploy: flash
+
+gba-build:
+	GBA_ROM="$(GBA_ROM)" RUSTC="$(RUSTC)" $(CARGO) build --bin gba-teensy --target $(TARGET) --release --features gba
+
+gba-hex: gba-build
+	LD_LIBRARY_PATH="$(RUSTC_SYSROOT)/lib" $(OBJCOPY) -O ihex $(GBA_ELF) $(GBA_HEX)
+	@echo "Generated: $(GBA_HEX)"
+
+gba-flash: gba-hex
+	@if echo "$(TEENSY_CLI)" | grep -qi '\.exe$$'; then \
+		HEX_ARG="$$(wslpath -w '$(GBA_HEX)')"; \
+	else \
+		HEX_ARG="$(GBA_HEX)"; \
+	fi; \
+	echo "$(TEENSY_CLI) --mcu=$(TEENSY_MCU) -w -v $$HEX_ARG"; \
+	$(TEENSY_CLI) --mcu=$(TEENSY_MCU) -w -v "$$HEX_ARG"
 
 clean:
 	$(CARGO) clean

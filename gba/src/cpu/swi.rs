@@ -6,7 +6,6 @@
 
 use super::Cpu;
 use crate::bus::Bus;
-use alloc::vec::Vec;
 use core::f64::consts::{PI, TAU};
 
 /// BIOS 割り込みフラグのミラーアドレス（IWRAM 終端 - 8）
@@ -230,19 +229,53 @@ fn obj_affine_set(cpu: &mut Cpu, bus: &mut Bus) {
     }
 }
 
-/// LZ77UnComp。VRAM 宛でも安全なように 16bit 単位で書き出す
-/// （伸長サイズは常に偶数であることを前提とする）。
+/// 1 バイトずつ受け取って 16bit 半語単位でバスへ書き出すストリーミングライタ。
+/// VRAM (8bit 書き込み不可) 宛の SWI 伸長をヒープ割当ゼロで行うために使用する。
+struct HalfwordWriter {
+    dst: u32,
+    pending: Option<u8>,
+}
+
+impl HalfwordWriter {
+    #[inline]
+    fn new(dst: u32) -> Self {
+        Self { dst, pending: None }
+    }
+
+    #[inline]
+    fn push(&mut self, bus: &mut Bus, byte: u8) {
+        if let Some(lo) = self.pending.take() {
+            let val = lo as u16 | ((byte as u16) << 8);
+            bus.write16(self.dst, val);
+            self.dst = self.dst.wrapping_add(2);
+        } else {
+            self.pending = Some(byte);
+        }
+    }
+
+    #[inline]
+    fn finish(self, bus: &mut Bus) {
+        if let Some(lo) = self.pending {
+            bus.write16(self.dst, lo as u16);
+        }
+    }
+}
+
+/// LZ77UnComp。4KB リングバッファでヒープ割当なしに伸長し、
+/// VRAM 宛でも安全なように 16bit 単位で書き出す。
 fn lz77(cpu: &mut Cpu, bus: &mut Bus) {
     let src = cpu.regs[0];
     let dst = cpu.regs[1];
     let size = (bus.read32(src) >> 8) as usize;
-    let mut out: Vec<u8> = Vec::with_capacity(size);
+    let mut window = [0u8; 4096];
+    let mut writer = HalfwordWriter::new(dst);
+    let mut written = 0usize;
     let mut sp = src.wrapping_add(4);
-    while out.len() < size {
+    while written < size {
         let flags = bus.read8(sp);
         sp = sp.wrapping_add(1);
         for bit in (0..8).rev() {
-            if out.len() >= size {
+            if written >= size {
                 break;
             }
             if flags & 1 << bit != 0 {
@@ -252,51 +285,54 @@ fn lz77(cpu: &mut Cpu, bus: &mut Bus) {
                 let len = (b0 >> 4) + 3;
                 let disp = ((b0 & 0xF) << 8 | b1) + 1;
                 for _ in 0..len {
-                    if out.len() >= size {
+                    if written >= size {
                         break;
                     }
-                    let v = if disp <= out.len() { out[out.len() - disp] } else { 0 };
-                    out.push(v);
+                    let v = if disp <= written { window[(written - disp) & 4095] } else { 0 };
+                    window[written & 4095] = v;
+                    writer.push(bus, v);
+                    written += 1;
                 }
             } else {
-                out.push(bus.read8(sp));
+                let v = bus.read8(sp);
                 sp = sp.wrapping_add(1);
+                window[written & 4095] = v;
+                writer.push(bus, v);
+                written += 1;
             }
         }
     }
-    write_halfwords(bus, dst, &out);
+    writer.finish(bus);
 }
 
+/// RLUnComp。ヒープ割当なしでストリーミング伸長し、16bit 単位で書き出す。
 fn rl_uncomp(cpu: &mut Cpu, bus: &mut Bus) {
     let src = cpu.regs[0];
     let dst = cpu.regs[1];
     let size = (bus.read32(src) >> 8) as usize;
-    let mut out: Vec<u8> = Vec::with_capacity(size);
+    let mut writer = HalfwordWriter::new(dst);
+    let mut written = 0usize;
     let mut sp = src.wrapping_add(4);
-    while out.len() < size {
+    while written < size {
         let f = bus.read8(sp);
         sp = sp.wrapping_add(1);
         if f & 0x80 != 0 {
-            let len = (f as usize & 0x7F) + 3;
+            let len = ((f as usize & 0x7F) + 3).min(size - written);
             let v = bus.read8(sp);
             sp = sp.wrapping_add(1);
-            for _ in 0..len.min(size - out.len()) {
-                out.push(v);
+            for _ in 0..len {
+                writer.push(bus, v);
             }
+            written += len;
         } else {
-            let len = (f as usize & 0x7F) + 1;
-            for _ in 0..len.min(size - out.len()) {
-                out.push(bus.read8(sp));
+            let len = ((f as usize & 0x7F) + 1).min(size - written);
+            for _ in 0..len {
+                let v = bus.read8(sp);
+                writer.push(bus, v);
                 sp = sp.wrapping_add(1);
             }
+            written += len;
         }
     }
-    write_halfwords(bus, dst, &out);
-}
-
-fn write_halfwords(bus: &mut Bus, dst: u32, data: &[u8]) {
-    for (i, pair) in data.chunks(2).enumerate() {
-        let v = pair[0] as u16 | (*pair.get(1).unwrap_or(&0) as u16) << 8;
-        bus.write16(dst.wrapping_add(i as u32 * 2), v);
-    }
+    writer.finish(bus);
 }

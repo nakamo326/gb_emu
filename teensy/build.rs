@@ -3,13 +3,31 @@ use std::path::PathBuf;
 
 fn main() {
     // --- ROM パス解決 ---
-    // GB_ROM 環境変数で上書き可能。未指定時は roms/game.gb を使用。
-    // Makefile からは: GB_ROM="$(ROM)" cargo build ...
-    // real-cart では ROM を埋め込まないため解決不要 (ファイルが無くてもビルドできるようにする)。
-    if std::env::var_os("CARGO_FEATURE_REAL_CART").is_none() {
+    if std::env::var_os("CARGO_FEATURE_GBA").is_some() {
+        resolve_gba_rom_path();
+    } else if std::env::var_os("CARGO_FEATURE_REAL_CART").is_none() {
+        // GB_ROM 環境変数で上書き可能。未指定時は roms/game.gb を使用。
+        // real-cart では ROM を埋め込まないため解決不要。
         resolve_rom_path();
     }
     build_runtime();
+}
+
+fn resolve_gba_rom_path() {
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let rom_path = match std::env::var("GBA_ROM") {
+        Ok(p) if !p.is_empty() => {
+            let p = PathBuf::from(&p);
+            if p.is_absolute() { p } else { manifest_dir.join(p) }
+        }
+        _ => manifest_dir.join("../gba/testdata/jsmolka/ppu_shades.gba"),
+    };
+    let rom_path = rom_path.canonicalize().unwrap_or_else(|e| {
+        panic!("GBA ROM not found at {}: {}", rom_path.display(), e)
+    });
+    println!("cargo:rustc-env=GBA_ROM_PATH={}", rom_path.display());
+    println!("cargo:rerun-if-env-changed=GBA_ROM");
+    println!("cargo:rerun-if-changed={}", rom_path.display());
 }
 
 fn resolve_rom_path() {
