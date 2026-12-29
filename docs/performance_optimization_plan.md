@@ -81,7 +81,7 @@
 
 | # | 項目 | 対象 | 期待効果 | 実機検証が必要な理由 |
 |---|---|---|---|---|
-| A | 実カート ROM 読出の先行アドレス発行（パイプライン化） | `teensy/src/cartridge.rs`, `core/src/platform.rs`, `core/src/cpu/fast.rs` | 命令実行時間と ROM 応答待ち（約 232ns）を並列化し、100% 直読のまま読出待ちを大幅隠蔽 | 実カート（DMG マスク ROM / MBC1・3・5）での `/RD` 保持・アドレス遷移タイミング・割り込み競合の波形／動作検証が必須 |
+| A | 実カート ROM 読出の先行アドレス発行（パイプライン化） | `teensy/src/cartridge.rs`, `core/src/platform.rs`, `core/src/gameboy.rs`, `core/src/mmu.rs` | 命令実行時間と ROM 応答待ち（約 232ns）を並列化し、100% 直読のまま読出待ちを大幅隠蔽（Teensy ITCM も -14KB 縮小） | **🔧 実装済（実機検証待ち）**: 実カート（DMG マスク ROM / MBC1・3・5）での `/RD` 保持・アドレス遷移タイミング・割り込み競合の実機動作検証が必要 |
 | B | PPU → SPI DMA ゼロコピー化（`FB[back]` への直接描画） | `core/src/ppu.rs`, `core/src/platform.rs`, `teensy/src/display/mod.rs` | 毎フレーム 46KB の `fill_buffer` コピーと PPU 内 46KB バッファを撤去 | ST7789 向け 32bit SPI ワード内のハーフワード順・DMA 転送中のバッファ切替競合・画面テアリングの実機確認が必要 |
 | C | 自作 4 層 PCB 実装後の `ROM_SETUP_ITERS` / `ROM_ACCESS_ITERS` 再チューニング | `teensy/src/cartridge.rs` | 4 層 PCB による配線長・寄生容量低減を活かし、ブレッドボード基準（約 232ns）から待機サイクルを短縮 | 4 層 PCB 実機＋複数タイトル実カートでの 32KB 全ビット反転スイープ実測が必要 |
 | D | LPSPI4 DMA の `FCR.TXWATER` 調整・オーバーレイ描画の非ブロッキング化 | `teensy/src/display/mod.rs` | DMA バースト効率向上および FPS オーバーレイ再有効化時のフレームスパイク回避 | ST7789 での SPI グリッチ／ブラックアウト現象（`docs/blackscreen_investigation.md`）が再発しないことの実機確認が必要 |
