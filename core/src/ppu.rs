@@ -632,36 +632,49 @@ impl Ppu {
         }
     }
 
-    /// 現在の走査線を描画する。
-    fn render_line(&mut self) {
+    /// 現在の走査線を描き終える。
+    fn finish_line(&mut self) {
+        if self.render_line((self.scx & 7) as usize, self.wx as usize) {
+            self.window_line_counter += 1;
+        }
+    }
+
+    /// 現在の走査線を、左端で `fine_x` 画素を捨て、Window を `wx` から始めるものとして描画する。
+    /// Window を描いたら true を返す。
+    fn render_line(&mut self, fine_x: usize, wx: usize) -> bool {
         let sprites = self.lcdc & SPRITE_ENABLE != 0 && !self.sprite_buffer.is_empty();
         let mut mask = BgMask::default();
         // DMG のみ: LCDC bit0=0 で BG / Window とも無効になり、全面が色番号 0 になる。
         // CGB では bit0=0 は "BG master priority 無効" であり BG は普通に描画する（render_sprites 側で参照）。
-        match (self.cgb_mode, sprites) {
-            (true, true) => self.render_background::<true, true>(&mut mask),
-            (true, false) => self.render_background::<true, false>(&mut mask),
+        let window = match (self.cgb_mode, sprites) {
+            (true, true) => self.render_background::<true, true>(&mut mask, fine_x, wx),
+            (true, false) => self.render_background::<true, false>(&mut mask, fine_x, wx),
             (false, _) if self.lcdc & BG_WINDOW_ENABLE == 0 => {
                 let start = LINE_PAD + LCD_WIDTH * self.ly as usize;
                 self.buffer[start..start + LCD_WIDTH].fill(self.dmg_bgp_cache[0]);
+                false
             }
-            (false, true) => self.render_background::<false, true>(&mut mask),
-            (false, false) => self.render_background::<false, false>(&mut mask),
-        }
+            (false, true) => self.render_background::<false, true>(&mut mask, fine_x, wx),
+            (false, false) => self.render_background::<false, false>(&mut mask, fine_x, wx),
+        };
         match (sprites, self.cgb_mode) {
             (false, _) => {}
-            (true, true) => self.render_sprites::<true>(&mask),
-            (true, false) => self.render_sprites::<false>(&mask),
+            (true, true) => self.render_sprites::<true>(&mask, fine_x),
+            (true, false) => self.render_sprites::<false>(&mask, fine_x),
         }
+        window
     }
 
-    fn render_background<const CGB: bool, const MASK: bool>(&mut self, mask: &mut BgMask) {
-        let wx = self.wx as usize;
+    fn render_background<const CGB: bool, const MASK: bool>(
+        &mut self,
+        mask: &mut BgMask,
+        fine_x: usize,
+        wx: usize,
+    ) -> bool {
         let win_active =
             self.lcdc & WINDOW_ENABLE != 0 && self.window_triggered && wx < LCD_WIDTH + 7;
         // Window の下に隠れる BG は描かない
         let bg_width = if win_active { wx.saturating_sub(7) } else { LCD_WIDTH };
-        let fine_x = (self.scx & 7) as usize;
         let map_base = |bit: u8| if self.lcdc & bit != 0 { 0x1C00 } else { 0x1800 };
 
         let y = self.ly.wrapping_add(self.scy) as usize;
@@ -710,17 +723,16 @@ impl Ppu {
             if MASK {
                 mask.overlay(&win_mask, fine_x + left_edge, tiles);
             }
-            self.window_line_counter += 1;
         }
 
         line[..LINE_PAD].copy_from_slice(&left);
         line[LINE_SPAN - LINE_PAD..].copy_from_slice(&right);
+        win_active
     }
 
-    fn render_sprites<const CGB: bool>(&mut self, bg: &BgMask) {
+    fn render_sprites<const CGB: bool>(&mut self, bg: &BgMask, fine_x: usize) {
         let sprite_height: u8 = if self.lcdc & SPRITE_SIZE != 0 { 16 } else { 8 };
         let bg_master_prio = self.lcdc & BG_WINDOW_ENABLE != 0;
-        let fine_x = (self.scx & 7) as usize;
         let line: &mut [u16; LINE_SPAN] =
             (&mut self.buffer[LCD_WIDTH * self.ly as usize..][..LINE_SPAN]).try_into().unwrap();
         // より優先度の高いスプライトが占有した画素（OAM の X 座標系 = 画面 x + 8）。
@@ -968,7 +980,7 @@ impl Ppu {
             }
             Mode::Drawing => {
                 self.check_window_trigger();
-                self.render_line();
+                self.finish_line();
                 self.mode = Mode::HBlank;
                 self.cycle = 51;
                 self.hblank_trigger = true;
@@ -1251,7 +1263,7 @@ mod tests {
         let at = ppu.ly as usize * LCD_WIDTH;
         let mut expected = ppu.pixel_buffer().to_vec();
         reference_line(ppu, &mut expected[at..at + LCD_WIDTH]);
-        ppu.render_line();
+        ppu.finish_line();
         assert!(ppu.pixel_buffer() == &expected[..], "{ctx}");
     }
 
