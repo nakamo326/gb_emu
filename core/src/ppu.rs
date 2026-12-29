@@ -304,6 +304,9 @@ pub struct Ppu {
     buffer: [u16; LCD_WIDTH * LCD_HEIGHT + 2 * LINE_PAD],
 }
 
+// Teensy の表示転送は `pixel_buffer()` を 2px = 32bit 単位で読む。整列が崩れると黙って低速な経路へ落ちる。
+const _: () = assert!((core::mem::offset_of!(Ppu, buffer) + LINE_PAD * 2) % 4 == 0);
+
 impl Ppu {
     pub fn new() -> Self {
         let dmg0 = [DMG_PALETTE[0]; 4];
