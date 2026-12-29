@@ -11,7 +11,7 @@ use super::registers::{REG_A, REG_B, REG_C, REG_D, REG_E, REG_H, REG_L};
 use crate::mmu::MemoryBus;
 
 /// Timer / PPU I/O / APU / IF / IE を含まない安全なアドレスか（読み書き両用）。
-/// - `0x0000..=0xFEFF` (ROM / VRAM / SRAM / WRAM / OAM): PPU モードはイベント境界まで不変のため安全
+/// - `0x0000..=0xFEFF` (ROM / VRAM / SRAM / WRAM / OAM): PPU モードと OAM DMA の状態はイベント境界まで不変のため安全
 /// - `0xFF80..=0xFFFE` (HRAM): 周辺回路非依存のため安全
 /// - `0xFF00..=0xFF7F` (I/O) と `0xFFFF` (IE): 周辺回路同期が必要なため除外
 #[inline(always)]

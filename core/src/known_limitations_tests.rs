@@ -8,7 +8,7 @@
 //! |---|---|
 //! | モード 3 の長さが固定 | gambatte `sprites` / `window`、mooneye `intr_2_mode0_timing` |
 //! | 1 行をまとめて描画し、行の途中のレジスタ変更を反映しない | mealybug-tearoom-tests、cgb-acid-hell |
-//! | OAM DMA は一瞬で終わり、実行中のバス競合がない | gambatte `oamdma`、mooneye `call_timing` など、strikethrough |
+//! | OAM DMA は内容を一度にコピーし、転送中も OAM 以外を正しく読める | gambatte `oamdma`、strikethrough |
 //! | CGB パレット RAM をモード 3 中も読み書きできる | gambatte `cgbpal_m3` |
 //!
 //! 未定義命令が NOP になること（gambatte `undef_ops`）は `cpu.rs`、MBC3 の時計がないことは `cartridge.rs`、
@@ -85,13 +85,18 @@ fn register_changes_in_the_middle_of_a_line_are_not_visible() {
     assert!(line.iter().all(|&p| p == line[0]));
 }
 
-/// 実機では 160 M-cycle かかり、その間 CPU は HRAM 以外を正しく読めない。
+/// 実機では、転送元と同じバスを CPU が読むと転送中のバイトが見え、転送元を途中で書き換えると
+/// 残りの転送に反映される。
 #[test]
-fn oam_dma_completes_instantly() {
+fn oam_dma_does_not_conflict_with_the_cpu() {
     let mut m = mmu();
     m.write(0xC09F, 0x5A);
     m.write(0xFF46, 0xC0);
-    assert_eq!((m.read(0xFE9F), m.read(0xC09F)), (0x5A, 0x5A));
+    m.advance_oam_dma(10);
+    assert_eq!((m.read(0xFE9F), m.read(0xC09F)), (0xFF, 0x5A));
+    m.write(0xC09F, 0xA5);
+    m.advance_oam_dma(152);
+    assert_eq!(m.read(0xFE9F), 0x5A);
 }
 
 /// 実機では、モード 3 の間は書き込みが無視され、読み出しは 0xFF になる。

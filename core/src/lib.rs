@@ -18,6 +18,7 @@ pub mod hram;
 pub mod input;
 pub mod joypad;
 pub mod mmu;
+pub mod oam_dma;
 pub mod platform;
 pub mod ppu;
 pub mod serial;

@@ -126,9 +126,9 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         self.cpu.snapshot()
     }
 
-    /// `cpu_cycles` CPU M-cycle 分だけ Timer・Serial・PPU を一括進行し、経過した AV サイクル数と
+    /// `cpu_cycles` CPU M-cycle 分だけ Timer・Serial・OAM DMA・PPU を一括進行し、経過した AV サイクル数と
     /// フレーム完成・終了フラグを返す。
-    /// `cpu_cycles` は次の Timer / Serial IRQ および次の PPU モード遷移を超えない値であること。
+    /// `cpu_cycles` は [`Self::cycles_to_next_event`] を超えない値であること。
     #[inline(always)]
     fn advance_timer_ppu(
         &mut self,
@@ -142,6 +142,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         if self.mmu.serial.advance(cpu_cycles) {
             self.mmu.if_ |= 0x08;
         }
+        self.mmu.advance_oam_dma(cpu_cycles);
 
         let av_cycles = if ds {
             let av = if self.av_phase {
@@ -243,6 +244,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             if self.mmu.serial.advance(1) {
                 self.mmu.if_ |= 0x08;
             }
+            self.mmu.advance_oam_dma(1);
 
             self.av_phase = !self.av_phase;
             if !(self.mmu.double_speed() && self.av_phase) {
@@ -291,10 +293,15 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         }
     }
 
-    /// 次の Timer / Serial / PPU イベントまでの CPU M-cycle 数を返す。
+    /// 次の Timer / Serial / OAM DMA / PPU イベントまでの CPU M-cycle 数を返す。
     #[inline(always)]
     fn cycles_to_next_event(&self, ds: bool) -> u32 {
-        let to_timer = self.mmu.timer.cycles_to_irq().min(self.mmu.serial.cycles_to_irq());
+        let to_cpu_clocked = self
+            .mmu
+            .timer
+            .cycles_to_irq()
+            .min(self.mmu.serial.cycles_to_irq())
+            .min(self.mmu.oam_dma.cycles_to_next_event());
         let ppu_av = self.mmu.ppu.cycles_to_next_event();
         let to_ppu = if ds {
             if self.av_phase {
@@ -305,7 +312,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         } else {
             ppu_av
         };
-        to_timer.min(to_ppu)
+        to_cpu_clocked.min(to_ppu)
     }
 
     /// 1 フレーム完成するまで進める高速実行ループ。
@@ -357,6 +364,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 if budget > 0 {
                     let allow_overshoot = !self.mmu.ppu.next_event_is_exact()
                         && !self.mmu.has_pending_hblank_dma()
+                        // またいだ命令が転送元を書き換えると、コピーする内容が変わる
+                        && !self.mmu.oam_dma.is_starting()
                         && self.mmu.timer.tma != 0xFF;
                     let spent = self.cpu.run_fast(&mut self.mmu, budget, allow_overshoot);
                     if spent > 0 {
@@ -399,6 +408,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         if self.mmu.serial.advance(1) {
             self.mmu.if_ |= 0x08;
         }
+        self.mmu.advance_oam_dma(1);
 
         // PPU/APU のクロックは実機ではダブルスピード切替の影響を受けない。
         // ダブルスピード時の 1 step は実時間で半 M-cycle 相当なので、1 step おきに進める。
