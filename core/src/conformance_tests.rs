@@ -79,7 +79,7 @@ fn check_all(suite: &str, expected_count: usize) {
 
 #[test]
 fn mooneye() {
-    check_all("mooneye", 42);
+    check_all("mooneye", 58);
 }
 
 #[test]
