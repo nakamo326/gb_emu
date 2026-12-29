@@ -206,6 +206,7 @@ impl<C: CartridgeBus> Mmu<C> {
     pub fn set_cgb_mode(&mut self, cgb_mode: bool) {
         self.cgb_mode = cgb_mode;
         self.ppu.cgb_mode = cgb_mode;
+        self.apu.cgb_mode = cgb_mode;
         if cgb_mode {
             // KEY1 初期値: 通常速度・切替準備なし
             self.key1 = 0x00;
