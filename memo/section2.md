@@ -2,8 +2,8 @@
 
 > GAME BOY の CPU のクロック周波数は 4.194304 MHz
 
-M-cycle -> 1クロック, 1 / 4194304
-T-cycle -> 4クロック, M-cycle x 4
+T-cycle -> 1クロック, 1 / 4194304
+M-cycle -> 4クロック, T-cycle x 4
 
 ### 2.1 開発環境
 WSL2でのSDL2の利用で少し詰まった
