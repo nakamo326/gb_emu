@@ -873,8 +873,10 @@ impl Cpu {
                     }
                 }
 
-                // HALT / STOP / EI 等は厳密パスへ
-                _ => break,
+                // STOP / HALT / EI / 未定義命令は厳密パスへ。
+                // `_` でまとめると分岐テーブル前の範囲チェックが毎命令残るため、ここも列挙する。
+                0x10 | 0x76 | 0xFB | 0xD3 | 0xDB | 0xDD | 0xE3 | 0xE4 | 0xEB | 0xEC | 0xED | 0xF4
+                | 0xFC | 0xFD => break,
             };
 
             // 次命令のオーバーラップ fetch (halt_bug == false は前提)
