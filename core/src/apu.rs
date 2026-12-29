@@ -845,6 +845,21 @@ pub struct Apu {
     cur_r: u32,
 }
 
+/// [`Apu::advance`] の間だけ使う、各タイマーの「発火サイクルを含む残り M-cycle 数」。
+/// 停止中チャンネルは [`IDLE`] とし、有効判定なしで一律に減算・比較できるようにする。
+struct EventTimers {
+    fs: u32,
+    ch1: u32,
+    ch2: u32,
+    ch3: u32,
+    /// CH3 のタイマーは半 M-cycle 単位なので、`ch3` へ切り上げた端数 (0/1) を別に持つ
+    ch3_odd: u32,
+    ch4: u32,
+}
+
+/// 1 回の `advance` では届かない残りサイクル数。
+const IDLE: u32 = 1 << 30;
+
 impl Apu {
     pub fn new() -> Self {
         Self {
@@ -932,14 +947,6 @@ impl Apu {
         (count, new_frac, new_rem, rem_left)
     }
 
-    #[inline(always)]
-    fn active_ch_mask(&self) -> u32 {
-        (self.ch1.enabled as u32)
-            | ((self.ch2.enabled as u32) << 1)
-            | ((self.ch3.enabled as u32) << 2)
-            | (((self.ch4.enabled && (self.ch4.nr43 >> 4) < 14) as u32) << 3)
-    }
-
     /// `n` 通常 M-cycle まとめて進め、生成されたサンプルを `audio` へ送出する。
     /// イベント（Frame Sequencer / 有効チャンネルのタイマー / サンプル境界）間を一括スキップすることで
     /// `emulate_cycle()` と 100% 同一の出力を保ちつつ呼び出しコストを大幅に削減する。
@@ -1008,218 +1015,177 @@ impl Apu {
             return;
         }
 
-        let mut ch_mask = self.active_ch_mask();
+        let mut t = self.load_timers();
         let mut sample_frac = self.sample_frac;
         let mut sample_rem = self.sample_rem;
         let mut acc_l = self.acc_l;
         let mut acc_r = self.acc_r;
         let mut acc_n = self.acc_n;
 
-        while n > 0 {
-            let s1 = if (ch_mask & 1) != 0 { (self.ch1.freq_timer as u32).max(1) } else { u32::MAX };
-            let s2 = if (ch_mask & 2) != 0 { (self.ch2.freq_timer as u32).max(1) } else { u32::MAX };
-            let s3 = if (ch_mask & 4) != 0 { (((self.ch3.freq_timer as u32) + 1) >> 1).max(1) } else { u32::MAX };
-            let s4 = if (ch_mask & 8) != 0 { self.ch4.freq_timer.max(1) } else { u32::MAX };
-            let next_event = (FS_PERIOD - self.fs_counter).min(s1).min(s2).min(s3).min(s4);
-
-            // 次のチャンネル波形変化 / Frame Sequencer イベントまでの出力一定区間を一括進行し、
+        loop {
+            // 次の発火サイクルの手前まで出力は一定。区間をまとめて積算し、
             // O(1) 乗算シフト＋`push_raw_const` で複数サンプルを一括送出する。
-            let chunk = n.min(next_event - 1);
-            if chunk > 0 {
-                let cur_l = self.cur_l;
-                let cur_r = self.cur_r;
-                let mut rem = chunk;
-                if rem < sample_rem {
-                    acc_l += cur_l * rem;
-                    acc_r += cur_r * rem;
-                    acc_n += rem;
+            let chunk = n.min(t.fs.min(t.ch1).min(t.ch2).min(t.ch3).min(t.ch4) - 1);
+            let cur_l = self.cur_l;
+            let cur_r = self.cur_r;
+            let mut rem = chunk;
+            if rem < sample_rem {
+                acc_l += cur_l * rem;
+                acc_r += cur_r * rem;
+                acc_n += rem;
+                sample_frac += SAMPLE_RATE * rem;
+                sample_rem -= rem;
+            } else {
+                acc_l += cur_l * sample_rem;
+                acc_r += cur_r * sample_rem;
+                acc_n += sample_rem;
+                rem -= sample_rem;
+                sample_frac = sample_frac + SAMPLE_RATE * sample_rem - CPU_M_CYCLES_PER_SEC;
+                audio.push_raw(acc_l, acc_r, acc_n);
+
+                if A::BATCH_CONST_SAMPLES || (cur_l | cur_r) == 0 {
+                    let (count, new_frac, new_rem, rem_left) =
+                        Self::advance_sample_span(sample_frac, rem);
+                    if count > 0 {
+                        audio.push_raw_const(cur_l, cur_r, count);
+                    }
+                    acc_l = cur_l * rem_left;
+                    acc_r = cur_r * rem_left;
+                    acc_n = rem_left;
+                    sample_frac = new_frac;
+                    sample_rem = new_rem;
+                } else {
+                    sample_rem = Self::next_sample_rem(sample_frac);
+                    while rem >= sample_rem {
+                        let s = sample_rem;
+                        rem -= s;
+                        if s == 23 {
+                            sample_frac -= Self::STEP23_SUB;
+                            sample_rem = 24;
+                        } else {
+                            sample_frac += Self::STEP24_ADD;
+                            sample_rem = if sample_frac >= Self::STEP23_SUB { 23 } else { 24 };
+                        }
+                        audio.push_raw(cur_l * s, cur_r * s, s);
+                    }
+                    acc_l = cur_l * rem;
+                    acc_r = cur_r * rem;
+                    acc_n = rem;
                     sample_frac += SAMPLE_RATE * rem;
                     sample_rem -= rem;
-                } else {
-                    acc_l += cur_l * sample_rem;
-                    acc_r += cur_r * sample_rem;
-                    acc_n += sample_rem;
-                    rem -= sample_rem;
-                    sample_frac = sample_frac + SAMPLE_RATE * sample_rem - CPU_M_CYCLES_PER_SEC;
-                    audio.push_raw(acc_l, acc_r, acc_n);
-
-                    if A::BATCH_CONST_SAMPLES || (cur_l | cur_r) == 0 {
-                        let (count, new_frac, new_rem, rem_left) =
-                            Self::advance_sample_span(sample_frac, rem);
-                        if count > 0 {
-                            audio.push_raw_const(cur_l, cur_r, count);
-                        }
-                        acc_l = cur_l * rem_left;
-                        acc_r = cur_r * rem_left;
-                        acc_n = rem_left;
-                        sample_frac = new_frac;
-                        sample_rem = new_rem;
-                    } else {
-                        sample_rem = Self::next_sample_rem(sample_frac);
-                        while rem >= sample_rem {
-                            let s = sample_rem;
-                            rem -= s;
-                            if s == 23 {
-                                sample_frac -= Self::STEP23_SUB;
-                                sample_rem = 24;
-                            } else {
-                                sample_frac += Self::STEP24_ADD;
-                                sample_rem = if sample_frac >= Self::STEP23_SUB { 23 } else { 24 };
-                            }
-                            audio.push_raw(cur_l * s, cur_r * s, s);
-                        }
-                        acc_l = cur_l * rem;
-                        acc_r = cur_r * rem;
-                        acc_n = rem;
-                        sample_frac += SAMPLE_RATE * rem;
-                        sample_rem -= rem;
-                    }
-                }
-
-                self.fs_counter += chunk;
-                if (ch_mask & 1) != 0 {
-                    self.ch1.freq_timer -= chunk as u16;
-                }
-                if (ch_mask & 2) != 0 {
-                    self.ch2.freq_timer -= chunk as u16;
-                }
-                if (ch_mask & 4) != 0 {
-                    self.ch3.freq_timer -= (chunk << 1) as u16;
-                }
-                if (ch_mask & 8) != 0 {
-                    self.ch4.freq_timer -= chunk;
-                }
-                n -= chunk;
-                if n == 0 {
-                    break;
                 }
             }
+            n -= chunk;
+            t.fs -= chunk;
+            t.ch1 -= chunk;
+            t.ch2 -= chunk;
+            t.ch3 -= chunk;
+            t.ch4 -= chunk;
+            if n == 0 {
+                break;
+            }
 
-            // イベント発火サイクル (1 M-cycle): FS → 4ch タイマー → 出力変化時のみ mix 再計算
+            // 発火処理: FS → 4ch タイマー → 出力変化時のみ mix 再計算。
+            // 発火サイクル自身は新しい出力で積算されるので、次の区間の先頭に含める（残り = 周期 + 1）。
             let mut dirty = false;
-            self.fs_counter += 1;
-            if self.fs_counter >= FS_PERIOD {
-                self.fs_counter = 0;
+            if t.fs == 1 {
+                // チャンネルの停止や周期変更が起きうるため、書き戻して読み直す
+                self.store_timers(&t);
                 self.clock_frame_sequencer();
-                ch_mask = self.active_ch_mask();
+                t = self.load_timers();
+                t.fs = FS_PERIOD + 1;
                 dirty = true;
             }
-
-            if (ch_mask & 1) != 0 {
-                if self.ch1.freq_timer > 1 {
-                    self.ch1.freq_timer -= 1;
-                } else {
-                    self.ch1.freq_timer = self.ch1.period;
-                    self.ch1.duty_pos = (self.ch1.duty_pos + 1) & 7;
-                    let new_out = if ((self.ch1.duty_mask >> self.ch1.duty_pos) & 1) != 0 {
-                        self.ch1.envelope.current_vol as u32
-                    } else {
-                        0
-                    };
-                    if new_out != self.ch1.out {
-                        self.ch1.out = new_out;
-                        dirty = true;
+            if t.ch1 == 1 {
+                let ch = &mut self.ch1;
+                t.ch1 = ch.period as u32 + 1;
+                ch.duty_pos = (ch.duty_pos + 1) & 7;
+                let high = (ch.duty_mask >> ch.duty_pos) & 1 != 0;
+                let out = if high { ch.envelope.current_vol as u32 } else { 0 };
+                dirty |= out != ch.out;
+                ch.out = out;
+            }
+            if t.ch2 == 1 {
+                let ch = &mut self.ch2;
+                t.ch2 = ch.period as u32 + 1;
+                ch.duty_pos = (ch.duty_pos + 1) & 7;
+                let high = (ch.duty_mask >> ch.duty_pos) & 1 != 0;
+                let out = if high { ch.envelope.current_vol as u32 } else { 0 };
+                dirty |= out != ch.out;
+                ch.out = out;
+            }
+            if t.ch3 == 1 {
+                let ch = &mut self.ch3;
+                let mut half = 2 - t.ch3_odd;
+                // 周期 1 (半 M-cycle ごとに更新) では 1 サイクルに 2 回進む
+                for _ in 0..2 {
+                    half -= 1;
+                    if half == 0 {
+                        half = ch.period as u32;
+                        ch.wave_pos = (ch.wave_pos + 1) & 31;
                     }
                 }
+                t.ch3 = ((half + 1) >> 1) + 1;
+                t.ch3_odd = half & 1;
+                let out = ch.calc_out_enabled();
+                dirty |= out != ch.out;
+                ch.out = out;
             }
-
-            if (ch_mask & 2) != 0 {
-                if self.ch2.freq_timer > 1 {
-                    self.ch2.freq_timer -= 1;
-                } else {
-                    self.ch2.freq_timer = self.ch2.period;
-                    self.ch2.duty_pos = (self.ch2.duty_pos + 1) & 7;
-                    let new_out = if ((self.ch2.duty_mask >> self.ch2.duty_pos) & 1) != 0 {
-                        self.ch2.envelope.current_vol as u32
-                    } else {
-                        0
-                    };
-                    if new_out != self.ch2.out {
-                        self.ch2.out = new_out;
-                        dirty = true;
-                    }
+            if t.ch4 == 1 {
+                let ch = &mut self.ch4;
+                t.ch4 = ch.period + 1;
+                let xor_bit = (ch.lfsr & 1) ^ ((ch.lfsr >> 1) & 1);
+                ch.lfsr = (ch.lfsr >> 1) | (xor_bit << 14);
+                if ch.nr43 & 0x08 != 0 {
+                    ch.lfsr = (ch.lfsr & !0x40) | (xor_bit << 6);
                 }
+                let out = if ch.lfsr & 1 == 0 { ch.envelope.current_vol as u32 } else { 0 };
+                dirty |= out != ch.out;
+                ch.out = out;
             }
-
-            if (ch_mask & 4) != 0 {
-                if self.ch3.freq_timer > 2 {
-                    self.ch3.freq_timer -= 2;
-                } else {
-                    let period = self.ch3.period;
-                    let t3 = self.ch3.freq_timer;
-                    if period >= 2 && t3 > 0 {
-                        self.ch3.freq_timer = period - (2 - t3);
-                        self.ch3.wave_pos = (self.ch3.wave_pos + 1) & 31;
-                    } else {
-                        let mut ct = t3;
-                        for _ in 0..2 {
-                            if ct > 0 {
-                                ct -= 1;
-                            }
-                            if ct == 0 {
-                                ct = period;
-                                self.ch3.wave_pos = (self.ch3.wave_pos + 1) & 31;
-                            }
-                        }
-                        self.ch3.freq_timer = ct;
-                    }
-                    let new_out = self.ch3.calc_out_enabled();
-                    if new_out != self.ch3.out {
-                        self.ch3.out = new_out;
-                        dirty = true;
-                    }
-                }
-            }
-
-            if (ch_mask & 8) != 0 {
-                if self.ch4.freq_timer > 1 {
-                    self.ch4.freq_timer -= 1;
-                } else {
-                    self.ch4.freq_timer = self.ch4.period;
-                    let xor_bit = (self.ch4.lfsr & 1) ^ ((self.ch4.lfsr >> 1) & 1);
-                    self.ch4.lfsr >>= 1;
-                    self.ch4.lfsr |= xor_bit << 14;
-                    if self.ch4.nr43 & 0x08 != 0 {
-                        self.ch4.lfsr = (self.ch4.lfsr & !0x40) | (xor_bit << 6);
-                    }
-                    let new_out = if (self.ch4.lfsr & 1) == 0 {
-                        self.ch4.envelope.current_vol as u32
-                    } else {
-                        0
-                    };
-                    if new_out != self.ch4.out {
-                        self.ch4.out = new_out;
-                        dirty = true;
-                    }
-                }
-            }
-
             if dirty {
                 self.refresh_mix();
             }
-
-            acc_l += self.cur_l;
-            acc_r += self.cur_r;
-            acc_n += 1;
-            sample_frac += SAMPLE_RATE;
-            sample_rem -= 1;
-            n -= 1;
-
-            if sample_rem == 0 {
-                sample_frac -= CPU_M_CYCLES_PER_SEC;
-                sample_rem = Self::next_sample_rem(sample_frac);
-                audio.push_raw(acc_l, acc_r, acc_n);
-                acc_l = 0;
-                acc_r = 0;
-                acc_n = 0;
-            }
         }
 
+        self.store_timers(&t);
         self.sample_frac = sample_frac;
         self.sample_rem = sample_rem;
         self.acc_l = acc_l;
         self.acc_r = acc_r;
         self.acc_n = acc_n;
+    }
+
+    #[inline(always)]
+    fn load_timers(&self) -> EventTimers {
+        let on = |enabled: bool, cycles: u32| if enabled { cycles.max(1) } else { IDLE };
+        EventTimers {
+            fs: FS_PERIOD - self.fs_counter,
+            ch1: on(self.ch1.enabled, self.ch1.freq_timer as u32),
+            ch2: on(self.ch2.enabled, self.ch2.freq_timer as u32),
+            ch3: on(self.ch3.enabled, (self.ch3.freq_timer as u32 + 1) >> 1),
+            ch3_odd: self.ch3.freq_timer as u32 & 1,
+            // clock_shift が 14 / 15 のときは LFSR がクロックされない
+            ch4: on(self.ch4.enabled && (self.ch4.nr43 >> 4) < 14, self.ch4.freq_timer),
+        }
+    }
+
+    #[inline(always)]
+    fn store_timers(&mut self, t: &EventTimers) {
+        self.fs_counter = FS_PERIOD - t.fs;
+        // 停止中チャンネルの値 (IDLE から減ったもの) は書き戻さない
+        if t.ch1 < IDLE / 2 {
+            self.ch1.freq_timer = t.ch1 as u16;
+        }
+        if t.ch2 < IDLE / 2 {
+            self.ch2.freq_timer = t.ch2 as u16;
+        }
+        if t.ch3 < IDLE / 2 {
+            self.ch3.freq_timer = (t.ch3 * 2 - t.ch3_odd) as u16;
+        }
+        if t.ch4 < IDLE / 2 {
+            self.ch4.freq_timer = t.ch4;
+        }
     }
 
     /// 1 M-cycle 進め、サンプリングタイミングなら整数積算値 `(acc_l, acc_r, acc_n)` を返す。
