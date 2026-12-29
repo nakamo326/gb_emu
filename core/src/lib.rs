@@ -5,6 +5,8 @@
 mod acid2_tests;
 pub mod apu;
 pub mod bootrom;
+#[cfg(test)]
+mod conformance_tests;
 pub mod cpu;
 #[cfg(test)]
 mod fuzz_tests;
