@@ -8,7 +8,8 @@ use bsp::ral::{
     gpio::{GPIO2, GPIO6, GPIO7, GPIO9},
     iomuxc_gpr::IOMUXC_GPR,
 };
-use cortex_m::asm;
+use core::cell::Cell;
+use cortex_m::{asm, peripheral::DWT};
 use gb_core::platform::CartridgeBus;
 use teensy4_bsp as bsp;
 
@@ -42,6 +43,10 @@ pub struct GpioCart {
     gpio6: GPIO6, // Fast mirror of GPIO1 (D0-D7, A0, A1, A7-A14)
     gpio7: GPIO7, // Fast mirror of GPIO2 (A3-A6, /RD, /WR, /CS, /RESET)
     gpio9: GPIO9, // Fast mirror of GPIO4 (A2, A15)
+    /// 1 バイト先行アドレス発行中の ROM 番地 (`0..=0x7FFF`)。未発行 (`/RD=H`) なら `PREFETCH_NONE`。
+    prefetch_addr: Cell<u32>,
+    /// 先行発行で `/RD=L` をアサートした直後の `DWT::cycle_count()`。
+    prefetch_dwt: Cell<u32>,
 }
 
 /// 信号名で束ねたカートリッジ用ピン。
@@ -175,6 +180,19 @@ fn delay_exact(iters: u32) {
 const ROM_SETUP_ITERS: u32 = 5;
 const ROM_ACCESS_ITERS: u32 = 52;
 
+/// 先行アドレス発行時の `/RD=L` 確定 (`dsb`) から `PSR` サンプルまでに必要な最小 CPU サイクル数。
+/// 非パイプライン時の `delay_exact(ROM_ACCESS_ITERS)` (104cyc + 呼出 ≈4cyc = 108cyc) 以上を保証し、
+/// さらに +4cyc の余裕を持たせた 112cyc (≈187ns @600MHz)。
+const ROM_ACCESS_CYCLES: u32 = ROM_ACCESS_ITERS * 2 + 8;
+
+/// 先行発行中の `/RD=L` を解除してから `write()` で D0-D7 を出力化するまでのターンアラウンド待ち。
+/// Mask ROM の出力ハイインピーダンス化 (`t_DF` ≤70ns) と 74LVC16T245 の方向切替 (`DIR=/RD`, ≤10ns)
+/// 完了を保証する 30 iters = 60cyc (100ns @600MHz)。
+const ROM_BUS_TURNAROUND_ITERS: u32 = 30;
+
+/// 先行アドレス未発行（`/RD=H`）を示す番兵値。
+const PREFETCH_NONE: u32 = u32::MAX;
+
 /// 外部 RAM 読出・MBC/SRAM 書込のセットアップ／アクセス／ホールド／リカバリ待ち (@600MHz)。
 /// 発生頻度が極めて低いため、電池バックアップ SRAM 保護と確実なラッチを優先し余裕値とする。
 const SETUP_DELAY: u32 = 30;
@@ -199,6 +217,8 @@ impl GpioCart {
     ///
     /// `pins.a15` (p33) は SAI2 の MCLK にも割り当てられているため、
     /// オーディオ初期化 **後** に呼んで GPIO へ切り替え直すこと。
+    /// また、1 バイト先行アドレス発行の経過時間計測に `DWT::cycle_count()` を使用するため、
+    /// 事前に `cp.DWT.enable_cycle_counter()` を有効化しておくこと。
     pub fn new(
         gpio1: &mut Port<1>,
         gpio2: &mut Port<2>,
@@ -271,7 +291,13 @@ impl GpioCart {
             asm::dsb();
             asm::isb();
 
-            Self { gpio6, gpio7, gpio9 }
+            Self {
+                gpio6,
+                gpio7,
+                gpio9,
+                prefetch_addr: Cell::new(PREFETCH_NONE),
+                prefetch_dwt: Cell::new(0),
+            }
         };
 
         asm::delay(RESET_DELAY);
@@ -291,6 +317,85 @@ impl GpioCart {
         ral::write_reg!(ral::gpio, self.gpio9, DR, g9);
     }
 
+    /// 先行アドレス発行中であれば `/RD = H` へ戻し未発行状態にする。実際に解除したら `true`。
+    #[inline(always)]
+    fn disarm_prefetch(&self) -> bool {
+        if self.prefetch_addr.get() != PREFETCH_NONE {
+            ral::write_reg!(ral::gpio, self.gpio7, DR_SET, N_RD);
+            self.prefetch_addr.set(PREFETCH_NONE);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// ROM 番地 `addr` (`< 0x8000`) のアドレスを出力し、セットアップ待ち後に `/RD = L` を先行発行する。
+    /// 前提: `/RD = H` であること。
+    #[inline(always)]
+    fn issue_rom_prefetch(&self, addr: u16) {
+        let lo = (addr & 0xFF) as usize;
+        let hi = (addr >> 8) as usize;
+        let g2 = G2_LO_LUT[lo];
+        ral::write_reg!(ral::gpio, self.gpio6, DR, G1_LO_LUT[lo] | G1_HI_LUT[hi]);
+        ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | CTRL_MASK);
+        ral::write_reg!(ral::gpio, self.gpio9, DR, ((addr as u32) & 4) << 6);
+        delay_exact(ROM_SETUP_ITERS);
+        ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | (N_WR | N_CS | N_RESET));
+        // `/RD=L` 出力が Fast GPIO へ到達した後に DWT 時刻を記録する。
+        asm::dsb();
+        self.prefetch_dwt.set(DWT::cycle_count());
+        self.prefetch_addr.set(addr as u32);
+    }
+
+    /// ROM 域 (`0x0000..=0x7FFF`) の 1 バイト先行アドレス発行（パイプライン）読出。
+    ///
+    /// - HIT (`addr == prefetch_addr`): 前回発行から `DWT` で経過した CPU 計算時間を差し引き、
+    ///   不足分のみ待機して即サンプルする（既に 112cyc 以上経過していれば待機ゼロ）。
+    /// - MISS: 既存の `/RD=L` を解除してから通常読出する。
+    /// - いずれもサンプル直後に `/RD=H` へ戻し、次の連続番地 `addr + 1` (`< 0x8000`) を
+    ///   先行発行して返す。
+    ///
+    /// `run_fast` の各フェッチ箇所への重複展開による ITCM 膨張を防ぐため `#[inline(never)]` とする。
+    #[inline(never)]
+    fn read_rom_pipelined(&self, addr: u16) -> u8 {
+        let val = if self.prefetch_addr.get() == addr as u32 {
+            let elapsed = DWT::cycle_count().wrapping_sub(self.prefetch_dwt.get());
+            if elapsed < ROM_ACCESS_CYCLES {
+                let rem = ROM_ACCESS_CYCLES - elapsed;
+                // 切り上げ除算で必ず iters >= 1 を保証（0 を渡すと delay_exact がアンダーフローする）。
+                delay_exact((rem + 1) >> 1);
+            }
+            let v = (ral::read_reg!(ral::gpio, self.gpio6, PSR) >> DATA_SHIFT) as u8;
+            ral::write_reg!(ral::gpio, self.gpio7, DR_SET, N_RD);
+            v
+        } else {
+            if self.prefetch_addr.get() != PREFETCH_NONE {
+                ral::write_reg!(ral::gpio, self.gpio7, DR_SET, N_RD);
+            }
+            let lo = (addr & 0xFF) as usize;
+            let hi = (addr >> 8) as usize;
+            let g2 = G2_LO_LUT[lo];
+            ral::write_reg!(ral::gpio, self.gpio6, DR, G1_LO_LUT[lo] | G1_HI_LUT[hi]);
+            ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | CTRL_MASK);
+            ral::write_reg!(ral::gpio, self.gpio9, DR, ((addr as u32) & 4) << 6);
+            delay_exact(ROM_SETUP_ITERS);
+
+            ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | (N_WR | N_CS | N_RESET));
+            delay_exact(ROM_ACCESS_ITERS);
+            let v = (ral::read_reg!(ral::gpio, self.gpio6, PSR) >> DATA_SHIFT) as u8;
+            ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | CTRL_MASK);
+            v
+        };
+
+        let next = addr.wrapping_add(1);
+        if next < 0x8000 {
+            self.issue_rom_prefetch(next);
+        } else {
+            self.prefetch_addr.set(PREFETCH_NONE);
+        }
+        val
+    }
+
     /// 外部 RAM 域 (0xA000-0xBFFF) のアクセス中だけ /CS をアサートする (実機 GB と同じ)。
     #[inline(always)]
     fn select_ram(&self, addr: u16, assert: bool) {
@@ -308,27 +413,20 @@ impl GpioCart {
 impl CartridgeBus for GpioCart {
     #[inline(always)]
     fn read_rom(&self, addr: u16) -> u8 {
-        let lo = (addr & 0xFF) as usize;
-        let hi = (addr >> 8) as usize;
-        let g2 = G2_LO_LUT[lo];
-        // GPIO6/7/9 はカート専用ビットのみルーティング済みのため DR 直書き 1 発で確定できる
-        ral::write_reg!(ral::gpio, self.gpio6, DR, G1_LO_LUT[lo] | G1_HI_LUT[hi]);
-        ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | CTRL_MASK);
-        ral::write_reg!(ral::gpio, self.gpio9, DR, ((addr as u32) & 4) << 6);
-        delay_exact(ROM_SETUP_ITERS);
+        self.read_rom_pipelined(addr)
+    }
 
-        ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | (N_WR | N_CS | N_RESET));
-        delay_exact(ROM_ACCESS_ITERS);
-        let val = (ral::read_reg!(ral::gpio, self.gpio6, PSR) >> DATA_SHIFT) as u8;
-        ral::write_reg!(ral::gpio, self.gpio7, DR, g2 | CTRL_MASK);
-        val
+    #[inline(always)]
+    fn cancel_prefetch(&self) {
+        self.disarm_prefetch();
     }
 
     #[inline(always)]
     fn read(&self, addr: u16) -> u8 {
         if addr < 0x8000 {
-            return self.read_rom(addr);
+            return self.read_rom_pipelined(addr);
         }
+        self.disarm_prefetch();
         self.set_address_full(addr);
         self.select_ram(addr, true);
         asm::delay(SETUP_DELAY);
@@ -345,6 +443,11 @@ impl CartridgeBus for GpioCart {
     }
 
     fn write(&mut self, addr: u16, val: u8) {
+        if self.disarm_prefetch() {
+            // 先行発行中の /RD=L を解除した直後は、ROM の出力解放 (t_DF) と
+            // 74LVC16T245 方向切替 (DIR=/RD) を待ってから D0-D7 を出力にする。
+            delay_exact(ROM_BUS_TURNAROUND_ITERS);
+        }
         self.set_address_full(addr);
 
         // /RD=H (DIR=Teensy→Cart) の間だけデータピンを出力にする。

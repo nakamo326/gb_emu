@@ -262,11 +262,15 @@ fn main() -> ! {
     );
 
     let checksum_ok = header_checksum_ok(&cart);
+    let cgb_flag = cart.read(0x143);
+    let cart_type = cart.read(0x147);
+    let rom_size = cart.read(0x148);
+    cart.cancel_prefetch();
     log::info!(
         "cart: cgb_flag=0x{:02X} cart_type=0x{:02X} rom_size=0x{:02X} header_checksum={}",
-        cart.read(0x143),
-        cart.read(0x147),
-        cart.read(0x148),
+        cgb_flag,
+        cart_type,
+        rom_size,
         if checksum_ok { "ok" } else { "NG" }
     );
     #[cfg(feature = "real-cart")]
