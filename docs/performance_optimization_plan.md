@@ -44,6 +44,8 @@
 | 24 | APU 乗算なし `sample_frac` 更新 ＋ 一定出力スパン一括送出 (`push_raw_const`) ＋ レジスタスピル解消 | `core/src/apu.rs`, `core/src/platform.rs`, `teensy/src/audio.rs` | 毎サンプルの `SAMPLE_RATE*s` / `cur*s` / `raw_acc_to_i16` 再計算と 72B スタックスピルを排除、Teensy SAI2 リング書込をバッチ化 | `raw_const_to_i16` 全範囲 ±1 LSB 網羅テスト、`emulate_cycle()` vs `advance()` 完全一致テスト | ✅ 完了 |
 | 25 | `GameBoy::run_frame` 厳密フォールバック＆`Ppu::step_mode` のホット／コールド分離 | `core/src/gameboy.rs`, `core/src/ppu.rs` | `run_frame` (23.6KB) のコールドコード分離により Teensy ITCM を大幅削減し、Cortex-M7 L1 / RP2350B 16KB XIP キャッシュ収まりを改善 | 全 `gb-core` テスト ＋ Teensy `real-cart` ELF セクション／シンボルサイズ確認 | ✅ 完了 |
 | 26 | `run_fast` の WRAM 16bit スタック直通 ＋ `loop_cyc == 6` ポーリング除算回避 | `core/src/cpu/fast.rs`, `core/src/mmu.rs`, `core/src/wram.rs` | `PUSH`/`POP`/`CALL`/`RET`/`RETI` の 2 バイト連続アクセスを WRAM 直通 1 判定化、`BIT 1,(HL); JR` 6 サイクルループのハード除算排除 | `WRam` 16bit バンク境界テスト、除算等価網羅テスト、DMG/CGB 倍速完全一致テスト | ✅ 完了 |
+| 27 | PPU `render_sprites` の透明画素 `CLZ` スキップ ＋ `CGB` 定数特殊化 | `core/src/ppu.rs` | `lo \| hi` とクリップマスクから不透明画素だけを `leading_zeros()`（ARM `CLZ`）で直接走査し、`cgb_mode` 分岐と不要な `bg_pixel_buffer` 参照を排除 | DMG/CGB × `x_flip` × 優先度 × 全端クリップのリファレンス網羅一致テスト | ✅ 完了 |
+| 28 | APU CH3 波形 32 要素展開キャッシュ ＋ O(1) 乗算シフトサンプル数計算 | `core/src/apu.rs` | CH3 発火時のニブル分岐・音量シフトを `[u8; 32]` 1 回参照へ簡約、無音・一定出力区間のサンプル集計ループを `2^20` 冪乗＋乗算シフトで O(1) 化（`Apu::advance` -840B） | `div_44100` 全 1,092,676 値網羅、`advance_sample_span` 境界一致、CH3 キャッシュ＆リセット一致テスト | ✅ 完了 |
 
 ### 各項目の詳細設計
 
