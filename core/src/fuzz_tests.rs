@@ -1,7 +1,8 @@
 //! `GameBoy::step()`（1 M-cycle 厳密モデル）と `GameBoy::run_frame()`（高速パス）の差分ファジング。
 //!
 //! 個別シナリオのテストでは踏みきれない命令 × I/O × 境界またぎの組合せを、乱数プログラムで
-//! 機械的に突き合わせる。シード数は `FUZZ_SEEDS`、開始シードは `FUZZ_BASE` で変更できる。
+//! 機械的に突き合わせる（APU 単体の同様のテストも含む）。
+//! シード数は `FUZZ_SEEDS`、開始シードは `FUZZ_BASE` で変更できる。
 
 use crate::bootrom::Bootrom;
 use crate::gameboy::GameBoy;
@@ -222,11 +223,14 @@ fn assert_same_state(fast: &Gb, reference: &Gb, ctx: &str) {
     assert_eq!(f.cart.ram, r.cart.ram, "{ctx}: SRAM");
 }
 
+fn env_or(key: &str, default: u64) -> u64 {
+    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
 #[test]
 fn run_frame_matches_step_on_random_programs() {
     const FRAMES: usize = 4;
-    let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-    let (base, seeds) = (env("FUZZ_BASE", 1), env("FUZZ_SEEDS", 200));
+    let (base, seeds) = (env_or("FUZZ_BASE", 1), env_or("FUZZ_SEEDS", 200));
     let mut compared = 0;
 
     for seed in base..base + seeds {
@@ -256,8 +260,9 @@ fn run_frame_matches_step_on_random_programs() {
 #[test]
 fn apu_advance_matches_emulate_cycle_on_random_writes() {
     use crate::apu::Apu;
-    let mut rng = Rng(12345);
-    for case in 0..1000 {
+    let (base, seeds) = (env_or("FUZZ_BASE", 1), env_or("FUZZ_SEEDS", 1000));
+    for case in base..base + seeds {
+        let mut rng = Rng(case.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let (mut reference, mut fast) = (Apu::new(), Apu::new());
         reference.write(0xFF26, 0x80);
         fast.write(0xFF26, 0x80);
