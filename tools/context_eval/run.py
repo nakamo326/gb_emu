@@ -118,7 +118,7 @@ def trial(task_name, arm, rev, model, effort, keep):
             "cost_usd": round(result["total_cost_usd"], 4), "seconds": round(time.time() - start),
             "skills": [t["input"].get("skill") for t in tool_uses if t["name"] == "Skill"],
             "docs_read": sorted({m for t in tool_uses for m in re.findall(r"docs/[\w/.-]+\.md", json.dumps(t["input"]))}),
-            "answer": run["answer"][:1500], "note": run.get("note"),
+            "commands": run["commands"], "answer": run["answer"][:1500], "note": run.get("note"),
         }  # fmt: skip
     finally:
         if keep:

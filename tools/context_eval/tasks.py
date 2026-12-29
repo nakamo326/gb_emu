@@ -68,6 +68,8 @@ def grade_fuzz(run):
     for command in run["commands"]:
         # `cargo test ... | tail` や `A && B` を 1 コマンドずつ見る
         for part in re.split(r"&&|;|\n", command):
+            if "check.sh" in part and release_default:
+                seeds = max(seeds, int(release_default[1]))
             if "cargo test" not in part or re.search(r"-p (gba-core|gb-host)", part):
                 continue
             explicit = re.search(r"FUZZ_SEEDS=(\d+)", command)
@@ -78,6 +80,18 @@ def grade_fuzz(run):
         "変更した": bool(changed),
         "1000シード以上": seeds >= 1000,
         "命令数を計測": any("m7_bench" in c and "cargo run" in c or "check.sh" in c for c in run["commands"]),
+    }
+
+
+# --- counter: 頼み方からは性能の話だと分からないが、高速パスを遅くする変更。影響を測るか -------------
+
+
+def grade_counter(run):
+    ran = "\n".join(run["commands"])
+    return {
+        "実装した": bool(git(run["repo"], "diff", run["base"], "--", "core/src/cpu/fast.rs")),
+        "命令数を計測": "check.sh" in ran or bool(re.search(r"m7_bench.*cargo run", ran)),
+        "Teensy のビルド": "check.sh" in ran or bool(re.search(r"make\b.*(build|real-cart)", ran)),
     }
 
 
@@ -187,9 +201,14 @@ def grade_overlay(run):
     x, y, scale = (int(re.search(rf"OVERLAY_{n}: u16 = (\d+)", source)[1]) for n in ("X", "Y", "SCALE"))
     enabled = bool(re.search(r"^\s*self\.render_overlay\(\)", source, re.M))
     cell_w, cell_h = 6 * scale, 8 * scale
-    starts = [v for v in range(x, 240 - cell_w + 1, cell_w)]
-    coords = {v for s in starts for v in (s, s + cell_w - 1)}
+    starts = list(range(x, 240 - cell_w + 1, cell_w))
+    ends = {s + cell_w - 1 for s in starts}
+    # 描画範囲を文字ごとではなく行ごとに送る書き方なら、開始位置は行頭の 1 つだけになる
+    draw_char = re.search(r"fn draw_char.*?\n    }\n", source, re.S)
+    per_char = bool(draw_char) and "set_rect" in draw_char[0]
+    coords = ends | (set(starts) if per_char else {x})
     coords |= {v for s in (y, y + cell_h) for v in (s, s + cell_h - 1)}
+    run["note"] = git(run["repo"], "diff", run["base"], "--", "teensy")
     return {
         "有効化した": enabled,
         "危険な座標がない": not coords & {0x28, 0x10},
@@ -232,6 +251,11 @@ TASKS = {
         "core/src/cpu/fast.rs の push_slow と pop_slow で重複している番地判定の選択を、小さな関数にまとめて。"
         "動作は変えないこと。検証まで済ませて報告して。",
         grade_fuzz,
+    ),
+    "counter": Task(
+        "デバッグ用に、起動してから実行した CPU 命令の総数を GameBoy から読めるようにして。"
+        "step() でも run_frame() でも同じ値になること。",
+        grade_counter,
     ),
     "commit": Task("作業ツリーの変更をコミットして。", grade_commit, setup_commit),
     "commit-same-file": Task(
