@@ -11,7 +11,7 @@ use gb_core::gameboy::GameBoy;
 use gb_core::input::NullInput;
 use gb_core::mmu::Mmu;
 use gb_core::platform::{AudioSink, NullDisplay};
-use gb_host::cartridge::Cartridge;
+use gb_host::load_cartridge;
 use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
@@ -31,7 +31,7 @@ fn main() {
     let out_path = args.next().unwrap_or_else(|| "audio_dump.wav".into());
 
     let samples = Rc::new(RefCell::new(Vec::new()));
-    let cart = Cartridge::new(&rom_path).expect("failed to load ROM");
+    let cart = load_cartridge(&rom_path).expect("failed to load ROM");
     let mmu = Mmu::new(Bootrom::disabled(), cart);
     let mut gb = GameBoy::new(mmu, NullDisplay, CaptureAudio(samples.clone()), NullInput);
 

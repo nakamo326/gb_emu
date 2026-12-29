@@ -10,14 +10,14 @@ use gb_core::gameboy::GameBoy;
 use gb_core::mmu::Mmu;
 use gb_core::input::NullInput;
 use gb_core::platform::{NullAudio, NullDisplay};
-use gb_host::cartridge::Cartridge;
+use gb_host::load_cartridge;
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let rom_path = args.next().expect("usage: speed_check <rom.gb> [seconds]");
     let seconds: u64 = args.next().map(|s| s.parse().unwrap()).unwrap_or(30);
 
-    let cart = Cartridge::new(&rom_path).expect("failed to load ROM");
+    let cart = load_cartridge(&rom_path).expect("failed to load ROM");
     let mmu = Mmu::new(Bootrom::disabled(), cart);
     let mut gb = GameBoy::new(mmu, NullDisplay, NullAudio, NullInput);
 

@@ -1,0 +1,350 @@
+//! メモリ上の ROM を `CartridgeBus` として見せる MBC の実装。
+//!
+//! PC では `Vec<u8>`、Teensy では Flash 上の ROM と OCRAM 上の RAM を渡して共用する。
+//! 実カートリッジは本物の MBC が動くので使わない。
+
+use crate::platform::CartridgeBus;
+
+const ROM_BANK: usize = 0x4000;
+const RAM_BANK: usize = 0x2000;
+
+/// MBC の種類と、読み出し位置の計算に必要なレジスタ。
+///
+/// 対応していないもの:
+/// - MBC3 の RTC（レジスタは常に 0 と読める）
+/// - 複数ゲーム入りの MBC1M（ヘッダで通常の MBC1 と区別できない）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mbc {
+    None,
+    /// `high` は ROM バンクの上位 2bit、または RAM バンク。
+    /// `mode` が true なら 0x0000–0x3FFF と RAM にも効く。
+    Mbc1 { low: u8, high: u8, mode: bool },
+    Mbc2 { rom_bank: u8 },
+    /// `ram_bank` の 0x08–0x0C は RTC レジスタを指す。
+    Mbc3 { rom_bank: u8, ram_bank: u8 },
+    Mbc5 { rom_bank: u16, ram_bank: u8, rumble: bool },
+}
+
+impl Mbc {
+    fn from_header(rom: &[u8]) -> Self {
+        match header_byte(rom, 0x147) {
+            0x01..=0x03 => Mbc::Mbc1 { low: 1, high: 0, mode: false },
+            0x05 | 0x06 => Mbc::Mbc2 { rom_bank: 1 },
+            0x0F..=0x13 => Mbc::Mbc3 { rom_bank: 1, ram_bank: 0 },
+            kind @ 0x19..=0x1E => Mbc::Mbc5 { rom_bank: 1, ram_bank: 0, rumble: kind >= 0x1C },
+            _ => Mbc::None,
+        }
+    }
+
+    /// 0x0000 側と 0x4000 側に見える ROM バンク。
+    fn rom_banks(self) -> [usize; 2] {
+        match self {
+            Mbc::None => [0, 1],
+            Mbc::Mbc1 { low, high, mode } => {
+                let high = (high as usize) << 5;
+                [if mode { high } else { 0 }, high | low as usize]
+            }
+            Mbc::Mbc2 { rom_bank } | Mbc::Mbc3 { rom_bank, .. } => [0, rom_bank as usize],
+            Mbc::Mbc5 { rom_bank, .. } => [0, rom_bank as usize],
+        }
+    }
+
+    fn ram_bank(self) -> usize {
+        match self {
+            Mbc::None | Mbc::Mbc2 { .. } | Mbc::Mbc1 { mode: false, .. } => 0,
+            Mbc::Mbc1 { high, .. } => high as usize,
+            Mbc::Mbc3 { ram_bank, .. } => ram_bank as usize,
+            // Rumble 付きでは bit3 がモーターにつながっている
+            Mbc::Mbc5 { ram_bank, rumble, .. } => {
+                (ram_bank & if rumble { 0x07 } else { 0x0F }) as usize
+            }
+        }
+    }
+}
+
+fn header_byte(rom: &[u8], addr: usize) -> u8 {
+    rom.get(addr).copied().unwrap_or(0)
+}
+
+/// ヘッダが示す外部 RAM の容量。[`Cartridge::new`] にはこの長さの RAM を渡す。
+pub fn ram_size(rom: &[u8]) -> usize {
+    match header_byte(rom, 0x147) {
+        // MBC2 はチップに 512 × 4bit を内蔵し、ヘッダの RAM サイズは 0 になっている
+        0x05 | 0x06 => 0x200,
+        0x02 | 0x03 | 0x08 | 0x09 | 0x10 | 0x12 | 0x13 | 0x1A | 0x1B | 0x1D | 0x1E => {
+            match header_byte(rom, 0x149) {
+                0x01 => 0x800,
+                0x02 => 0x2000,
+                0x03 => 0x8000,
+                0x04 => 0x2_0000,
+                0x05 => 0x1_0000,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub struct Cartridge<Rom, Ram> {
+    rom: Rom,
+    ram: Ram,
+    mbc: Mbc,
+    ram_enabled: bool,
+    /// 選択中のバンクの先頭。毎命令の読み出しを軽くするため、レジスタを書いたときに計算しておく。
+    rom_offsets: [usize; 2],
+    ram_offset: usize,
+}
+
+impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
+    pub fn new(rom: Rom, ram: Ram) -> Self {
+        let mbc = Mbc::from_header(rom.as_ref());
+        // MBC がなければ有効化レジスタもなく、RAM は常に見える
+        let ram_enabled = mbc == Mbc::None;
+        let mut cart = Self { rom, ram, mbc, ram_enabled, rom_offsets: [0; 2], ram_offset: 0 };
+        cart.update_offsets();
+        cart
+    }
+
+    /// 存在しないバンクは、実機ではアドレス線が足りずに折り返して見える。
+    fn update_offsets(&mut self) {
+        let rom_banks = (self.rom.as_ref().len() / ROM_BANK).max(1);
+        self.rom_offsets = self.mbc.rom_banks().map(|bank| bank % rom_banks * ROM_BANK);
+        let ram_banks = (self.ram.as_ref().len() / RAM_BANK).max(1);
+        self.ram_offset = self.mbc.ram_bank() % ram_banks * RAM_BANK;
+    }
+
+    /// RAM 内の位置。8KB より小さい RAM は窓の中で折り返す。
+    fn ram_index(&self, addr: u16) -> Option<usize> {
+        let len = self.ram.as_ref().len();
+        if !self.ram_enabled || len == 0 {
+            return None;
+        }
+        // 容量は 2 の冪なので、剰余の代わりにマスクで折り返せる
+        Some(self.ram_offset + (addr as usize & (len.min(RAM_BANK) - 1)))
+    }
+
+    fn write_register(&mut self, addr: u16, val: u8) {
+        let enables_ram = val & 0x0F == 0x0A;
+        match (&mut self.mbc, addr) {
+            (Mbc::None, _) => {}
+            (Mbc::Mbc1 { low, high, mode }, _) => match addr {
+                0x0000..=0x1FFF => self.ram_enabled = enables_ram,
+                0x2000..=0x3FFF => *low = (val & 0x1F).max(1),
+                0x4000..=0x5FFF => *high = val & 0x03,
+                _ => *mode = val & 0x01 != 0,
+            },
+            // MBC2 はアドレスの bit8 でどちらのレジスタかが決まる
+            (Mbc::Mbc2 { rom_bank }, 0x0000..=0x3FFF) => {
+                if addr & 0x100 == 0 {
+                    self.ram_enabled = enables_ram;
+                } else {
+                    *rom_bank = (val & 0x0F).max(1);
+                }
+            }
+            (Mbc::Mbc2 { .. }, _) => {}
+            (Mbc::Mbc3 { rom_bank, ram_bank }, _) => match addr {
+                0x0000..=0x1FFF => self.ram_enabled = enables_ram,
+                0x2000..=0x3FFF => {
+                    // 2MB を超える ROM には、バンク番号が 8bit の MBC30 が使われている
+                    let mask = if self.rom.as_ref().len() > 0x20_0000 { 0xFF } else { 0x7F };
+                    *rom_bank = (val & mask).max(1);
+                }
+                0x4000..=0x5FFF => *ram_bank = val & 0x0F,
+                _ => {}
+            },
+            (Mbc::Mbc5 { rom_bank, ram_bank, .. }, _) => match addr {
+                // ほかの MBC と違い、8bit すべてを比較する
+                0x0000..=0x1FFF => self.ram_enabled = val == 0x0A,
+                0x2000..=0x2FFF => *rom_bank = *rom_bank & 0x100 | val as u16,
+                0x3000..=0x3FFF => *rom_bank = *rom_bank & 0x0FF | (val as u16 & 1) << 8,
+                0x4000..=0x5FFF => *ram_bank = val,
+                _ => {}
+            },
+        }
+        self.update_offsets();
+    }
+
+    fn read_ram(&self, addr: u16) -> u8 {
+        let Some(index) = self.ram_index(addr) else { return 0xFF };
+        match self.mbc {
+            Mbc::Mbc3 { ram_bank: 0x08..=0x0C, .. } => 0x00,
+            Mbc::Mbc3 { ram_bank: 0x0D.., .. } => 0xFF,
+            Mbc::Mbc2 { .. } => self.ram.as_ref()[index] | 0xF0,
+            _ => self.ram.as_ref()[index],
+        }
+    }
+
+    fn write_ram(&mut self, addr: u16, val: u8) {
+        if let Mbc::Mbc3 { ram_bank: 0x08.., .. } = self.mbc {
+            return;
+        }
+        if let Some(index) = self.ram_index(addr) {
+            self.ram.as_mut()[index] = val;
+        }
+    }
+}
+
+impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> CartridgeBus for Cartridge<Rom, Ram> {
+    #[inline(always)]
+    fn read(&self, addr: u16) -> u8 {
+        match addr {
+            0x0000..=0x7FFF => self.read_rom(addr),
+            0xA000..=0xBFFF => self.read_ram(addr),
+            _ => 0xFF,
+        }
+    }
+
+    #[inline(always)]
+    fn read_rom(&self, addr: u16) -> u8 {
+        let offset = self.rom_offsets[(addr >> 14) as usize & 1];
+        self.rom.as_ref().get(offset + (addr as usize & (ROM_BANK - 1))).copied().unwrap_or(0xFF)
+    }
+
+    fn write(&mut self, addr: u16, val: u8) {
+        match addr {
+            0x0000..=0x7FFF => self.write_register(addr, val),
+            0xA000..=0xBFFF => self.write_ram(addr, val),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestCart = Cartridge<Vec<u8>, Vec<u8>>;
+
+    /// 各バンクの先頭 2 バイトにバンク番号を書いた ROM を挿したカート。
+    fn cart(kind: u8, rom_banks: usize, ram_code: u8) -> TestCart {
+        let mut rom = vec![0; rom_banks * ROM_BANK];
+        for (i, bank) in rom.chunks_mut(ROM_BANK).enumerate() {
+            bank[..2].copy_from_slice(&(i as u16).to_le_bytes());
+        }
+        (rom[0x147], rom[0x149]) = (kind, ram_code);
+        let ram = vec![0; ram_size(&rom)];
+        Cartridge::new(rom, ram)
+    }
+
+    /// 0x0000 と 0x4000 に見えている ROM バンク。
+    fn visible_banks(cart: &TestCart) -> (u16, u16) {
+        let at = |a| u16::from_le_bytes([cart.read(a), cart.read(a + 1)]);
+        (at(0x0000), at(0x4000))
+    }
+
+    #[test]
+    fn mbc1_combines_bank_registers() {
+        let mut c = cart(0x01, 128, 0);
+        assert_eq!(visible_banks(&c), (0, 1));
+        for (low, high, mode, expected) in [
+            (0x00, 0, 0, (0x00, 0x01)),
+            (0x12, 2, 0, (0x00, 0x52)), // 上位 2bit はモード 0 でも 0x4000 側に効く
+            (0x12, 2, 1, (0x40, 0x52)),
+            (0x00, 1, 0, (0x00, 0x21)), // 0x20 は選べず 0x21 になる
+            (0xE5, 3, 1, (0x60, 0x65)),
+        ] {
+            c.write(0x2000, low);
+            c.write(0x4000, high);
+            c.write(0x6000, mode);
+            assert_eq!(visible_banks(&c), expected, "{low:#x} {high} {mode}");
+        }
+    }
+
+    #[test]
+    fn rom_bank_wraps_at_rom_size() {
+        let mut c = cart(0x01, 8, 0);
+        c.write(0x2000, 0x0A);
+        assert_eq!(visible_banks(&c), (0, 2));
+        // 0 → 1 の読み替えは折り返しの前に行われるので、0x10 はバンク 0 になる
+        c.write(0x2000, 0x10);
+        assert_eq!(visible_banks(&c), (0, 0));
+
+        let mut c = cart(0x19, 64, 0);
+        c.write(0x2000, 0x45);
+        assert_eq!(visible_banks(&c), (0, 5));
+    }
+
+    #[test]
+    fn mbc3_bank_width_depends_on_rom_size() {
+        for (banks, expected) in [(128, 0x01), (256, 0x80)] {
+            let mut c = cart(0x11, banks, 0);
+            c.write(0x2000, 0x80);
+            assert_eq!(visible_banks(&c), (0, expected));
+        }
+    }
+
+    #[test]
+    fn mbc5_uses_9bit_bank_and_allows_bank_0() {
+        let mut c = cart(0x19, 512, 0);
+        c.write(0x2000, 0x34);
+        c.write(0x3000, 0x01);
+        assert_eq!(visible_banks(&c), (0, 0x134));
+        c.write(0x2000, 0);
+        c.write(0x3000, 0);
+        assert_eq!(visible_banks(&c), (0, 0));
+    }
+
+    #[test]
+    fn ram_is_gated_and_banked() {
+        for kind in [0x03, 0x13, 0x1B] {
+            let mut c = cart(kind, 4, 0x03);
+            c.write(0x6000, 1); // MBC1 で RAM バンクを使うモード（ほかでは無害）
+            c.write(0xA000, 0x55);
+            assert_eq!(c.read(0xA000), 0xFF, "無効な間は読み書きできない");
+            c.write(0x0000, 0x0A);
+            assert_eq!(c.read(0xA000), 0x00);
+            for bank in 0..4 {
+                c.write(0x4000, bank);
+                c.write(0xA123, 0x10 + bank);
+            }
+            for bank in 0..4 {
+                c.write(0x4000, bank);
+                assert_eq!(c.read(0xA123), 0x10 + bank, "kind={kind:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn small_ram_mirrors_and_needs_no_enable_without_mbc() {
+        let mut c = cart(0x09, 2, 0x01); // ROM + 2KB RAM
+        c.write(0xA001, 0x77);
+        assert_eq!(c.read(0xB801), 0x77);
+        assert_eq!(visible_banks(&c), (0, 1));
+        // RAM のないカートはヘッダの RAM サイズが何であれ 0xFF
+        let mut c = cart(0x00, 2, 0x02);
+        c.write(0xA000, 0x77);
+        assert_eq!(c.read(0xA000), 0xFF);
+    }
+
+    #[test]
+    fn mbc2_has_built_in_4bit_ram() {
+        let mut c = cart(0x06, 16, 0);
+        c.write(0x0000, 0x0A); // bit8 = 0: RAM 有効化
+        c.write(0x2100, 0x05); // bit8 = 1: ROM バンク
+        assert_eq!(visible_banks(&c), (0, 5));
+        c.write(0xA000, 0xAB);
+        assert_eq!((c.read(0xA000), c.read(0xA200)), (0xFB, 0xFB));
+    }
+
+    #[test]
+    fn mbc3_rtc_registers_do_not_touch_ram() {
+        let mut c = cart(0x10, 4, 0x03);
+        c.write(0x0000, 0x0A);
+        c.write(0x4000, 0x08);
+        c.write(0xA000, 0x99);
+        assert_eq!(c.read(0xA000), 0x00);
+        c.write(0x4000, 0x00);
+        assert_eq!(c.read(0xA000), 0x00);
+    }
+
+    #[test]
+    fn mbc5_rumble_bit_does_not_select_ram_bank() {
+        for (kind, expected) in [(0x1E, 0x42), (0x1B, 0x00)] {
+            let mut c = cart(kind, 4, 0x04);
+            c.write(0x0000, 0x0A);
+            c.write(0xA000, 0x42);
+            c.write(0x4000, 0x08);
+            assert_eq!(c.read(0xA000), expected);
+        }
+    }
+}

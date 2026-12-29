@@ -2,7 +2,7 @@ mod gba_run;
 mod lcd;
 mod renderer;
 
-use gb_host::cartridge;
+use gb_host::load_cartridge;
 
 use gb_core::bootrom::Bootrom;
 use gb_core::gameboy::{GameBoy, StepResult};
@@ -46,7 +46,7 @@ pub fn main() {
                 std::process::exit(1);
             }
         };
-        let cart = match cartridge::Cartridge::new(path) {
+        let cart = match load_cartridge(path) {
             Ok(c) => {
                 println!("Loaded: {}", path);
                 c
@@ -62,7 +62,7 @@ pub fn main() {
     } else {
         let (display, audio, input) = lcd::create_sdl_backends();
         match resolved_path.and_then(|p| {
-            cartridge::Cartridge::new(p)
+            load_cartridge(p)
                 .map_err(|e| eprintln!("Failed to load '{}': {}", p, e))
                 .ok()
                 .map(|c| (p, c))

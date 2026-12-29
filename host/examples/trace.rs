@@ -6,7 +6,7 @@ use gb_core::bootrom::Bootrom;
 use gb_core::gameboy::GameBoy;
 use gb_core::input::NullInput;
 use gb_core::mmu::Mmu;
-use gb_core::platform::NullAudio;
+use gb_core::platform::{CartridgeBus, NullAudio};
 use std::env;
 use std::path::Path;
 
@@ -52,13 +52,8 @@ fn main() {
     }
     let bootrom = Bootrom::disabled();
 
-    let cart = gb_host::cartridge::Cartridge::new(rom_path).expect("failed to load ROM");
-    println!(
-        "cart: title={:?} type={:?} cgb_flag=0x{:02X}",
-        cart.header().title,
-        cart.header().cartridge_type,
-        cart.header().cgb_flag
-    );
+    let cart = gb_host::load_cartridge(rom_path).expect("failed to load ROM");
+    println!("cart: type=0x{:02X} cgb_flag=0x{:02X}", cart.read(0x147), cart.read(0x143));
 
     let mmu = Mmu::new(bootrom, cart);
     let mut gb = GameBoy::new(mmu, DumpDisplay, NullAudio, NullInput);

@@ -7,6 +7,7 @@ pub mod apu;
 pub mod bootrom;
 #[cfg(test)]
 mod conformance_tests;
+pub mod cartridge;
 pub mod cpu;
 #[cfg(test)]
 mod fuzz_tests;
