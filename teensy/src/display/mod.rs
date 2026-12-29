@@ -528,6 +528,8 @@ where
         //      ここは GB の DMA が走っていない区間なので SPI バスは空いている。
         // 検証のため一時的に PIO 描画 (render_overlay) を無効化 (2026-07-09)。
         // 音切れ・全体的な遅延の原因がここにあるかどうかを切り分けるため。
+        // 再開すると、描画のたびに set_window() が x0=0x28 を送り直す。文字の座標は overlay_is_safe() が
+        // 検査するが、こちらは対象外なので、GB 領域の位置もずらす必要がある。
         self.update_fps();
         if self.fps_dirty {
             self.fps_dirty = false;
