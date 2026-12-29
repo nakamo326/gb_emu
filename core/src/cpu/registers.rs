@@ -105,13 +105,14 @@ impl Registers {
     #[inline(always)]
     pub fn pair(&self, p: u8) -> u16 {
         let i = (p & 3) as usize * 2;
-        u16::from_le_bytes([self.r[i], self.r[i + 1]])
+        // 配列経由で組み立てると、上位バイトだけの比較などが混ざった時点でバイトロード 2 回に分解される
+        u16::from_le(unsafe { (self.r.as_ptr().add(i) as *const u16).read_unaligned() })
     }
     /// オペコードの 2bit ペア番号（0=BC, 1=DE, 2=HL）で書き込む。
     #[inline(always)]
     pub fn set_pair(&mut self, p: u8, val: u16) {
         let i = (p & 3) as usize * 2;
-        [self.r[i], self.r[i + 1]] = val.to_le_bytes();
+        unsafe { (self.r.as_mut_ptr().add(i) as *mut u16).write_unaligned(val.to_le()) };
     }
 
     #[inline(always)]
@@ -121,17 +122,17 @@ impl Registers {
 
     #[inline(always)]
     pub fn bc(&self) -> u16 {
-        u16::from_le_bytes([self.r[REG_C], self.r[REG_B]])
+        self.pair(0)
     }
 
     #[inline(always)]
     pub fn de(&self) -> u16 {
-        u16::from_le_bytes([self.r[REG_E], self.r[REG_D]])
+        self.pair(1)
     }
 
     #[inline(always)]
     pub fn hl(&self) -> u16 {
-        u16::from_le_bytes([self.r[REG_L], self.r[REG_H]])
+        self.pair(2)
     }
 
     #[inline(always)]
@@ -142,17 +143,17 @@ impl Registers {
 
     #[inline(always)]
     pub fn write_bc(&mut self, val: u16) {
-        [self.r[REG_C], self.r[REG_B]] = val.to_le_bytes();
+        self.set_pair(0, val);
     }
 
     #[inline(always)]
     pub fn write_de(&mut self, val: u16) {
-        [self.r[REG_E], self.r[REG_D]] = val.to_le_bytes();
+        self.set_pair(1, val);
     }
 
     #[inline(always)]
     pub fn write_hl(&mut self, val: u16) {
-        [self.r[REG_L], self.r[REG_H]] = val.to_le_bytes();
+        self.set_pair(2, val);
     }
 
     #[inline(always)]
