@@ -696,42 +696,138 @@ fn render_text_bg_raw(
     let char_base = ((cnt >> 2 & 3) as usize) * 0x4000;
     let screen_base = ((cnt >> 8 & 0x1F) as usize) * 0x800;
     let bpp8 = cnt & 0x80 != 0;
-    let w_mask = if cnt & 0x4000 != 0 { 511 } else { 255 };
+    let wide = cnt & 0x4000 != 0;
+    let w_mask = if wide { 511 } else { 255 };
     let h_mask = if cnt & 0x8000 != 0 { 511 } else { 255 };
     let py = (ly + vofs as usize) & h_mask;
 
-    for x in 0..WIDTH {
-        let px = (x + hofs as usize) & w_mask;
-        // 256x256 のスクリーンブロック単位で分割配置される
-        let block = (px >> 8) + (py >> 8) * if w_mask == 511 { 2 } else { 1 };
-        let entry_off = screen_base + block * 0x800 + (((py & 255) >> 3) * 32 + ((px & 255) >> 3)) * 2;
-        let entry = vram[entry_off] as u16 | (vram[entry_off + 1] as u16) << 8;
-        let tile = (entry & 0x3FF) as usize;
-        let mut tx = px & 7;
-        let mut ty = py & 7;
-        if entry & 0x400 != 0 {
-            tx = 7 - tx;
-        }
-        if entry & 0x800 != 0 {
-            ty = 7 - ty;
-        }
-        let idx = if bpp8 {
-            let off = char_base + tile * 64 + ty * 8 + tx;
-            if off >= 0x1_0000 {
-                continue; // BG キャラクタ領域 (64KB) 外
+    let y_block_off = (py >> 8) * if wide { 0x1000 } else { 0x800 };
+    let map_base0 = screen_base + y_block_off + ((py & 255) >> 3) * 64;
+    let map_base1 = if wide { map_base0 + 0x800 } else { map_base0 };
+    let ty_norm = py & 7;
+    let ty_flip = 7 - ty_norm;
+    let hofs = hofs as usize;
+
+    if !bpp8 {
+        let mut x = 0usize;
+        while x < WIDTH {
+            let px = (x + hofs) & w_mask;
+            let sub_x = px & 7;
+            let count = (8 - sub_x).min(WIDTH - x);
+            let map_base = if px < 256 { map_base0 } else { map_base1 };
+            let entry_off = map_base + ((px & 255) >> 3) * 2;
+            let entry = u16::from_le_bytes([vram[entry_off], vram[entry_off + 1]]);
+            let tile = (entry & 0x3FF) as usize;
+            let ty = if entry & 0x800 != 0 { ty_flip } else { ty_norm };
+            let row_off = char_base + tile * 32 + ty * 4;
+            if row_off < 0x1_0000 {
+                let row_word = u32::from_le_bytes([
+                    vram[row_off],
+                    vram[row_off + 1],
+                    vram[row_off + 2],
+                    vram[row_off + 3],
+                ]);
+                if row_word != 0 {
+                    let pal = &pal_u16[((entry >> 12) as usize) * 16..][..16];
+                    let h_flip = entry & 0x400 != 0;
+                    if count == 8 {
+                        let dst = &mut buf[x..x + 8];
+                        if !h_flip {
+                            let p0 = (row_word & 0xF) as usize;
+                            if p0 != 0 { dst[0] = pal[p0]; }
+                            let p1 = ((row_word >> 4) & 0xF) as usize;
+                            if p1 != 0 { dst[1] = pal[p1]; }
+                            let p2 = ((row_word >> 8) & 0xF) as usize;
+                            if p2 != 0 { dst[2] = pal[p2]; }
+                            let p3 = ((row_word >> 12) & 0xF) as usize;
+                            if p3 != 0 { dst[3] = pal[p3]; }
+                            let p4 = ((row_word >> 16) & 0xF) as usize;
+                            if p4 != 0 { dst[4] = pal[p4]; }
+                            let p5 = ((row_word >> 20) & 0xF) as usize;
+                            if p5 != 0 { dst[5] = pal[p5]; }
+                            let p6 = ((row_word >> 24) & 0xF) as usize;
+                            if p6 != 0 { dst[6] = pal[p6]; }
+                            let p7 = (row_word >> 28) as usize;
+                            if p7 != 0 { dst[7] = pal[p7]; }
+                        } else {
+                            let p0 = (row_word & 0xF) as usize;
+                            if p0 != 0 { dst[7] = pal[p0]; }
+                            let p1 = ((row_word >> 4) & 0xF) as usize;
+                            if p1 != 0 { dst[6] = pal[p1]; }
+                            let p2 = ((row_word >> 8) & 0xF) as usize;
+                            if p2 != 0 { dst[5] = pal[p2]; }
+                            let p3 = ((row_word >> 12) & 0xF) as usize;
+                            if p3 != 0 { dst[4] = pal[p3]; }
+                            let p4 = ((row_word >> 16) & 0xF) as usize;
+                            if p4 != 0 { dst[3] = pal[p4]; }
+                            let p5 = ((row_word >> 20) & 0xF) as usize;
+                            if p5 != 0 { dst[2] = pal[p5]; }
+                            let p6 = ((row_word >> 24) & 0xF) as usize;
+                            if p6 != 0 { dst[1] = pal[p6]; }
+                            let p7 = (row_word >> 28) as usize;
+                            if p7 != 0 { dst[0] = pal[p7]; }
+                        }
+                    } else {
+                        for i in 0..count {
+                            let tx = if h_flip { 7 - (sub_x + i) } else { sub_x + i };
+                            let nib = ((row_word >> (tx * 4)) & 0xF) as usize;
+                            if nib != 0 {
+                                buf[x + i] = pal[nib];
+                            }
+                        }
+                    }
+                }
             }
-            vram[off] as usize
-        } else {
-            let off = char_base + tile * 32 + ty * 4 + tx / 2;
-            if off >= 0x1_0000 {
-                continue;
+            x += count;
+        }
+    } else {
+        let mut x = 0usize;
+        while x < WIDTH {
+            let px = (x + hofs) & w_mask;
+            let sub_x = px & 7;
+            let count = (8 - sub_x).min(WIDTH - x);
+            let map_base = if px < 256 { map_base0 } else { map_base1 };
+            let entry_off = map_base + ((px & 255) >> 3) * 2;
+            let entry = u16::from_le_bytes([vram[entry_off], vram[entry_off + 1]]);
+            let tile = (entry & 0x3FF) as usize;
+            let ty = if entry & 0x800 != 0 { ty_flip } else { ty_norm };
+            let row_off = char_base + tile * 64 + ty * 8;
+            if row_off < 0x1_0000 {
+                let row = &vram[row_off..row_off + 8];
+                let row_u64 = u64::from_le_bytes([
+                    row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7],
+                ]);
+                if row_u64 != 0 {
+                    let h_flip = entry & 0x400 != 0;
+                    if count == 8 {
+                        let dst = &mut buf[x..x + 8];
+                        if !h_flip {
+                            for i in 0..8 {
+                                let idx = row[i] as usize;
+                                if idx != 0 {
+                                    dst[i] = pal_u16[idx];
+                                }
+                            }
+                        } else {
+                            for i in 0..8 {
+                                let idx = row[7 - i] as usize;
+                                if idx != 0 {
+                                    dst[i] = pal_u16[idx];
+                                }
+                            }
+                        }
+                    } else {
+                        for i in 0..count {
+                            let tx = if h_flip { 7 - (sub_x + i) } else { sub_x + i };
+                            let idx = row[tx] as usize;
+                            if idx != 0 {
+                                buf[x + i] = pal_u16[idx];
+                            }
+                        }
+                    }
+                }
             }
-            let b = vram[off] as usize;
-            let nib = if tx & 1 != 0 { b >> 4 } else { b & 0xF };
-            if nib == 0 { 0 } else { (entry >> 12) as usize * 16 + nib }
-        };
-        if idx != 0 {
-            buf[x] = pal_u16[idx];
+            x += count;
         }
     }
 }
