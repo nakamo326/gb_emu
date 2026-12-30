@@ -373,6 +373,67 @@ fn run_frame_matches_step_with_hblank_dma_halt_and_speed_switch() {
     assert_eq!(compared as u64, count * FRAMES as u64);
 }
 
+/// Window に関わるレジスタを、行のあらゆる位置で書き換えるプログラム。
+/// 乱数の命令列では、WY が LY と一致することも、Window の途中で設定が変わることも少ない。
+fn build_window_rom(rng: &mut Rng) -> Vec<u8> {
+    let mut rom = vec![0; ROM_BANKS * 0x4000];
+    for v in (0x40..=0x60).step_by(8) {
+        rom[v] = 0xD9;
+    }
+    rom[0x100..0x103].copy_from_slice(&[0xC3, 0x50, 0x01]);
+    rom[0x143] = rng.pick(&[0x00u8, 0x80]);
+    let ldh = |reg: u8, val: u8| [0x3E, val, 0xE0, reg];
+    let lcdc = |rng: &mut Rng| 0x81 | rng.byte() & 0x7E | rng.pick(&[0u8, 0x20, 0x20]);
+    let wx = |rng: &mut Rng| if rng.below(3) == 0 { rng.byte() } else { rng.below(24) as u8 };
+    let mut code = vec![0x31, 0xF0, 0xDF];
+    for (reg, val) in [
+        (0x46, 0x38 | rng.byte() & 7),
+        (0x47, 0xE4),
+        (0x45, rng.byte() % 154),
+        (0x41, rng.byte() & 0x78),
+        (0x4A, rng.byte() % 154),
+        (0x4B, wx(rng)),
+        (0x40, lcdc(rng)),
+        (0xFF, rng.pick(&[0u8, 1, 3])),
+    ] {
+        code.extend(ldh(reg, val));
+    }
+    code.push(0xFB);
+    while code.len() < 0x3000 {
+        code.extend(std::iter::repeat_n(0, rng.below(16) as usize));
+        match rng.below(16) {
+            0..=3 => code.extend(ldh(0x40, lcdc(rng))),
+            4..=6 => code.extend(ldh(0x4B, wx(rng))),
+            // WY を今の行か次の行にする
+            7..=9 => code.extend([0xF0, 0x44, 0xC6, rng.below(2) as u8, 0xE0, 0x4A]),
+            10 => code.extend(ldh(0x4A, rng.byte())),
+            11 => code.extend(ldh(0x43, rng.byte())),
+            12 => code.extend(ldh(rng.pick(&[0x42u8, 0x47, 0x41]), rng.byte())),
+            // モード 3 の長さを読んで残す
+            13..=14 => code.extend([0xF0, 0x41, 0xEA, rng.byte(), 0xC1]),
+            _ if rng.below(16) == 0 => code.extend([0x3E, 0x01, 0xE0, 0x4D, 0x10, 0x00]),
+            _ => code.extend([0x06, rng.below(200) as u8, 0x05, 0x20, 0xFD]),
+        }
+    }
+    code.extend([0xC3, 0x50, 0x01]);
+    for b in &mut rom[0x3800..0x4000] {
+        *b = rng.byte();
+    }
+    rom[0x150..0x150 + code.len()].copy_from_slice(&code);
+    rom
+}
+
+#[test]
+fn run_frame_matches_step_with_window_changes() {
+    let (base, count) = (env_or("FUZZ_BASE", 1), env_or("FUZZ_SEEDS", default_seeds() / 5));
+    let seeds: Vec<u64> = (base..base + count).collect();
+    let compared = sum_over_seeds(&seeds, |seed| {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        compare_frames(&build_window_rom(&mut rng), seed)
+    });
+    assert_eq!(compared as u64, count * FRAMES as u64);
+}
+
 #[test]
 fn apu_advance_matches_emulate_cycle_on_random_writes() {
     use crate::apu::Apu;
