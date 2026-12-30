@@ -23,17 +23,19 @@ CI fails if they stop matching this file or [gambatte_failures.txt](gambatte_fai
 | `blargg/mem_timing-2/rom_singles` | 3 / 3 |
 | `blargg/interrupt_time` | 1 / 1 |
 | `blargg/halt_bug.gb` | 1 / 1 |
-| `blargg/dmg_sound/rom_singles` | 12 / 12 |
+| `blargg/dmg_sound/rom_singles` | 10 / 12 |
 | `blargg/cgb_sound/rom_singles` | 12 / 12 |
 | `blargg/oam_bug/rom_singles` | 3 / 8 |
 | `mooneye-test-suite/acceptance` | 64 / 66 |
 | `mooneye-test-suite/emulator-only/mbc1` | 13 / 13 |
 | `mooneye-test-suite/emulator-only/mbc2` | 7 / 7 |
 | `mooneye-test-suite/emulator-only/mbc5` | 8 / 8 |
-| **Total** | **139 / 146** |
+| **Total** | **137 / 146** |
 
 ### Failing ROMs
 
+- `blargg/dmg_sound/rom_singles/09-wave read while on.gb`
+- `blargg/dmg_sound/rom_singles/12-wave write while on.gb`
 - `blargg/oam_bug/rom_singles/2-causes.gb`
 - `blargg/oam_bug/rom_singles/4-scanline_timing.gb`
 - `blargg/oam_bug/rom_singles/5-timing_bug.gb`
@@ -126,7 +128,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `scx_during_m3` | 17 / 44 | 21 / 97 |
 | `scy` | 1 / 24 | 2 / 43 |
 | `serial` | 36 / 36 | 46 / 46 |
-| `sound` | 136 / 139 | 153 / 161 |
+| `sound` | 131 / 139 | 153 / 161 |
 | `speedchange` | 2 / 2 | 189 / 242 |
 | `sprites` | 74 / 96 | 294 / 380 |
 | `tima` | 113 / 113 | 119 / 119 |
@@ -134,4 +136,4 @@ Pixels that differ from the reference image, out of 23,040.
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 187 / 203 | 236 / 273 |
-| **Total** | **1747 / 1873** | **2731 / 3349** |
+| **Total** | **1742 / 1873** | **2731 / 3349** |

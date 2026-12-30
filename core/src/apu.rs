@@ -501,9 +501,6 @@ struct Channel3 {
     nr34: u8,
     enabled: bool,
     wave_pos: u8, // 0-31
-    /// 直前の M-cycle 後半（実機の CPU アクセスと重なる 2 T-cycle）に Wave RAM を読んだか。
-    /// DMG では CH3 有効中の Wave RAM 読み書きがこのタイミングでのみ成立する。
-    wave_just_read: bool,
     vol_shift: u8, // 4=mute, 0=100%, 1=50%, 2=25%
     freq_timer: u16,
     period: u16,
@@ -518,7 +515,7 @@ impl Channel3 {
     fn new() -> Self {
         Self {
             nr30: 0, nr31: 0, nr32: 0, nr33: 0, nr34: 0,
-            enabled: false, wave_pos: 0, wave_just_read: false, vol_shift: 4,
+            enabled: false, wave_pos: 0, vol_shift: 4,
             freq_timer: 0, period: 2048, out: 0,
             length: LengthCounter::new(256),
             wave_ram: [0; 16],
@@ -557,7 +554,6 @@ impl Channel3 {
 
     #[inline(always)]
     fn tick(&mut self) -> bool {
-        self.wave_just_read = false;
         if !self.enabled {
             return false;
         }
@@ -569,7 +565,7 @@ impl Channel3 {
             return false;
         }
         let mut stepped = false;
-        for i in 0..2 {
+        for _ in 0..2 {
             if self.freq_timer > 0 {
                 self.freq_timer -= 1;
             }
@@ -577,9 +573,6 @@ impl Channel3 {
                 self.freq_timer = self.period;
                 self.wave_pos = (self.wave_pos + 1) & 31;
                 stepped = true;
-                if i == 1 {
-                    self.wave_just_read = true;
-                }
             }
         }
         if stepped {
@@ -615,7 +608,6 @@ impl Channel3 {
         // 実機ではトリガーから最初のサンプルを読むまでに 6 T-cycle 余分にかかる
         self.freq_timer = self.period + 3;
         self.wave_pos = 0;
-        self.wave_just_read = false;
         self.update_out();
     }
 
@@ -664,9 +656,9 @@ impl Channel3 {
             }
             0xFF30..=0xFF3F => {
                 // CH3 有効時: wave_pos/2 のバイトにアクセスが向く。
-                // DMG では CH3 が Wave RAM を読んだ直後のサイクルのみ書き込みが通り、それ以外は無視される。
+                // DMG では、CH3 が Wave RAM を読む瞬間を除いて無視される。その瞬間は再現しない。
                 let idx = if self.enabled {
-                    if !cgb_mode && !self.wave_just_read {
+                    if !cgb_mode {
                         return;
                     }
                     (self.wave_pos >> 1) as usize
@@ -692,7 +684,7 @@ impl Channel3 {
             0xFF1E => self.nr34 | 0xBF,
             0xFF30..=0xFF3F => {
                 if self.enabled {
-                    if cgb_mode || self.wave_just_read {
+                    if cgb_mode {
                         self.wave_ram[(self.wave_pos >> 1) as usize]
                     } else {
                         0xFF
@@ -707,7 +699,7 @@ impl Channel3 {
 
     fn reset(&mut self) {
         self.nr30 = 0; self.nr31 = 0; self.nr32 = 0; self.nr33 = 0; self.nr34 = 0;
-        self.enabled = false; self.wave_pos = 0; self.wave_just_read = false; self.vol_shift = 4;
+        self.enabled = false; self.wave_pos = 0; self.vol_shift = 4;
         self.freq_timer = 0; self.period = 2048; self.out = 0;
         self.length = LengthCounter::new(256);
         self.wave_out = [0; 32];
@@ -1016,7 +1008,6 @@ impl Apu {
     #[cold]
     #[inline(never)]
     fn advance_powered_off<A: AudioSink>(&mut self, mut n: u32, audio: &mut A) {
-        self.ch3.wave_just_read = false;
         self.acc_lr = 0;
         self.acc_n = 0;
         let sample_rem = self.sample_rem;
@@ -1035,7 +1026,6 @@ impl Apu {
     #[cold]
     #[inline(never)]
     fn advance_silent<A: AudioSink>(&mut self, mut n: u32, audio: &mut A) {
-        self.ch3.wave_just_read = false;
 
         let sample_rem = self.sample_rem;
         if n < sample_rem {
@@ -1091,7 +1081,6 @@ impl Apu {
         let mut cur_lr = self.cur_lr;
         let end = n;
         let mut now = 0u32;
-        self.ch3.wave_just_read = false;
 
         loop {
             // 次の発火サイクルの手前まで出力は一定。絶対時刻 `now` を使うことで
@@ -1197,9 +1186,6 @@ impl Apu {
                 let ch = &mut self.ch3;
                 let period = ch.period as u32;
                 let odd = t.ch3_odd;
-                if end - now == 1 && (odd == 0 || period == 1) {
-                    ch.wave_just_read = true;
-                }
                 let half = if period > 1 {
                     ch.wave_pos = (ch.wave_pos + 1) & 31;
                     period - odd
@@ -1284,7 +1270,6 @@ impl Apu {
     #[inline(always)]
     fn emulate_cycle_raw(&mut self) -> Option<(u32, u32, u32)> {
         if !self.powered {
-            self.ch3.wave_just_read = false;
             // 無音サンプルでカウンタを回す
             self.acc_lr = 0;
             self.acc_n = 0;
@@ -1991,7 +1976,7 @@ mod tests {
     }
 
     #[test]
-    fn dmg_wave_ram_access_while_on_requires_same_cycle_read() {
+    fn wave_ram_access_while_on_is_blocked_on_dmg_and_redirected_on_cgb() {
         let setup = |cgb_mode: bool| {
             let mut apu = Apu::new();
             apu.cgb_mode = cgb_mode;
@@ -2000,7 +1985,7 @@ mod tests {
                 apu.write(0xFF30 + i, (i as u8) * 0x11 + 0x10);
             }
             // freq = 0x7FD -> period = 3 (6 T-cycles):
-            // trigger 後 M=0..2 で timer 6->4->2->(1->0: pos=1, 2nd half read!)
+            // trigger 後 M=0..2 で timer 6->4->2->(1->0: pos=1)、M=4 で pos=2 (byte 1)
             apu.write(0xFF1A, 0x80);
             apu.write(0xFF1D, 0xFD);
             apu.write(0xFF1E, 0x87);
@@ -2017,21 +2002,16 @@ mod tests {
             dmg_reads.push(dmg.read(0xFF30));
             cgb_reads.push(cgb.read(0xFF30));
         }
-        // M=2 終了時 (index 2): 2nd half で pos=1 (byte 0 = 0x10) を読む -> DMG=0x10
-        // M=3 終了時 (index 3): 読みなし -> DMG=0xFF, CGB=0x10
-        // M=4 終了時 (index 4): 1st half で pos=2 (byte 1 = 0x21) を読む -> DMG=0xFF, CGB=0x21
-        // M=5 終了時 (index 5): 2nd half で pos=3 (byte 1 = 0x21) を読む -> DMG=0x21, CGB=0x21
-        assert_eq!(dmg_reads, [0xFF, 0xFF, 0x10, 0xFF, 0xFF, 0x21]);
+        assert_eq!(dmg_reads, [0xFF; 6]);
         assert_eq!(cgb_reads, [0x10, 0x10, 0x10, 0x10, 0x21, 0x21]);
 
-        // 書き込み: DMG は wave_just_read でないとき無視、CGB は現在位置のバイトへ書く
+        // 書き込み: DMG は無視、CGB は現在位置のバイトへ書く
         let mut dmg_w = setup(false);
         let mut cgb_w = setup(true);
         for _ in 0..5 {
             dmg_w.emulate_cycle();
             cgb_w.emulate_cycle();
         }
-        // index 4 (1st half で pos=2 = byte 1): DMG は無視、CGB は byte 1 を上書き
         dmg_w.write(0xFF30, 0x99);
         cgb_w.write(0xFF30, 0x99);
         dmg_w.write(0xFF1A, 0x00);
@@ -2075,40 +2055,6 @@ mod tests {
         // freq_timer != 1 や CGB では破損しない
         assert_eq!(run(false, 17, 2), intact);
         assert_eq!(run(true, 17, 1), intact);
-    }
-
-    #[test]
-    fn apu_advance_matches_emulate_cycle_for_dmg_wave_just_read() {
-        struct NullSink;
-        impl AudioSink for NullSink {
-            fn push(&mut self, _l: f32, _r: f32) {}
-        }
-        for nr33 in [0xFFu8, 0xFE, 0xFD, 0xFC, 0xFB] {
-            for step_chunk in [1u32, 2, 3, 5, 7] {
-                let mut slow = Apu::new();
-                let mut fast = Apu::new();
-                for a in [&mut slow, &mut fast] {
-                    a.write(0xFF26, 0x80);
-                    for i in 0u16..16 {
-                        a.write(0xFF30 + i, (i as u8) * 0x11 + 1);
-                    }
-                    a.write(0xFF1A, 0x80);
-                    a.write(0xFF1D, nr33);
-                    a.write(0xFF1E, 0x87);
-                }
-                for _ in 0..40 {
-                    for _ in 0..step_chunk {
-                        slow.emulate_cycle();
-                    }
-                    fast.advance(step_chunk, &mut NullSink);
-                    assert_eq!(
-                        (fast.read(0xFF30), fast.ch3.wave_pos, fast.ch3.freq_timer, fast.ch3.wave_just_read),
-                        (slow.read(0xFF30), slow.ch3.wave_pos, slow.ch3.freq_timer, slow.ch3.wave_just_read),
-                        "nr33={nr33:#x} chunk={step_chunk}"
-                    );
-                }
-            }
-        }
     }
 
     #[test]
