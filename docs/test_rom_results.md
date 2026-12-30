@@ -109,7 +109,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `lycint_m0stat` | 2 / 2 | 3 / 4 |
 | `lycm2int` | 9 / 9 | 9 / 9 |
 | `lywrite` | 4 / 4 | 4 / 4 |
-| `m0enable` | 68 / 69 | 77 / 98 |
+| `m0enable` | 68 / 69 | 84 / 98 |
 | `m0int_m0irq` | 2 / 2 | 2 / 2 |
 | `m0int_m0stat` | 4 / 4 | 6 / 8 |
 | `m0int_m3stat` | 2 / 2 | 3 / 4 |
@@ -134,4 +134,4 @@ Pixels that differ from the reference image, out of 23,040.
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 187 / 203 | 236 / 273 |
-| **Total** | **1750 / 1873** | **2727 / 3349** |
+| **Total** | **1750 / 1873** | **2734 / 3349** |
