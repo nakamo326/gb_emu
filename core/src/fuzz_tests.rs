@@ -449,7 +449,14 @@ fn build_oam_dma_rom(rng: &mut Rng) -> Vec<u8> {
     /// ルーチンを置く HRAM の番地
     const HRAM: u8 = 0xA0;
 
-    let mut rom: Vec<u8> = (0..ROM_BANKS * 0x4000).map(|_| rng.byte()).collect();
+    // 転送中に割り込むと、この乱数を命令として実行する。CPU が止まって後の検査が無意味にならないよう、
+    // 未定義命令は除く
+    let mut rom: Vec<u8> = (0..ROM_BANKS * 0x4000)
+        .map(|_| match rng.byte() {
+            0xD3 | 0xDB | 0xDD | 0xE3 | 0xE4 | 0xEB | 0xEC | 0xED | 0xF4 | 0xFC | 0xFD => 0x00,
+            byte => byte,
+        })
+        .collect();
     for v in (0x40..=0x60).step_by(8) {
         rom[v] = 0xD9;
     }

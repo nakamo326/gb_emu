@@ -428,14 +428,18 @@ mod tests {
         assert_eq!(m.read(STACK - 2), PROG as u8);
     }
 
-    /// 実機では CPU が停止し、電源を切るまで戻らない（`known_limitations_tests.rs` を参照）。
+    /// 未定義命令を実行した CPU は、割り込みがあっても電源を切るまで動かない。
     #[test]
-    fn undefined_opcodes_are_nops() {
+    fn undefined_opcodes_lock_the_cpu() {
         for opcode in [0xD3, 0xDB, 0xDD, 0xE3, 0xE4, 0xEB, 0xEC, 0xED, 0xF4, 0xFC, 0xFD] {
             let (mut c, mut m) = setup(&[opcode, 0x3C]); // <未定義>; INC A
-            let a = c.regs.a();
-            run(&mut c, &mut m, 2);
-            assert_eq!(c.regs.a(), a.wrapping_add(1), "{opcode:#04x}");
+            c.ime = true;
+            run(&mut c, &mut m, 1);
+            let locked = c.snapshot();
+            m.ie = 0x01;
+            m.if_ = 0x01;
+            run(&mut c, &mut m, 100);
+            assert_eq!((c.snapshot(), m.if_), (locked, 0x01), "{opcode:#04x}");
         }
     }
 

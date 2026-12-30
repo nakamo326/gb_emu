@@ -10,7 +10,6 @@
 //! | 行の途中のレジスタ変更は M-cycle (4 画素) 単位で反映し、タイル取得の途中の状態は再現しない | mealybug-tearoom-tests、cgb-acid-hell |
 //! | CGB パレット RAM をモード 3 中も読み書きできる | gambatte `cgbpal_m3` |
 //!
-//! 未定義命令が NOP になること（gambatte `undef_ops`）は `cpu.rs`、
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。次のものにはテストがない。
 //!
 //! | 制限 | 不合格になる主な ROM |
