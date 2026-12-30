@@ -14,9 +14,9 @@ use crate::platform::AudioSink;
 // デューティ波形ビットマスク (CH1/CH2): bit `pos` (0..=7) が波形出力 (0 or 1)
 //   0: 12.5% [0,0,0,0,0,0,0,1] = 0x80
 //   1: 25%   [1,0,0,0,0,0,0,1] = 0x81
-//   2: 50%   [1,0,0,0,1,1,1,1] = 0xF1
+//   2: 50%   [1,0,0,0,0,1,1,1] = 0xE1
 //   3: 75%   [0,1,1,1,1,1,1,0] = 0x7E
-const DUTY_MASKS: [u8; 4] = [0x80, 0x81, 0xF1, 0x7E];
+const DUTY_MASKS: [u8; 4] = [0x80, 0x81, 0xE1, 0x7E];
 
 // サンプリング: CPU 4.194304 MHz / 4 = 1,048,576 M-cycles/sec
 // 44100 Hz → 1サンプル ≒ 23.78 M-cycles
@@ -130,6 +130,8 @@ struct Channel1 {
 
     // 内部状態
     enabled: bool,
+    /// bit 2..0 = デューティ位相 (0..=7)、bit 7 = 出力ラッチ (0 or 1)。
+    /// 出力ラッチは周波数タイマーが位相を進めたときだけ更新され、電源 ON 直後は 0 となる。
     duty_pos: u8,
     duty_mask: u8,
     freq_timer: u16,
@@ -184,13 +186,11 @@ impl Channel1 {
 
     #[inline(always)]
     fn update_out(&mut self) {
-        if !self.enabled {
-            self.out = 0;
-        } else if ((self.duty_mask >> self.duty_pos) & 1) != 0 {
-            self.out = self.envelope.current_vol as u32;
+        self.out = if self.enabled && (self.duty_pos & 0x80) != 0 {
+            self.envelope.current_vol as u32
         } else {
-            self.out = 0;
-        }
+            0
+        };
     }
 
     /// M-cycle ごとに周波数タイマーを進める。出力キャッシュが変化したら true を返す。
@@ -206,8 +206,10 @@ impl Channel1 {
             return false;
         }
         self.freq_timer = self.period;
-        self.duty_pos = (self.duty_pos + 1) & 7;
-        let new_out = if ((self.duty_mask >> self.duty_pos) & 1) != 0 {
+        let pos = (self.duty_pos + 1) & 7;
+        let high = (self.duty_mask >> pos) & 1;
+        self.duty_pos = pos | (high << 7);
+        let new_out = if high != 0 {
             self.envelope.current_vol as u32
         } else {
             0
@@ -222,7 +224,8 @@ impl Channel1 {
     /// Trigger (NR14 bit7 書き込み)
     fn trigger(&mut self) {
         self.enabled = self.envelope.dac_enabled();
-        self.freq_timer = self.period;
+        // 実機のトリガー後の初回ステップ遅延（+1 M-cycle）と、同一 M-cycle 末尾で tick が走る分（+1）を合わせて +2
+        self.freq_timer = self.period + 2;
         self.envelope.reload();
         // Sweep 初期化
         self.sweep_shadow = self.freq_val();
@@ -371,6 +374,7 @@ struct Channel2 {
     nr23: u8,
     nr24: u8,
     enabled: bool,
+    /// bit 2..0 = デューティ位相 (0..=7)、bit 7 = 出力ラッチ (0 or 1)
     duty_pos: u8,
     duty_mask: u8,
     freq_timer: u16,
@@ -398,13 +402,11 @@ impl Channel2 {
 
     #[inline(always)]
     fn update_out(&mut self) {
-        if !self.enabled {
-            self.out = 0;
-        } else if ((self.duty_mask >> self.duty_pos) & 1) != 0 {
-            self.out = self.envelope.current_vol as u32;
+        self.out = if self.enabled && (self.duty_pos & 0x80) != 0 {
+            self.envelope.current_vol as u32
         } else {
-            self.out = 0;
-        }
+            0
+        };
     }
 
     #[inline(always)]
@@ -419,8 +421,10 @@ impl Channel2 {
             return false;
         }
         self.freq_timer = self.period;
-        self.duty_pos = (self.duty_pos + 1) & 7;
-        let new_out = if ((self.duty_mask >> self.duty_pos) & 1) != 0 {
+        let pos = (self.duty_pos + 1) & 7;
+        let high = (self.duty_mask >> pos) & 1;
+        self.duty_pos = pos | (high << 7);
+        let new_out = if high != 0 {
             self.envelope.current_vol as u32
         } else {
             0
@@ -434,7 +438,7 @@ impl Channel2 {
 
     fn trigger(&mut self) {
         self.enabled = self.envelope.dac_enabled();
-        self.freq_timer = self.period;
+        self.freq_timer = self.period + 2;
         self.envelope.reload();
         self.update_out();
     }
@@ -1165,18 +1169,20 @@ impl Apu {
             if t.ch1 == 1 {
                 let ch = &mut self.ch1;
                 t.ch1 = ch.period as u32 + 1;
-                ch.duty_pos = (ch.duty_pos + 1) & 7;
-                let high = (ch.duty_mask >> ch.duty_pos) & 1 != 0;
-                let out = if high { ch.envelope.current_vol as u32 } else { 0 };
+                let pos = (ch.duty_pos + 1) & 7;
+                let high = (ch.duty_mask >> pos) & 1;
+                ch.duty_pos = pos | (high << 7);
+                let out = if high != 0 { ch.envelope.current_vol as u32 } else { 0 };
                 dirty |= out != ch.out;
                 ch.out = out;
             }
             if t.ch2 == 1 {
                 let ch = &mut self.ch2;
                 t.ch2 = ch.period as u32 + 1;
-                ch.duty_pos = (ch.duty_pos + 1) & 7;
-                let high = (ch.duty_mask >> ch.duty_pos) & 1 != 0;
-                let out = if high { ch.envelope.current_vol as u32 } else { 0 };
+                let pos = (ch.duty_pos + 1) & 7;
+                let high = (ch.duty_mask >> pos) & 1;
+                ch.duty_pos = pos | (high << 7);
+                let out = if high != 0 { ch.envelope.current_vol as u32 } else { 0 };
                 dirty |= out != ch.out;
                 ch.out = out;
             }
@@ -1691,7 +1697,7 @@ mod tests {
         const EXPECTED: [[u8; 8]; 4] = [
             [0, 0, 0, 0, 0, 0, 0, 1],
             [1, 0, 0, 0, 0, 0, 0, 1],
-            [1, 0, 0, 0, 1, 1, 1, 1],
+            [1, 0, 0, 0, 0, 1, 1, 1],
             [0, 1, 1, 1, 1, 1, 1, 0],
         ];
         for (d, row) in EXPECTED.iter().enumerate() {
@@ -2017,5 +2023,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pulse_duty_output_starts_low_after_power_on_and_latches_on_clock() {
+        let mut apu = Apu::new();
+        apu.write(0xFF26, 0x80);
+        // Duty 2 (50% = 10000111, bit0 = 1) で初回トリガー
+        apu.write(0xFF11, 0x80);
+        apu.write(0xFF12, 0xF0);
+        apu.write(0xFF13, 0xFC); // period = 4
+        apu.write(0xFF14, 0x87);
+        // 電源 ON 直後の初回ステップは bit0=1 でも 0 出力
+        assert_eq!(apu.ch1.out, 0);
+
+        // 最初のクロック（period + 2 = 6 M-cycle）で pos=1 (bit1=0) へ進む
+        for _ in 0..6 {
+            apu.emulate_cycle();
+        }
+        assert_eq!((apu.ch1.duty_pos & 7, apu.ch1.out), (1, 0));
+
+        // ステップ途中で Duty 3 (bit1=1) に書き換えても、次のクロックまで出力は変わらない
+        apu.write(0xFF11, 0xC0);
+        assert_eq!(apu.ch1.out, 0);
+
+        // 次の 4 M-cycle で pos=2 に進み、Duty 3 の bit2=1 がラッチされる
+        for _ in 0..4 {
+            apu.emulate_cycle();
+        }
+        assert_eq!((apu.ch1.duty_pos & 7, apu.ch1.out), (2, 15));
+
+        // Duty 2 に戻して 1 周させ、pos=0 に戻ったときは bit0=1 が出力される
+        apu.write(0xFF11, 0x80);
+        for _ in 0..6 * 4 {
+            apu.emulate_cycle();
+        }
+        assert_eq!((apu.ch1.duty_pos & 7, apu.ch1.out), (0, 15));
     }
 }
