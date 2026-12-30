@@ -63,7 +63,10 @@ pub trait MemoryBus {
         self.write(addr, val as u8);
     }
     fn if_(&self) -> u8;
-    fn set_if(&mut self, val: u8);
+    /// CPU が `bit` の割り込みを受け付けた。IF に見えるだけで、まだ受け付けられない要求も消える。
+    fn acknowledge_irq(&mut self, bit: u8);
+    /// [`Self::acknowledge_irq`] の次の M-cycle。
+    fn finish_acknowledging_irq(&mut self, bit: u8);
     fn ie(&self) -> u8;
     /// 速度の切り替えが準備されているか（KEY1 bit0）。
     fn speed_switch_requested(&self) -> bool;
@@ -897,8 +900,21 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
         self.if_
     }
     #[inline(always)]
-    fn set_if(&mut self, val: u8) {
-        self.if_ = val;
+    fn acknowledge_irq(&mut self, bit: u8) {
+        self.if_ &= !(1 << bit);
+        match bit {
+            1 => self.ppu.on_if_write(),
+            2 => self.timer.on_if_write(),
+            3 => self.serial.on_if_write(),
+            _ => {}
+        }
+    }
+    /// CGB では、タイマーとシリアルの要求がもう 1 M-cycle 消え続ける（gambatte の
+    /// `tc00_irq_late_retrigger` と `start_wait_trigger_int8_read_if` による推定）。
+    fn finish_acknowledging_irq(&mut self, bit: u8) {
+        if self.cgb_mode && matches!(bit, 2 | 3) {
+            self.acknowledge_irq(bit);
+        }
     }
     #[inline(always)]
     fn ie(&self) -> u8 {
