@@ -409,6 +409,19 @@ struct Expected {
     max_insns: u64,
     video: u32,
     cpu: u32,
+    audio: u32,
+}
+
+/// 無音のまま測ったときの音のハッシュ
+const SILENCE: u32 = 0xd365_ef0d;
+
+/// 溜まった音を取り出し、`hash` に混ぜる
+fn drain_audio(gba: &mut Gba, mut hash: u32) -> u32 {
+    for &[l, r] in gba.bus.apu.samples() {
+        hash = (hash ^ (l as u16 as u32 | (r as u16 as u32) << 16)).wrapping_mul(FNV_PRIME);
+    }
+    gba.bus.apu.clear_samples();
+    hash
 }
 
 /// 期待どおりなら `true`。
@@ -416,16 +429,20 @@ fn measure_scenario(name: &str, gba: &mut Gba, expected: Expected) -> bool {
     let mut sink = HashSink { enabled: false, hash: FNV_OFFSET };
     for _ in 0..WARMUP_FRAMES {
         gba.run_frame_with_sink(&mut sink);
+        gba.bus.apu.clear_samples();
     }
     let t0 = ticks();
     for _ in 0..MEASURE_FRAMES {
         gba.run_frame_with_sink(&mut sink);
+        gba.bus.apu.clear_samples();
     }
     let insns_per_frame = (ticks() - t0) * INSNS_PER_TICK / MEASURE_FRAMES as u64;
 
     sink.enabled = true;
+    let mut audio_hash = FNV_OFFSET;
     for _ in 0..HASH_FRAMES {
         gba.run_frame_with_sink(&mut sink);
+        audio_hash = drain_audio(gba, audio_hash);
     }
     let mut cpu_hash = FNV_OFFSET;
     for &r in &gba.cpu.regs {
@@ -435,7 +452,7 @@ fn measure_scenario(name: &str, gba: &mut Gba, expected: Expected) -> bool {
     let budget_permille = insns_per_frame * 1000 / TEENSY_CYCLES_PER_FRAME;
     let est_fps_x10 = (600_000_000u64 * 10) / insns_per_frame.max(1);
     hprintln!(
-        "{:<36} | {:>10} insns/f | {:>3}.{}% @600M(IPC=1) | ~{:>3}.{} fps | vid {:08x} cpu {:08x}",
+        "{:<36} | {:>10} insns/f | {:>3}.{}% @600M(IPC=1) | ~{:>3}.{} fps | vid {:08x} cpu {:08x} aud {:08x}",
         name,
         insns_per_frame,
         budget_permille / 10,
@@ -443,15 +460,16 @@ fn measure_scenario(name: &str, gba: &mut Gba, expected: Expected) -> bool {
         est_fps_x10 / 10,
         est_fps_x10 % 10,
         sink.hash,
-        cpu_hash
+        cpu_hash,
+        audio_hash
     );
     let slow = insns_per_frame > expected.max_insns;
     if slow {
         hprintln!("NG: 命令数が上限 {} を超えた", expected.max_insns);
     }
-    let changed = (sink.hash, cpu_hash) != (expected.video, expected.cpu);
+    let changed = (sink.hash, cpu_hash, audio_hash) != (expected.video, expected.cpu, expected.audio);
     if changed {
-        hprintln!("NG: 映像か CPU の状態が変わった。意図した変更なら期待値のハッシュを更新する");
+        hprintln!("NG: 映像か音か CPU の状態が変わった。意図した変更なら期待値のハッシュを更新する");
     }
     !slow && !changed
 }
@@ -500,7 +518,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "1. Thumb+Mode0 (HALT+IRQ+DMA, 2BG)",
             &mut gba,
-            Expected { max_insns: 3_270_000, video: 0x1e36_1e04, cpu: 0xc4c0_fe56 },
+            Expected { max_insns: 3_370_000, video: 0x1e36_1e04, cpu: 0xc4c0_fe56, audio: SILENCE },
         );
     }
 
@@ -531,7 +549,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "2. Thumb+Mode0 (HALT, 4BG+Win+Bld)",
             &mut gba,
-            Expected { max_insns: 7_750_000, video: 0xdfc9_0ab8, cpu: 0xc4c0_fe56 },
+            Expected { max_insns: 7_750_000, video: 0xdfc9_0ab8, cpu: 0xc4c0_fe56, audio: SILENCE },
         );
     }
 
@@ -549,7 +567,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "3. Thumb+Mode0 (100% busy CPU)",
             &mut gba,
-            Expected { max_insns: 8_610_000, video: 0xc59e_c433, cpu: 0xe5ac_cc0d },
+            Expected { max_insns: 8_610_000, video: 0xc59e_c433, cpu: 0xe5ac_cc0d, audio: SILENCE },
         );
     }
 
@@ -574,7 +592,54 @@ fn main() -> ! {
         ok &= measure_scenario(
             "4. ARM+Mode2 Affine (100% busy CPU)",
             &mut gba,
-            Expected { max_insns: 9_150_000, video: 0x48e7_06e5, cpu: 0x326d_d25e },
+            Expected { max_insns: 9_150_000, video: 0x48e7_06e5, cpu: 0x326d_d25e, audio: SILENCE },
+        );
+    }
+
+    // 5. シナリオ 1 の画面で音をすべて鳴らす: PSG 4 音 + 32768Hz の Direct Sound 2 音
+    {
+        let rom_len = build_thumb_rom(unsafe { &mut *addr_of_mut!(ROM) }, true);
+        let rom = unsafe { core::slice::from_raw_parts(addr_of_mut!(ROM).cast::<u8>(), rom_len) };
+        let mut gba = unsafe { fresh_gba(rom) };
+        populate_ppu_tiles(&mut gba.bus.ppu);
+        populate_oam(&mut gba.bus.ppu, 32, 0, false);
+        gba.bus.write16(0x0400_0000, 0x1340);
+        gba.bus.write16(0x0400_0008, 24 << 8);
+        gba.bus.write16(0x0400_000A, 1 | (25 << 8));
+        install_hle_irq_handler(&mut gba);
+        gba.bus.write16(0x0400_0004, 0x0008);
+        gba.bus.write16(0x0400_0200, 0x0001);
+        gba.bus.write16(0x0400_0208, 1);
+
+        for i in 0..0x1_0000 {
+            gba.bus.write8(0x0200_0000 + i, (i * 7) as u8);
+        }
+        gba.bus.write16(0x0400_0084, 0x0080);
+        gba.bus.write16(0x0400_0080, 0xFF77);
+        gba.bus.write16(0x0400_0082, 0x3302);
+        gba.bus.write16(0x0400_0062, 0x8080);
+        gba.bus.write16(0x0400_0064, 0x8700);
+        gba.bus.write16(0x0400_0068, 0x8080);
+        gba.bus.write16(0x0400_006C, 0x8780);
+        for i in 0..8 {
+            gba.bus.write16(0x0400_0090 + i * 2, 0x1357 * (i as u16 + 1));
+        }
+        gba.bus.write16(0x0400_0070, 0x00C0);
+        gba.bus.write16(0x0400_0072, 0x2000);
+        gba.bus.write16(0x0400_0074, 0x8700);
+        gba.bus.write16(0x0400_0078, 0x8000);
+        gba.bus.write16(0x0400_007C, 0x8011);
+        for (ch, fifo) in [(0x0400_00BC, 0x0400_00A0), (0x0400_00C8, 0x0400_00A4)] {
+            gba.bus.write32(ch, 0x0200_0000);
+            gba.bus.write32(ch + 4, fifo);
+            gba.bus.write32(ch + 8, 0xB640_0000);
+        }
+        gba.bus.write16(0x0400_0100, 0xFE00);
+        gba.bus.write16(0x0400_0102, 0x0080);
+        ok &= measure_scenario(
+            "5. Thumb+Mode0 (HALT, 4PSG+2FIFO)",
+            &mut gba,
+            Expected { max_insns: 3_830_000, video: 0x1e36_1e04, cpu: 0xc4c0_fe56, audio: 0x2e4e_eb1d },
         );
     }
 
