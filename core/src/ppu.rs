@@ -376,8 +376,6 @@ pub struct Ppu {
     line_wx_min: u8,
     /// この行の途中で無効になった Window が、画素の出力を止めたドット数
     stopped_window_dots: u8,
-    /// 行末にある 2 回の LY=WY の比較のうち、レジスタが書かれる前に済ませた回数
-    wy_checks: u8,
     cycle: u8,
     /// 直前の M-cycle で起きた割り込み（IF のビット）。次の M-cycle で CPU が受け付けられるようになる
     raised_irqs: u8,
@@ -489,7 +487,6 @@ impl Ppu {
             line_wx: None,
             line_wx_min: 0,
             stopped_window_dots: 0,
-            wy_checks: 0,
             raised_irqs: 0,
             mode2_line: false,
             vblank_irq: false,
@@ -635,10 +632,6 @@ impl Ppu {
         if self.write_splits_line(addr, val) {
             self.draw_before_write(addr, val);
         }
-        let controls_window = self.write_controls_window(addr, val);
-        if controls_window {
-            self.check_wy_before_write();
-        }
         match addr {
             0x8000..=0x9FFF => self.write_vram(addr, val),
             0xFE00..=0xFE9F => {
@@ -728,8 +721,8 @@ impl Ppu {
             }
             _ => {}
         }
-        if controls_window {
-            self.check_wy_after_write(addr);
+        if matches!(addr, 0xFF40 | 0xFF4A) && self.lcdc & PPU_ENABLE != 0 && self.mode != Mode::VBlank {
+            self.compare_wy();
         }
         if self.line_split && matches!(addr, 0xFF40 | 0xFF4A | 0xFF4B) {
             self.update_drawing_extra();
@@ -811,6 +804,7 @@ impl Ppu {
             0xFF47 => self.bgp,
             0xFF48 => self.obp0,
             0xFF49 => self.obp1,
+            0xFF4A => self.wy,
             0xFF4B => self.wx,
             _ => return None,
         })
@@ -862,9 +856,6 @@ impl Ppu {
             (0xFF40, false) if enabled => 4,
             (0xFF40, false) => 5,
             (0xFF40, true) if enabled => 3,
-            // WY の比較はモードではなく LY に合わせて進む
-            (0xFF4A, false) => -2 + 4 * !self.double_speed as i32,
-            (0xFF4A, true) => -6 + 4 * !self.double_speed as i32,
             (_, false) => 3,
             (_, true) => 2,
         };
@@ -878,7 +869,7 @@ impl Ppu {
         self.line_split = true;
         let output_x = self.output_x();
         let lcdc = if addr == 0xFF40 { self.lcdc ^ val } else { 0 };
-        let controls_window = addr == 0xFF4B || lcdc & WINDOW_ENABLE != 0;
+        let controls_window = matches!(addr, 0xFF4A | 0xFF4B) || lcdc & WINDOW_ENABLE != 0;
         let wx_limit = self.wx_limit(output_x, if controls_window { addr } else { 0xFF4B });
         if self.line_wx.is_none() {
             if self.window_will_start() && (self.wx as i32) < wx_limit {
@@ -1219,7 +1210,6 @@ impl Ppu {
         self.mode2_line = false;
         self.window_line_counter = 0;
         self.window_triggered = false;
-        self.wy_checks = 0;
         self.off_lines = 0;
         if val & PPU_ENABLE == 0 {
             // LCD OFF 中は LY=0・モード 0 で止まり、VRAM / OAM はいつでも触れる。
@@ -1233,8 +1223,7 @@ impl Ppu {
             self.first_line = true;
             self.mode = Mode::OAMScan;
             self.cycle = OAM_SCAN_CYCLES;
-            // 行末を通らない 0 行目の比較は、ON にした瞬間に行われる
-            self.compare_wy(0);
+            self.compare_wy();
             self.update_stat_line(0);
             self.accept_raised_irqs();
         }
@@ -1321,74 +1310,10 @@ impl Ppu {
         self.cycle = remaining - self.splits_line_end as u8;
     }
 
-    /// LY=WY の比較。一度でも一致すれば、以後 WY を変えても次の VBlank まで Window は出続ける。
+    /// LY=WY の比較。行の先頭と、WY か LCDC を書いたときに行う。一度でも一致すれば、以後 WY を変えても次の VBlank まで Window は出続ける。
     #[inline(always)]
-    fn compare_wy(&mut self, ly: u8) {
-        self.window_triggered |= self.lcdc & WINDOW_ENABLE != 0 && ly == self.wy;
-    }
-
-    /// 行末の比較。今の行と次の行の 2 回あり、`wy_checks` 回目までは済んでいる。
-    #[inline(always)]
-    fn compare_wy_at_line_end(&mut self) {
-        if self.wy_checks == 0 {
-            self.compare_wy(self.ly);
-        }
-        if self.wy_checks < 2 {
-            self.compare_wy(self.ly + 1);
-        }
-        self.wy_checks = 0;
-    }
-
-    /// WY か Window の有効・無効が変わるか。
-    /// 真になる書き込みは、実行位置を正確に合わせてから [`Self::write`] へ渡すこと。
-    #[inline(always)]
-    pub fn write_controls_window(&self, addr: u16, val: u8) -> bool {
-        match addr {
-            0xFF40 => (self.lcdc ^ val) & WINDOW_ENABLE != 0,
-            0xFF4A => self.wy != val,
-            _ => false,
-        }
-    }
-
-    /// 行末の比較のうち、もう済んだ分を書き込み前の値で行う。
-    /// 比較の時刻は gambatte の期待値による。
-    fn check_wy_before_write(&mut self) {
-        let next = self.cgb_mode as u8 + self.double_speed as u8;
-        match self.mode {
-            Mode::HBlank if !self.hblank_irq_delay && self.ly < 143 => {
-                if self.wy_checks == 0 && self.hblank_remaining() <= next + 1 {
-                    self.compare_wy(self.ly);
-                    self.wy_checks = 1;
-                }
-                if self.wy_checks == 1 && self.hblank_remaining() <= next {
-                    self.compare_wy(self.ly + 1);
-                    self.wy_checks = 2;
-                }
-            }
-            Mode::VBlank if self.double_speed && self.ly == 0 && self.wy_checks == 0 && self.cycle == 1 => {
-                self.compare_wy(0);
-                self.wy_checks = 2;
-            }
-            _ => {}
-        }
-    }
-
-    /// 走査中の行が WY になったとき、まだ通り過ぎていない位置からは Window が始まる。
-    fn check_wy_after_write(&mut self, addr: u16) {
-        if self.window_triggered
-            || self.lcdc & (PPU_ENABLE | WINDOW_ENABLE) != PPU_ENABLE | WINDOW_ENABLE
-            || self.ly != self.wy
-            || !matches!(self.mode, Mode::OAMScan | Mode::Drawing)
-            || !self.double_speed && !self.first_line && self.mode == Mode::OAMScan && self.cycle == OAM_SCAN_CYCLES
-        {
-            return;
-        }
-        self.window_triggered = true;
-        if addr == 0xFF4A {
-            let limit = self.wx_limit(self.output_x(), addr).clamp(0, 255) as u8;
-            self.line_wx_min = self.line_wx_min.max(limit);
-            self.line_split |= limit > 0 || self.mode == Mode::Drawing;
-        }
+    fn compare_wy(&mut self) {
+        self.window_triggered |= self.lcdc & WINDOW_ENABLE != 0 && self.ly == self.wy;
     }
 
     fn matches_lyc(&self, lyc: u8) -> bool {
@@ -1582,11 +1507,11 @@ impl Ppu {
             }
             Mode::HBlank => {
                 self.release_stat_line();
-                self.compare_wy_at_line_end();
                 self.ly += 1;
                 // VBlank の先頭でもモード 2 の要因が一瞬だけ立つ。倍速でなければ、もう済んでいる
                 pulse = if self.double_speed { OAM_SCAN_INT } else { 0 };
                 if self.ly < 144 {
+                    self.compare_wy();
                     self.mode = Mode::OAMScan;
                     self.cycle = OAM_SCAN_CYCLES;
                 } else {
@@ -1600,10 +1525,7 @@ impl Ppu {
             // LY は 153 行目の最初の 1 M-cycle だけ 153 になり、残りは VBlank のまま 0 を返す
             Mode::VBlank => match self.ly {
                 0 => {
-                    if self.wy_checks == 0 {
-                        self.compare_wy(0);
-                    }
-                    self.wy_checks = 0;
+                    self.compare_wy();
                     self.mode = Mode::OAMScan;
                     self.cycle = OAM_SCAN_CYCLES;
                     pulse = OAM_SCAN_INT;
@@ -2550,26 +2472,19 @@ mod tests {
         }
     }
 
-    /// WY は、行末に今の行と次の行の番号で 1 度ずつ比べる。時刻は gambatte の `late_wy` による。
+    /// 行の途中で WY を今の行にすると、その行のまだ描いていない部分から Window が出る。
     #[test]
-    fn wy_is_compared_at_the_end_of_each_line() {
-        // 1 行目の最後の `left` M-cycle で WY を `from` から `to` に変えたとき、Window が出るようになるか
-        let triggered = |cgb, left: u32, from, to| {
+    fn wy_write_starts_window_in_the_same_line() {
+        // 1 行目のモード 3 が始まってから `at` M-cycle 後に、WY を 1 にする
+        for (at, shown) in [(5, true), (35, false)] {
             let mut ppu = lcd_on();
-            ppu.cgb_mode = cgb;
-            ppu.write(0xFF4A, from);
+            ppu.write(0xFF4A, 99);
+            ppu.write(0xFF4B, 87);
             ppu.write(0xFF40, 0xB1);
-            advance_one_by_one(&mut ppu, 114 * 2 - left);
-            ppu.write(0xFF4A, to);
-            advance_one_by_one(&mut ppu, left + 60);
-            ppu.window_triggered
-        };
-        for (cgb, next) in [(false, 0), (true, 1)] {
-            assert!(triggered(cgb, next + 2, 99, 1), "今の行の比較に間に合う");
-            assert!(!triggered(cgb, next + 1, 99, 1), "今の行の比較の後");
-            assert!(!triggered(cgb, next + 1, 2, 99), "次の行の比較の前");
-            assert!(triggered(cgb, next, 2, 99), "次の行の比較の後");
-            assert!(triggered(cgb, next + 1, 99, 2));
+            advance_one_by_one(&mut ppu, 114 + 20 + at);
+            ppu.write(0xFF4A, 1);
+            advance_one_by_one(&mut ppu, 60 - at);
+            assert_eq!((ppu.window_triggered, ppu.window_line_counter), (true, shown as u8), "at={at}");
         }
     }
 

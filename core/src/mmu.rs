@@ -500,7 +500,7 @@ impl<C: CartridgeBus> Mmu<C> {
             return true;
         }
         if addr >= 0xFF00 {
-            if self.ppu.write_splits_line(addr, val) || self.ppu.write_controls_window(addr, val) {
+            if self.ppu.write_splits_line(addr, val) {
                 return false;
             }
             let stable = match addr {
