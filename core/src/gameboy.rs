@@ -179,9 +179,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             }
             self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
             if self.mmu.ppu.hblank_trigger {
-                // 高速パスの命令は IE を書かない
-                let ie = self.mmu.ie;
-                self.mmu.on_hblank_trigger(if self.cpu.ime { ie } else { 0 });
+                self.mmu.request_hblank_dma();
             }
         }
         if *pending_apu >= 1024 {
@@ -278,7 +276,6 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 *pending_apu = 0;
             }
 
-            let ie = self.mmu.ie;
             self.cpu.emulate_cycle(&mut self.mmu);
 
             if self.mmu.timer.emulate_cycle() {
@@ -307,7 +304,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                     let quit = self.finish_vsync(pending_apu);
                     self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
                     if self.mmu.ppu.hblank_trigger {
-                        self.mmu.on_hblank_trigger(if self.cpu.ime { ie } else { 0 });
+                        self.mmu.request_hblank_dma();
                     }
                     return Some(StepResult {
                         frame_ready: true,
@@ -317,7 +314,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 }
                 self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
                 if self.mmu.ppu.hblank_trigger {
-                    self.mmu.on_hblank_trigger(if self.cpu.ime { ie } else { 0 });
+                    self.mmu.request_hblank_dma();
                 }
                 if *pending_apu >= 1024 {
                     self.mmu.apu.advance(*pending_apu, &mut self.audio);
@@ -467,9 +464,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     /// HDMA のために、CPU が命令の境界で止まるか。
     #[inline(always)]
     fn hdma_stops_cpu(&self) -> bool {
-        self.mmu.hdma_stall > 0
-            && self.cpu.is_done()
-            && !(self.mmu.hblank_dma_yields && self.cpu.ime && self.mmu.ie & self.mmu.if_ & 0x1F != 0)
+        self.mmu.hdma_stall > 0 && self.cpu.is_done()
     }
 
     /// 1 M-cycle 進める。フレーム完成時に display へ draw し、入力をポーリングする。
@@ -477,7 +472,6 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     pub fn step(&mut self) -> StepResult {
         let mut result = StepResult::default();
 
-        let ie = self.mmu.ie;
         // HBlank DMA は命令の途中でも要求されるが、CPU が止まって転送が始まるのは命令の境界とする
         if self.hdma_stops_cpu() {
             self.mmu.run_requested_hblank_dma();
@@ -530,7 +524,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
 
         if self.mmu.ppu.hblank_trigger {
-            self.mmu.on_hblank_trigger(if self.cpu.ime { ie } else { 0 });
+            self.mmu.request_hblank_dma();
         }
 
         result.double_speed = self.mmu.double_speed();

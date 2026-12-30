@@ -87,9 +87,6 @@ const MIN_DRAWING_CYCLES: u8 = 43;
 /// `m0enable` による推定）。
 const LATE_HBLANK_DOT: u8 = 3;
 
-/// [`Ppu::irqs_visible`] のうち、割り込みではなく、遅らせている HBlank DMA を表すビット。
-const HBLANK_DMA: u8 = 0x80;
-
 /// DMG グリーン 4 色パレット
 const DMG_PALETTE: [u16; 4] = [
     encode_color(rgb555(0xE0, 0xF8, 0xD0)),
@@ -420,8 +417,6 @@ pub struct Ppu {
     first_line: bool,
     /// HBlank 突入フラグ（HBlank DMA のトリガーに使用）
     pub hblank_trigger: bool,
-    /// 遅らせていた HBlank DMA が始まる時刻になったか
-    hblank_dma_due: bool,
     /// DMG パレットキャッシュ (`0xFF47`/`0xFF48`/`0xFF49` 書込時にのみ更新)
     dmg_bgp_cache: [u16; 4],
     dmg_obp0_cache: [u16; 4],
@@ -529,7 +524,6 @@ impl Ppu {
             off_lines: 0,
             first_line: false,
             hblank_trigger: false,
-            hblank_dma_due: false,
             dmg_bgp_cache: dmg0,
             dmg_obp0_cache: obp0,
             dmg_obp1_cache: obp0,
@@ -1666,12 +1660,12 @@ impl Ppu {
 
     /// IF を読むと見える、まだ CPU が受け付けない割り込み。
     pub fn irqs_visible_early(&self) -> u8 {
-        self.irqs_visible & !HBLANK_DMA
+        self.irqs_visible
     }
 
     /// IF の `mask` のビットへの書き込み。まだ CPU が受け付けていない割り込みは、書いた値に置き換わる。
     pub fn on_if_write(&mut self, mask: u8) {
-        self.irqs_visible &= !mask | HBLANK_DMA;
+        self.irqs_visible &= !mask;
         if mask & STAT_IRQ != 0 && self.hblank_irq_delay {
             self.stat_line = true;
         }
@@ -1694,10 +1688,6 @@ impl Ppu {
             let irqs = core::mem::take(&mut self.irqs_visible);
             self.vblank_irq |= irqs & VBLANK_IRQ != 0;
             self.stat_irq |= irqs & STAT_IRQ != 0;
-            if irqs & HBLANK_DMA != 0 {
-                self.hblank_trigger = true;
-                self.hblank_dma_due = true;
-            }
         }
     }
 
@@ -1872,25 +1862,6 @@ impl Ppu {
 
     pub fn pixel_buffer(&self) -> &[u16] {
         &self.buffer[LINE_PAD..LINE_PAD + LCD_WIDTH * LCD_HEIGHT]
-    }
-
-    /// HBlank DMA の始まりが、STAT がモード 0 を示すより 1 M-cycle 遅れるか（gambatte の `hdma_start` による推定）。
-    /// 倍速では再現しない。
-    pub fn delays_hblank_dma(&self) -> bool {
-        !self.double_speed && self.hblank_dot >= 2
-    }
-
-    /// 1 M-cycle 後に、もう一度 [`Self::hblank_trigger`] を立てる。
-    pub fn schedule_hblank_dma(&mut self) {
-        self.irqs_visible |= HBLANK_DMA;
-    }
-
-    pub fn hblank_dma_is_scheduled(&self) -> bool {
-        self.irqs_visible & HBLANK_DMA != 0
-    }
-
-    pub fn take_hblank_dma_due(&mut self) -> bool {
-        core::mem::take(&mut self.hblank_dma_due)
     }
 
     /// STAT のモードが 0 か（LCD OFF 中も 0）。

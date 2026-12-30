@@ -127,9 +127,9 @@ static IO_WRITE_STABLE: [u32; 8] = io_set(&[
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Halt {
     No,
-    /// HBlank 中で、HBlank DMA の始まる時刻を過ぎてから HALT に入った
+    /// HBlank 中に HALT に入った
     InHblank,
-    /// それ以外の時刻に HALT に入った
+    /// HBlank の外で HALT に入った
     OutsideHblank,
 }
 
@@ -161,8 +161,6 @@ pub struct Mmu<C: CartridgeBus> {
     pub hdma_stall: u32,
     /// HBlank DMA の 1 ブロックが要求されていて、CPU が止まるのを待っているか
     hblank_dma_requested: bool,
-    /// 要求と同時に CPU が割り込みを受け付けられたので、HBlank DMA の転送をその後に回すか
-    pub hblank_dma_yields: bool,
     /// CPU の HALT 状態
     halt: Halt,
     pub joypad: Joypad,
@@ -198,7 +196,6 @@ impl<C: CartridgeBus> Mmu<C> {
             hdma_hblank_mode: false,
             hdma_stall: 0,
             hblank_dma_requested: false,
-            hblank_dma_yields: false,
             halt: Halt::No,
             if_: 0,
             ie: 0,
@@ -229,7 +226,6 @@ impl<C: CartridgeBus> Mmu<C> {
             core::ptr::addr_of_mut!((*dst).hdma_hblank_mode).write(false);
             core::ptr::addr_of_mut!((*dst).hdma_stall).write(0);
             core::ptr::addr_of_mut!((*dst).hblank_dma_requested).write(false);
-            core::ptr::addr_of_mut!((*dst).hblank_dma_yields).write(false);
             core::ptr::addr_of_mut!((*dst).halt).write(Halt::No);
             core::ptr::addr_of_mut!((*dst).if_).write(0);
             core::ptr::addr_of_mut!((*dst).ie).write(0);
@@ -279,8 +275,7 @@ impl<C: CartridgeBus> Mmu<C> {
     }
 
     fn on_halt(&mut self) {
-        let hblank_dma_started = self.ppu.in_hblank() && !self.ppu.hblank_dma_is_scheduled();
-        self.halt = if hblank_dma_started { Halt::InHblank } else { Halt::OutsideHblank };
+        self.halt = if self.ppu.in_hblank() { Halt::InHblank } else { Halt::OutsideHblank };
     }
 
     /// HALT 中に HBlank に入り、まだ HBlank にいれば、止めていた HBlank DMA を 1 ブロック送る。
@@ -378,24 +373,8 @@ impl<C: CartridgeBus> Mmu<C> {
         self.hdma_stall += blocks * if self.double_speed() { 16 } else { 8 } + 2;
     }
 
-    /// [`Ppu::hblank_trigger`] が立ったときに呼ぶ。HBlank DMA が進行中なら、始まる時刻に 1 ブロックの転送を要求する。
-    /// `ie` は、この M-cycle に CPU が書く前の IE（IME=0 なら 0）。その割り込みをもう受け付けられるなら、転送より先になる
-    /// （gambatte の `irq_precedence` にある `hdma_vs_m0` と `late_hdma_vs` による推定）。
-    pub fn on_hblank_trigger(&mut self, ie: u8) {
-        if !self.ppu.take_hblank_dma_due() {
-            if !self.has_pending_hblank_dma() || self.halt != Halt::No {
-                return;
-            }
-            if self.ppu.delays_hblank_dma() {
-                return self.ppu.schedule_hblank_dma();
-            }
-        }
-        self.start_hblank_dma_block();
-        self.hblank_dma_yields = self.hblank_dma_requested && ie & self.if_ & 0x1F != 0;
-    }
-
-    /// HBlank DMA が進行中なら、1 ブロックの転送を要求する。
-    fn request_hblank_dma(&mut self) {
+    /// HBlank DMA が進行中なら、1 ブロックの転送を要求する。HBlank に入ったとき ([`Ppu::hblank_trigger`]) にも呼ぶ。
+    pub fn request_hblank_dma(&mut self) {
         if self.has_pending_hblank_dma() {
             self.start_hblank_dma_block();
         }
@@ -416,7 +395,6 @@ impl<C: CartridgeBus> Mmu<C> {
         if !core::mem::take(&mut self.hblank_dma_requested) {
             return;
         }
-        self.hblank_dma_yields = false;
         self.copy_hdma_block(self.hdma_src, self.hdma_dst);
         self.hdma_src = self.hdma_src.wrapping_add(16);
         self.hdma_dst = (self.hdma_dst.wrapping_add(16)) & 0x1FF0;
@@ -965,35 +943,6 @@ mod tests {
         mmu.on_halt();
         mmu.on_unhalt();
         assert_eq!(transferred_blocks(&mmu), 1);
-    }
-
-    /// HBlank DMA の始まる時刻は SCX の端数で変わる。同じ M-cycle に割り込みも受け付けられるなら、割り込みが先になる。
-    #[test]
-    fn hblank_dma_start_depends_on_scx_and_yields_to_simultaneous_irq() {
-        for (scx, delay) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 0)] {
-            for (ie, yields) in [(0, false), (0x04, true)] {
-                let mut mmu = cgb_with_hdma_setup();
-                mmu.write(0xFF43, scx);
-                mmu.write(0xFF40, 0x80);
-                (0..114).for_each(|_| _ = mmu.ppu.emulate_cycle());
-                mmu.write(0xFF55, 0x84);
-                mmu.if_ = 0x04;
-                let mut since_hblank = 0;
-                while mmu.hdma_stall == 0 {
-                    since_hblank += mmu.ppu.in_hblank() as u32;
-                    mmu.ppu.hblank_trigger = false;
-                    mmu.ppu.emulate_cycle();
-                    // IF への書き込みは、転送の始まりを取り消さない
-                    mmu.ppu.on_if_write(0xFF);
-                    if mmu.ppu.hblank_trigger {
-                        mmu.on_hblank_trigger(ie);
-                    }
-                }
-                assert_eq!((since_hblank, mmu.hblank_dma_yields), (delay, yields), "scx={scx}");
-                mmu.run_requested_hblank_dma();
-                assert_eq!((transferred_blocks(&mmu), mmu.hblank_dma_yields), (1, false));
-            }
-        }
     }
 
     #[test]
