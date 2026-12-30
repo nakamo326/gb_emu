@@ -97,7 +97,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `cgbpal_m3` | – | 35 / 44 |
 | `display_startstate` | 4 / 4 | 10 / 10 |
 | `div` | 2 / 2 | 6 / 6 |
-| `dma` | – | 141 / 229 |
+| `dma` | – | 142 / 229 |
 | `dmgpalette_during_m3` | 14 / 17 | – |
 | `enable_display` | 52 / 68 | 88 / 116 |
 | `halt` | 67 / 75 | 73 / 83 |
@@ -134,9 +134,9 @@ Pixels that differ from the reference image, out of 23,040.
 | `sound` | 127 / 139 | 143 / 161 |
 | `speedchange` | 2 / 2 | 183 / 242 |
 | `sprites` | 73 / 96 | 293 / 380 |
-| `tima` | 63 / 113 | 65 / 119 |
+| `tima` | 64 / 113 | 66 / 119 |
 | `undef_ops` | 10 / 10 | 10 / 10 |
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 184 / 203 | 235 / 273 |
-| **Total** | **1355 / 1873** | **2237 / 3349** |
+| **Total** | **1356 / 1873** | **2239 / 3349** |
