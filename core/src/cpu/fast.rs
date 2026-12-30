@@ -77,10 +77,10 @@ fn pop_slow<B: MemoryBus>(bus: &B, sp0: u16, within_budget: bool) -> Option<u16>
 }
 
 /// `0xFF00 + lo` へのアクセスが APU レジスタを読み書きしうるか。
-/// OAM DMA (0x46) と HDMA5 (0x55) は、転送元に I/O 域を指定されると APU を読むため含める。
+/// HDMA5 (0x55) は、転送元に I/O 域を指定されると APU を読むため含める。
 #[inline(always)]
 fn may_touch_apu(lo: u8) -> bool {
-    matches!(lo, 0x10..=0x3F | 0x46 | 0x55)
+    matches!(lo, 0x10..=0x3F | 0x55)
 }
 
 /// ポーリングワープ用の高速除算。
@@ -983,6 +983,22 @@ impl Cpu {
         };
         self.regs.pc = vector.wrapping_add(1);
         true
+    }
+
+    /// HRAM の `DEC r / JR NZ` で OAM DMA の完了を待つループを、分岐が成立する間だけ回すのにかかる M-cycle 数。
+    /// そのループの先頭にいなければ 0。
+    #[cold]
+    #[inline(never)]
+    pub fn hram_delay_loop_cycles<B: MemoryBus>(&self, bus: &B) -> u32 {
+        let pc = self.regs.pc;
+        let is_dec_r = self.opcode & 0xC7 == 0x05 && self.opcode != 0x35;
+        if !is_dec_r || !(0xFF80..0xFFFE).contains(&pc) {
+            return 0;
+        }
+        if (bus.read_hram(pc as u8), bus.read_hram(pc as u8 + 1)) != (0x20, 0xFD) {
+            return 0;
+        }
+        self.regs.r8(self.opcode >> 3).wrapping_sub(1) as u32 * 4
     }
 
     /// これから厳密実行する 1 命令が APU レジスタ域 (`0xFF10..=0xFF3F`) へアクセスしうるか判定する。

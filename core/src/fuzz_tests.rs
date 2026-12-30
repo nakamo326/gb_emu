@@ -385,9 +385,13 @@ fn build_window_rom(rng: &mut Rng) -> Vec<u8> {
     let ldh = |reg: u8, val: u8| [0x3E, val, 0xE0, reg];
     let lcdc = |rng: &mut Rng| 0x81 | rng.byte() & 0x7E | rng.pick(&[0u8, 0x20, 0x20]);
     let wx = |rng: &mut Rng| if rng.below(3) == 0 { rng.byte() } else { rng.below(24) as u8 };
-    let mut code = vec![0x31, 0xF0, 0xDF];
+    let mut code = vec![0xF3, 0x31, 0xF0, 0xDF];
+    // OAM DMA は、プログラムのある ROM のバスを使うので、割り込みを禁止して HRAM で待つ
+    for (i, val) in [0xE0, 0x46, 0x3E, 0x28, 0x3D, 0x20, 0xFD, 0xC9].into_iter().enumerate() {
+        code.extend(ldh(0xE0 + i as u8, val));
+    }
+    code.extend([0x3E, 0x38 | rng.byte() & 7, 0xCD, 0xE0, 0xFF]);
     for (reg, val) in [
-        (0x46, 0x38 | rng.byte() & 7),
         (0x47, 0xE4),
         (0x45, rng.byte() % 154),
         (0x41, rng.byte() & 0x78),
@@ -432,6 +436,99 @@ fn run_frame_matches_step_with_window_changes() {
         compare_frames(&build_window_rom(&mut rng), seed)
     });
     assert_eq!(compared as u64, count * FRAMES as u64);
+}
+
+/// OAM DMA の転送中に、HRAM のプログラムから読み書き・HALT・転送のやり直し・バンクの切り替えをするプログラム。
+/// 乱数の命令列は ROM で動くため、ROM や WRAM からの転送が始まると、競合で命令が化けて長く続かない。
+fn build_oam_dma_rom(rng: &mut Rng) -> Vec<u8> {
+    const ROUTINES: usize = 0x1000;
+    const ROUTINE_LEN: usize = 0x58;
+    const COUNT: usize = 48;
+    /// A の値を残す HRAM の番地
+    const RESULTS: u32 = 0x88;
+    /// ルーチンを置く HRAM の番地
+    const HRAM: u8 = 0xA0;
+
+    let mut rom: Vec<u8> = (0..ROM_BANKS * 0x4000).map(|_| rng.byte()).collect();
+    for v in (0x40..=0x60).step_by(8) {
+        rom[v] = 0xD9;
+    }
+    rom[0x100..0x103].copy_from_slice(&[0xC3, 0x50, 0x01]);
+    rom[0x143] = rng.pick(&[0x00u8, 0x80, 0x80]);
+    let ldh = |reg: u8, val: u8| [0x3E, val, 0xE0, reg];
+    let page = |rng: &mut Rng| {
+        rng.pick(&[0x00u8, 0x20, 0x40, 0x7F, 0x80, 0x9F, 0xA0, 0xBF, 0xC0, 0xD0, 0xDF, 0xE0, 0xF0, 0xFE, 0xFF])
+    };
+
+    let mut code = vec![0x31, 0xF0, 0xDF];
+    for (reg, val) in [
+        (0x07, 0x04 | rng.byte()),
+        (0x45, rng.byte() % 154),
+        (0x41, rng.byte() & 0x78),
+        (0x40, rng.byte() | 0x83),
+        (0xFF, rng.pick(&[1u8, 3, 7])),
+        (0x26, 0x80),
+        (0x25, 0xFF),
+        (0x24, 0x77),
+    ] {
+        code.extend(ldh(reg, val));
+    }
+    let start = 0x150 + code.len() as u16;
+    for i in 0..COUNT {
+        let mut routine = vec![];
+        routine.extend(ldh(0x46, page(rng)));
+        while routine.len() < ROUTINE_LEN - 24 {
+            let [lo, hi] = [rng.byte(), page(rng).wrapping_add(rng.below(2) as u8)];
+            // 0xFF00 以降への書き込みは、LCD やルーチン自体を壊すので避ける
+            let write_hi = hi.min(0xFE);
+            match rng.below(12) {
+                0..=2 => routine.extend([0xFA, lo, hi, 0xE0, (RESULTS + rng.below(16)) as u8]),
+                3..=4 => routine.extend([0xEA, lo, write_hi]),
+                // LD SP,nn / POP DE か PUSH DE / LD SP,0xDFF0
+                5 => routine.extend([0x31, lo, hi, 0xD1, 0x31, 0xF0, 0xDF]),
+                6 => routine.extend([0x31, lo, write_hi, 0xD5, 0x31, 0xF0, 0xDF]),
+                7 => routine.extend([0xF3, 0xAF, 0xE0, 0x0F, 0x76, 0x00]),
+                8 => routine.extend(ldh(0x46, page(rng))),
+                9 => routine.extend(ldh(rng.pick(&[0x4Fu8, 0x70, 0x12]), rng.byte())),
+                10 => routine.extend(std::iter::repeat_n(0, rng.below(8) as usize)),
+                _ => {
+                    // B か D で待つ
+                    let r = rng.pick(&[0u8, 2]);
+                    routine.extend([0x06 | r << 3, 1 + rng.below(30) as u8, 0x05 | r << 3, 0x20, 0xFD]);
+                }
+            }
+        }
+        // 途中で何をしていても転送が終わるだけ待つ
+        routine.extend([0x3E, 0x2C, 0x3D, 0x20, 0xFD, 0xC9]);
+        assert!(routine.len() <= ROUTINE_LEN);
+        let at = ROUTINES + i * ROUTINE_LEN;
+        rom[at..at + routine.len()].copy_from_slice(&routine);
+
+        // ルーチンを HRAM に写して呼ぶ
+        let [lo, hi] = (at as u16).to_le_bytes();
+        code.extend([0x21, lo, hi, 0x0E, HRAM, 0x06, routine.len() as u8]);
+        code.extend([0x2A, 0xE2, 0x0C, 0x05, 0x20, 0xFA]);
+        code.extend([rng.pick(&[0xF3u8, 0xF3, 0xFB]), 0xCD, HRAM, 0xFF, 0xF3]);
+        if rng.below(16) == 0 {
+            code.extend([0x3E, 0x01, 0xE0, 0x4D, 0x10, 0x00]);
+        }
+    }
+    code.push(0xC3);
+    code.extend(start.to_le_bytes());
+    assert!(0x150 + code.len() <= ROUTINES);
+    rom[0x150..0x150 + code.len()].copy_from_slice(&code);
+    rom
+}
+
+#[test]
+fn run_frame_matches_step_during_oam_dma() {
+    let (base, count) = (env_or("FUZZ_BASE", 1), env_or("FUZZ_SEEDS", default_seeds() / 5));
+    let seeds: Vec<u64> = (base..base + count).collect();
+    let compared = sum_over_seeds(&seeds, |seed| {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        compare_frames(&build_oam_dma_rom(&mut rng), seed)
+    });
+    assert!(compared as u64 >= count * FRAMES as u64 / 2, "only {compared} frames compared");
 }
 
 #[test]

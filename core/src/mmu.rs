@@ -266,12 +266,14 @@ impl<C: CartridgeBus> Mmu<C> {
 
     fn on_halt(&mut self) {
         self.halt = if self.ppu.in_hblank() { Halt::InHblank } else { Halt::OutsideHblank };
+        self.oam_dma.on_halt();
     }
 
     /// HALT 中に HBlank に入り、まだ HBlank にいれば、止めていた HBlank DMA を 1 ブロック送る。
     fn on_unhalt(&mut self) {
         let entered_hblank = self.halt == Halt::OutsideHblank && self.ppu.in_hblank();
         self.halt = Halt::No;
+        self.oam_dma.on_unhalt();
         if entered_hblank {
             self.step_hblank_dma();
         }
@@ -295,27 +297,118 @@ impl<C: CartridgeBus> Mmu<C> {
         self.cart.cancel_prefetch();
     }
 
-    /// OAM DMA を `n` M-cycle 進める。
+    /// OAM DMA を `n` M-cycle 進める。CPU が同じ M-cycle に行うアクセスより後に呼ぶ。
     #[inline(always)]
     pub fn advance_oam_dma(&mut self, n: u32) {
-        if self.oam_dma.advance(n) {
-            self.copy_oam_dma();
+        if self.oam_dma.is_busy() {
+            self.run_oam_dma(n);
         }
     }
 
     #[inline(never)]
-    fn copy_oam_dma(&mut self) {
-        // DMA からは 0xE000 以上がすべて WRAM のエコーに見え、OAM や I/O は読めない
-        let src = (self.oam_dma.page() as u16) << 8;
-        let src = if src >= 0xE000 { src - 0x2000 } else { src };
-        if src >= 0xC000 {
-            self.ppu.oam_dma_copy_from(self.wram.oam_dma_slice(src));
+    fn run_oam_dma(&mut self, mut cycles: u32) {
+        while cycles > 0 {
+            let source = self.oam_dma.source();
+            let (n, mut positions) = self.oam_dma.advance(cycles);
+            cycles -= n;
+            // 競合は 1 M-cycle ずつ進めているときにだけ起こる
+            if let Some(val) = self.oam_dma.take_replaced() {
+                self.ppu.oam_dma_write(positions.start, &[val]);
+                positions.start += 1;
+            }
+            if positions.is_empty() {
+                continue;
+            }
+            if let 0xC000..=0xDFFF = source {
+                let bytes = self.wram.oam_dma_slice(source & 0xFF00);
+                let range = positions.start as usize..positions.end as usize;
+                self.ppu.oam_dma_write(positions.start, &bytes[range]);
+            } else {
+                for position in positions {
+                    let val = self.read_oam_dma_source(source & 0xFF00 | position as u16);
+                    self.ppu.oam_dma_write(position, &[val]);
+                }
+            }
+        }
+    }
+
+    /// OAM DMA が `addr` から読む値。
+    fn read_oam_dma_source(&self, addr: u16) -> u8 {
+        match addr {
+            0x8000..=0x9FFF => self.ppu.oam_dma_read_vram(addr),
+            // OAM や I/O は見えず、DMG では WRAM のエコーが続く。CGB では WRAM につながらない
+            0xE000.. if self.cgb_mode => 0xFF,
+            0xE000.. => self.wram.read(addr),
+            _ => self.read_without_conflict(addr),
+        }
+    }
+
+    /// `addr` への CPU のアクセスが、転送中の OAM DMA と同じバスを使うか。
+    ///
+    /// DMG のバスは VRAM とそれ以外の 2 つ、CGB ではさらに WRAM が分かれている。OAM と 0xFF00 以降は CPU の内部にある。
+    /// CGB で 0xE000 以上を転送元にしたときは、カートリッジのバスを使う（gambatte の `oamdma` から推定）。
+    fn conflicts_with_oam_dma(&self, addr: u16) -> bool {
+        #[derive(PartialEq)]
+        enum Bus {
+            Cartridge,
+            Vram,
+            Wram,
+        }
+        let bus = |addr, wram_end| match addr {
+            0x8000..=0x9FFF => Bus::Vram,
+            0xC000.. if self.cgb_mode && addr < wram_end => Bus::Wram,
+            _ => Bus::Cartridge,
+        };
+        addr < 0xFE00 && bus(addr, 0xFE00) == bus(self.oam_dma.source(), 0xE000)
+    }
+
+    /// CGB でカートリッジのバスから転送している間は、CPU から見える WRAM の番地の bit 12 が転送元のものになる
+    /// （gambatte の `oamdma` から推定）。
+    fn wram_addr_during_oam_dma(&self, addr: u16) -> u16 {
+        let source = self.oam_dma.source();
+        let from_cartridge = !(0x8000..0xA000).contains(&source) && !(0xC000..0xE000).contains(&source);
+        if self.cgb_mode && from_cartridge && (0xC000..0xFE00).contains(&addr) {
+            0xC000 | source & 0x1000 | addr & 0x0FFF
         } else {
-            let bytes: [u8; 0xA0] = core::array::from_fn(|i| match src {
-                0x8000..=0x9FFF => self.ppu.oam_dma_read_vram(src + i as u16),
-                _ => self.read_without_conflict(src + i as u16),
-            });
-            self.ppu.oam_dma_copy_from(&bytes);
+            addr
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_during_oam_dma(&self, addr: u16) -> u8 {
+        if !self.conflicts_with_oam_dma(addr) {
+            return self.read_without_conflict(self.wram_addr_during_oam_dma(addr));
+        }
+        let source = self.oam_dma.source();
+        if self.cgb_mode && (0x8000..0xA000).contains(&source) {
+            // 書かれる値は gambatte の `oamdma` から推定
+            self.oam_dma.replace_byte(0);
+        }
+        self.read_oam_dma_source(source)
+    }
+
+    /// 競合した書き込みは本来の番地に届かず、代わりに OAM へ書かれる値が変わる（gambatte の `oamdma` から推定）。
+    #[cold]
+    #[inline(never)]
+    fn write_during_oam_dma(&mut self, addr: u16, val: u8) {
+        let source = self.oam_dma.source();
+        if !self.conflicts_with_oam_dma(addr) {
+            if (0xFF00..0xFF80).contains(&addr) {
+                // この M-cycle のバイトは、書き込みでバンクや転送元が変わる前に読み終えている
+                self.oam_dma.replace_byte(self.read_oam_dma_source(source));
+            }
+            self.write_without_conflict(self.wram_addr_during_oam_dma(addr), val);
+            return;
+        }
+        match source {
+            0x8000..=0x9FFF if self.cgb_mode => self.oam_dma.replace_byte(0),
+            0xC000..=0xDFFF if self.cgb_mode => {}
+            // CPU と WRAM の両方がデータバスを駆動する
+            0xC000.. if !self.cgb_mode => {
+                self.oam_dma.replace_byte(val & self.read_oam_dma_source(source));
+            }
+            _ => self.oam_dma.replace_byte(val),
         }
     }
 
@@ -449,6 +542,9 @@ impl<C: CartridgeBus> Mmu<C> {
     /// CPU から見た読み出し。
     #[inline(always)]
     pub fn read(&self, addr: u16) -> u8 {
+        if self.oam_dma.is_transferring() {
+            return self.read_during_oam_dma(addr);
+        }
         self.read_without_conflict(addr)
     }
 
@@ -474,7 +570,7 @@ impl<C: CartridgeBus> Mmu<C> {
     fn read_slow(&self, addr: u16) -> u8 {
         match addr {
             0xA000..=0xBFFF => self.cart.read(addr),
-            0xFE00..=0xFE9F if self.oam_dma.blocks_oam() => 0xFF,
+            0xFE00..=0xFE9F if self.oam_dma.is_transferring() => 0xFF,
             0x8000..=0x9FFF | 0xFE00..=0xFE9F => self.ppu.read(addr),
             0xFF00 => self.joypad.read(),
             0xFF01 | 0xFF02 => self.serial.read(addr, self.cgb_mode),
@@ -540,6 +636,10 @@ impl<C: CartridgeBus> Mmu<C> {
     /// CPU からの書き込み。
     #[inline(always)]
     pub fn write(&mut self, addr: u16, val: u8) {
+        if self.oam_dma.is_transferring() {
+            self.write_during_oam_dma(addr, val);
+            return;
+        }
         self.write_without_conflict(addr, val);
     }
 
@@ -566,7 +666,7 @@ impl<C: CartridgeBus> Mmu<C> {
                 self.test.on_cart_write(addr, val);
             }
             0x8000..=0x9FFF => self.ppu.write(addr, val),
-            0xFE00..=0xFE9F if self.oam_dma.blocks_oam() => {}
+            0xFE00..=0xFE9F if self.oam_dma.is_transferring() => {}
             0xFE00..=0xFE9F => self.ppu.write(addr, val),
             0xFF00 => self.joypad.write(val),
             0xFF01 => self.serial.write_data(val),
@@ -905,5 +1005,103 @@ mod tests {
             assert_eq!(mmu.read(reg), 0xFF, "{reg:#06x}");
         }
         assert_eq!(mmu.read(0xD000), 0x12, "SVBK で WRAM バンクが切り替わらないこと");
+    }
+
+    /// 転送元が `page` の OAM DMA を、`position` 番目のバイトを転送する M-cycle まで進める。
+    fn transferring(cgb: bool, page: u8, position: u32) -> Mmu<NullCartridge> {
+        let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
+        mmu.set_cgb_mode(cgb);
+        for addr in 0x8000..0xA000u16 {
+            mmu.write(addr, 0x65);
+        }
+        for addr in 0xC000..0xE000u16 {
+            mmu.write(addr, if addr < 0xD000 { 0x76 } else { 0x87 });
+        }
+        mmu.write(0xFF46, page);
+        mmu.advance_oam_dma(2 + position);
+        mmu
+    }
+
+    fn oam(mmu: &Mmu<NullCartridge>, position: usize) -> u8 {
+        mmu.ppu.memory_snapshot().1[position]
+    }
+
+    #[test]
+    fn oam_dma_transfers_one_byte_per_cycle() {
+        let mut mmu = transferring(false, 0xC0, 10);
+        assert_eq!((oam(&mmu, 9), oam(&mmu, 10)), (0x76, 0x00));
+        // HRAM からは転送元を変えられ、続きのバイトから反映される
+        mmu.write(0xFF46, 0xD0);
+        mmu.advance_oam_dma(2);
+        assert_eq!((oam(&mmu, 10), oam(&mmu, 11), oam(&mmu, 12)), (0x76, 0x87, 0x00));
+        mmu.advance_oam_dma(160);
+        assert_eq!((oam(&mmu, 0), oam(&mmu, 159)), (0x87, 0x87));
+        assert_eq!(mmu.read(0xFE00), 0x87);
+    }
+
+    /// (CGB か, 転送元, CPU の番地, CPU が読む値, そのとき OAM に書かれる値)。NullCartridge は 0xFF を返す。
+    #[test]
+    fn cpu_reads_the_transferred_byte_on_the_same_bus() {
+        for (cgb, page, addr, read, transferred) in [
+            (false, 0xC0, 0x1000, 0x76, 0x76),
+            (false, 0xC0, 0xA000, 0x76, 0x76),
+            (false, 0xC0, 0xFDFF, 0x76, 0x76),
+            (false, 0xC0, 0x8000, 0x65, 0x76),
+            (false, 0xF0, 0xC000, 0x87, 0x87),
+            (false, 0x80, 0x9000, 0x65, 0x65),
+            (false, 0x80, 0xC000, 0x76, 0x65),
+            (true, 0xC0, 0x1000, 0xFF, 0x76),
+            (true, 0xC0, 0xD000, 0x76, 0x76),
+            (true, 0xC0, 0xF000, 0x76, 0x76),
+            (true, 0x80, 0x9000, 0x65, 0x00),
+            (true, 0x80, 0xD000, 0x87, 0x65),
+            (true, 0xE0, 0x1000, 0xFF, 0xFF),
+            // WRAM の番地の bit 12 は転送元のものになる
+            (true, 0x00, 0xD000, 0x76, 0xFF),
+            (true, 0x10, 0xC000, 0x87, 0xFF),
+            (true, 0xF0, 0xC000, 0x87, 0xFF),
+            // OAM は塞がれ、HRAM と I/O は競合しない
+            (true, 0xC0, 0xFE00, 0xFF, 0x76),
+            (true, 0xC0, 0xFF46, 0xC0, 0x76),
+        ] {
+            let mut mmu = transferring(cgb, page, 10);
+            let ctx = format!("cgb={cgb} page={page:#04x} addr={addr:#06x}");
+            assert_eq!(mmu.read(addr), read, "{ctx}");
+            mmu.advance_oam_dma(1);
+            assert_eq!(oam(&mmu, 10), transferred, "{ctx}");
+            mmu.advance_oam_dma(200);
+            assert_eq!(mmu.read(0xD123), 0x87, "{ctx}: 転送後は元に戻る");
+        }
+    }
+
+    /// (CGB か, 転送元, CPU の番地, OAM に書かれる値, その番地に残る値)。書く値は 0xF0。
+    #[test]
+    fn conflicting_writes_change_the_transferred_byte_instead_of_memory() {
+        for (cgb, page, addr, transferred, kept) in [
+            (false, 0x00, 0xC000, 0xF0, 0x76),
+            (false, 0xC0, 0xC000, 0x70, 0x76),
+            (false, 0x80, 0x8000, 0xF0, 0x65),
+            (false, 0x80, 0xC000, 0x65, 0xF0),
+            (true, 0x00, 0xA000, 0xF0, 0xFF),
+            (true, 0x00, 0xC000, 0xFF, 0xF0),
+            (true, 0xC0, 0xC000, 0x76, 0x76),
+            (true, 0x80, 0x8000, 0x00, 0x65),
+        ] {
+            let mut mmu = transferring(cgb, page, 10);
+            mmu.write(addr, 0xF0);
+            mmu.advance_oam_dma(1);
+            let ctx = format!("cgb={cgb} page={page:#04x} addr={addr:#06x}");
+            assert_eq!(oam(&mmu, 10), transferred, "{ctx}");
+            mmu.advance_oam_dma(200);
+            assert_eq!(mmu.read(addr), kept, "{ctx}");
+        }
+    }
+
+    #[test]
+    fn bank_switch_takes_effect_from_the_next_transferred_byte() {
+        let mut mmu = transferring(true, 0xD0, 10);
+        mmu.write(0xFF70, 2);
+        mmu.advance_oam_dma(2);
+        assert_eq!((oam(&mmu, 10), oam(&mmu, 11)), (0x87, 0x00));
     }
 }

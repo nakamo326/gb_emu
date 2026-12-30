@@ -8,7 +8,6 @@
 //! |---|---|
 //! | モード 3 の長さは M-cycle 単位で、行の途中で SCX やスプライトを変えても変わらない | mooneye `hblank_ly_scx_timing` |
 //! | 行の途中のレジスタ変更は M-cycle (4 画素) 単位で反映し、タイル取得の途中の状態は再現しない | mealybug-tearoom-tests、cgb-acid-hell |
-//! | OAM DMA は内容を一度にコピーし、転送中も OAM 以外を正しく読める | gambatte `oamdma`、strikethrough |
 //! | CGB パレット RAM をモード 3 中も読み書きできる | gambatte `cgbpal_m3` |
 //!
 //! 未定義命令が NOP になること（gambatte `undef_ops`）は `cpu.rs`、
@@ -25,6 +24,9 @@
 //! | TAC の下位 2bit が 0 でないとき、倍速の切り替えで TIMA が 1 M-cycle 進まない | gambatte `speedchange` の `tima01`–`tima03` |
 //! | HALT と HBlank が同時に始まったとき、その回の HBlank DMA を送らない | gambatte `dma` の `hdma_late_m0halt` |
 //! | DMG の OAM 破壊バグがない | blargg `oam_bug` |
+//! | OAM DMA の転送中も PPU は OAM を読め、スプライトが消えない | gambatte `oamdma` の `late_sp` / `late_halt_stat`、strikethrough |
+//! | HDMA と OAM DMA が重なっても競合しない | gambatte `dma` の `hdma_transition_oamdma`、`oamdma` の `hdmasrc0000` |
+//! | 0xFEA0–0xFEFF は常に 0xFF が読める。実機では DMG なら 0x00、CGB では機種ごとに違う | gambatte `oamdma` の `busypushFEA1` / `busypushFF01` |
 //! | CGB での DMG 互換モード、SGB がない | mooneye の `-C` / `-S` 系 |
 //!
 //! [game-boy-test-roms v7.0]: https://github.com/c-sp/game-boy-test-roms/releases/tag/v7.0
@@ -43,20 +45,6 @@ fn advance(mmu: &mut Mmu<NullCartridge>, m_cycles: usize) {
     for _ in 0..m_cycles {
         mmu.ppu.emulate_cycle();
     }
-}
-
-/// 実機では、転送元と同じバスを CPU が読むと転送中のバイトが見え、転送元を途中で書き換えると
-/// 残りの転送に反映される。
-#[test]
-fn oam_dma_does_not_conflict_with_the_cpu() {
-    let mut m = mmu();
-    m.write(0xC09F, 0x5A);
-    m.write(0xFF46, 0xC0);
-    m.advance_oam_dma(10);
-    assert_eq!((m.read(0xFE9F), m.read(0xC09F)), (0xFF, 0x5A));
-    m.write(0xC09F, 0xA5);
-    m.advance_oam_dma(152);
-    assert_eq!(m.read(0xFE9F), 0x5A);
 }
 
 /// 実機では、モード 3 の間は書き込みが無視され、読み出しは 0xFF になる。
