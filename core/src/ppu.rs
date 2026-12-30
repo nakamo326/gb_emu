@@ -315,16 +315,6 @@ struct SpriteData {
     flags: u8,
 }
 
-/// CGB の STAT と LYC への書き込みのうち、まだ効いていないもの。
-#[derive(Clone, Copy)]
-enum LateWrite {
-    /// 行の境目か HBlank の始まりと同じ M-cycle に書かれた STAT。[`Ppu::write_misses_line_event`] と
-    /// [`Ppu::write_misses_hblank`] を参照
-    Stat(u8),
-    /// LYC。書いた M-cycle の終わりに効く。[`Ppu::write_misses_hblank`] なら、さらに 1 M-cycle 遅れる
-    Lyc(u8),
-}
-
 /// 即値オフセットで届くよう、大きな配列は末尾に置く（[`crate::mmu::Mmu`] と同じ理由）。
 #[repr(C)]
 pub struct Ppu {
@@ -407,8 +397,6 @@ pub struct Ppu {
     lyc_compare_delay: bool,
     /// 行末の 1 M-cycle の間、モード 2 の要因が割り込み線を立てているか
     mode2_line: bool,
-    /// 次に [`Self::emulate_cycle`] で進めたときに反映する書き込み
-    late_write: Option<LateWrite>,
     /// LCD を止めてから経過した行数（LCD 動作中は 0）
     off_lines: u8,
     /// LCD ON 直後の行の、モード 3 が終わるまでの間か。OAM 走査は行われず、その間は CPU からモード 0 に見える
@@ -515,7 +503,6 @@ impl Ppu {
             irqs_visible: 0,
             lyc_compare_delay: false,
             mode2_line: false,
-            late_write: None,
             vblank_irq: false,
             stat_irq: false,
             stat_line: false,
@@ -553,7 +540,6 @@ impl Ppu {
             core::ptr::addr_of_mut!((*dst).mode).write(Mode::HBlank);
             core::ptr::addr_of_mut!((*dst).sprite_dots_fine_x).write(u8::MAX);
             core::ptr::addr_of_mut!((*dst).line_wx).write(None);
-            core::ptr::addr_of_mut!((*dst).late_write).write(None);
             core::ptr::addr_of_mut!((*dst).cycle).write(114);
             core::ptr::addr_of_mut!((*dst).sprite_buffer).write(heapless::Vec::new());
             core::ptr::addr_of_mut!((*dst).dmg_bgp_cache).write(dmg0);
@@ -680,14 +666,6 @@ impl Ppu {
                 }
             }
             0xFF40 => self.write_lcdc(val),
-            0xFF41 if self.write_misses_hblank() => self.late_write = Some(LateWrite::Stat(val)),
-            0xFF41 if self.write_misses_line_event() => {
-                self.stat_irq |= self.late_mode2_enable_raises_irq(val);
-                // モード 1 と 2 の割り込みの有効・無効だけは間に合う（gambatte の `m1irq_disable` と `late_enable_ly0` による推定）
-                const IN_TIME: u8 = VBLANK_INT | OAM_SCAN_INT;
-                self.stat = (self.stat & !IN_TIME) | (val & IN_TIME);
-                self.late_write = Some(LateWrite::Stat(val));
-            }
             0xFF41 => {
                 self.stat_irq |= self.stat_write_raises_irq(val);
                 let changed = self.stat ^ val;
@@ -711,7 +689,6 @@ impl Ppu {
                 }
             }
             0xFF44 => {}
-            0xFF45 if self.delays_lyc_write() => self.late_write = Some(LateWrite::Lyc(val)),
             0xFF45 => self.stat_irq |= self.set_lyc(val),
             0xFF47 => {
                 self.bgp = val;
@@ -1394,7 +1371,7 @@ impl Ppu {
             return;
         }
         let remaining = self.hblank_remaining();
-        // 残り 1 M-cycle で有効にしても間に合わない。CGB では [`Self::late_mode2_enable_raises_irq`] が扱う
+        // 残り 1 M-cycle で有効にしても間に合わない。
         let in_time = remaining > 1;
         self.splits_line_end = !self.double_speed && self.stat & OAM_SCAN_INT != 0 && in_time;
         self.cycle = remaining - self.splits_line_end as u8;
@@ -1538,65 +1515,6 @@ impl Ppu {
         !self.stat_line && self.stat_level(enables, self.matches_lyc(self.lyc))
     }
 
-    /// STAT か LYC への書き込みが、同じ M-cycle にある行の境目の判定に間に合わず、割り込みも起こさないか。
-    /// DMG では間に合う（gambatte の `lycEnable`・`m1`・`m2enable` による推定）。
-    fn write_misses_line_event(&self) -> bool {
-        self.cgb_mode && (self.lyc_released() || self.lyc_compare_delay || self.ends_vblank())
-    }
-
-    /// STAT か LYC への書き込みが、次に進めたときに起きる HBlank 割り込みの判定に間に合わないか。
-    /// CGB で、HBlank 割り込みが M-cycle の最初のドットで起きるときだけ間に合わない（gambatte の `m0enable` にある
-    /// `disable` と `lycdisable` の、DMG と CGB の期待値の差による推定）。倍速では再現しない。
-    fn write_misses_hblank(&self) -> bool {
-        self.cgb_mode
-            && !self.double_speed
-            && self.lcdc & PPU_ENABLE != 0
-            && (self.hblank_irq_delay || self.mode == Mode::Drawing && self.cycle == 1 && self.extra_dots() % 4 == 0)
-    }
-
-    /// [`Self::write_misses_line_event`] のときでも、モード 2 の割り込みだけは有効にすれば起きる
-    /// （gambatte の `m2enable/late_enable` による推定）。
-    fn late_mode2_enable_raises_irq(&self, val: u8) -> bool {
-        val & !self.stat & OAM_SCAN_INT != 0
-            && self.mode == Mode::HBlank
-            && self.ly < 143
-            && !self.stat_level(val, self.matches_lyc(self.lyc))
-    }
-
-    /// 行の境目か HBlank の始まりの割り込みを判定し、待たせていた書き込みを反映する。
-    #[cold]
-    fn update_stat_line_with_late_write(&mut self, pulse: u8, late: LateWrite) {
-        self.late_write = None;
-        let was_high = self.stat_line;
-        self.update_stat_line(pulse);
-        match late {
-            LateWrite::Stat(val) => self.stat = (self.stat & LYC_EQ_LY) | (val & 0x78),
-            LateWrite::Lyc(val) => self.lyc = val,
-        }
-        self.stat_line |= was_high;
-        self.update_stat_line(0);
-    }
-
-    /// 割り込みの判定と重ならない M-cycle で、待たせていた LYC への書き込みを反映する。
-    #[cold]
-    fn apply_late_lyc_write(&mut self) {
-        if self.write_misses_hblank() {
-            return;
-        }
-        if let Some(LateWrite::Lyc(val)) = self.late_write {
-            self.late_write = None;
-            if self.set_lyc(val) {
-                self.irqs_visible |= STAT_IRQ;
-            }
-        }
-    }
-
-    /// CGB では、LYC への書き込みが DMG より 1 M-cycle 遅れて効く（gambatte の `lycEnable` で、名前に `ff45` が付く
-    /// ROM の DMG と CGB の期待値の差による推定）。倍速では再現しない。
-    fn delays_lyc_write(&self) -> bool {
-        self.cgb_mode && !self.double_speed && self.lcdc & PPU_ENABLE != 0
-    }
-
     /// LYC を変え、割り込み線が立ち上がったら true を返す。
     fn set_lyc(&mut self, val: u8) -> bool {
         let raises_irq = self.lyc_write_raises_irq(val);
@@ -1615,7 +1533,7 @@ impl Ppu {
 
     /// LYC へ `val` を書く時刻が 1 命令の中でずれても、結果が変わらないか。
     pub fn lyc_write_is_stable(&self, val: u8) -> bool {
-        if self.delays_lyc_write() { self.lyc == val } else { !self.lyc_write_raises_irq(val) }
+        !self.lyc_write_raises_irq(val)
     }
 
     /// CPU が受け付けるようになった割り込みを、IF のビットで取り出す。
@@ -1725,11 +1643,7 @@ impl Ppu {
     pub fn emulate_cycle(&mut self) -> bool {
         self.accept_visible_irqs();
         self.cycle -= 1;
-        let is_vsync = self.cycle == 0 && self.step_mode();
-        if self.late_write.is_some() {
-            self.apply_late_lyc_write();
-        }
-        is_vsync
+        self.cycle == 0 && self.step_mode()
     }
 
     /// モード遷移・描画・割り込み要求の本体。
@@ -1823,10 +1737,7 @@ impl Ppu {
                 self.hblank_trigger = true;
             }
         }
-        match self.late_write {
-            None => self.update_stat_line(pulse),
-            Some(late) => self.update_stat_line_with_late_write(pulse, late),
-        }
+        self.update_stat_line(pulse);
         if self.irqs_visible != 0 && self.double_speed {
             // 倍速では、IF に見える時刻と受け付ける時刻をまだ分けていない
             self.accept_visible_irqs();
@@ -2612,30 +2523,6 @@ mod tests {
         }
     }
 
-    /// 行の境目と同じ M-cycle の STAT と LYC への書き込みは、DMG では境目の割り込みに間に合い、CGB では間に合わない。
-    #[test]
-    fn cgb_writes_at_the_line_boundary_miss_the_lyc_irq() {
-        for cgb in [false, true] {
-            for (addr, before, after) in [(0xFF41, LYC_EQ_LY_INT, 0), (0xFF45, 2, 99)] {
-                for (left, in_time) in [(2, true), (1, !cgb)] {
-                    let mut ppu = lcd_on();
-                    ppu.cgb_mode = cgb;
-                    ppu.write(0xFF45, 2);
-                    ppu.write(0xFF41, LYC_EQ_LY_INT);
-                    ppu.write(addr, before);
-                    advance_one_by_one(&mut ppu, 114 * 2 - left);
-                    ppu.take_irqs(false);
-                    ppu.write(addr, after);
-                    // DMG では、STAT への書き込みそのものが割り込みを起こすことがある
-                    ppu.take_irqs(false);
-                    assert_eq!(count_stat_irqs(&mut ppu, left + 1), !in_time as u32, "cgb={cgb} {addr:X} left={left}");
-                    let written = ppu.read(addr);
-                    assert_eq!(if addr == 0xFF41 { written & 0x78 } else { written }, after, "割り込みの後で反映される");
-                }
-            }
-        }
-    }
-
     /// パレット RAM は、STAT に見えるモード 3 より CPU の 1 M-cycle だけ遅れて閉じ、同じだけ遅れて開く。
     #[test]
     fn palette_ram_is_locked_one_cpu_cycle_after_mode_3() {
@@ -2917,52 +2804,19 @@ mod tests {
         assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 2));
     }
 
-    /// LYC への書き込みは、DMG ではすぐ、CGB では 1 M-cycle 進めたときに効く。
     #[test]
     fn lyc_write_updates_flag_and_irq() {
-        for cgb in [false, true] {
-            let mut ppu = lcd_on();
-            ppu.cgb_mode = cgb;
-            ppu.write(0xFF45, 7);
-            ppu.emulate_cycle();
-            ppu.write(0xFF41, LYC_EQ_LY_INT);
-            ppu.take_irqs(false);
+        let mut ppu = lcd_on();
+        ppu.write(0xFF45, 7);
+        ppu.write(0xFF41, LYC_EQ_LY_INT);
+        ppu.take_irqs(false);
 
-            ppu.write(0xFF45, 0);
-            assert_eq!(ppu.read(0xFF41) & LYC_EQ_LY != 0, !cgb);
-            assert_eq!(ppu.take_irqs(false), if cgb { 0 } else { STAT_IRQ });
-            ppu.emulate_cycle();
-            assert_ne!(ppu.read(0xFF41) & LYC_EQ_LY, 0);
-            assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (if cgb { STAT_IRQ } else { 0 }, 0));
-            assert_eq!(count_stat_irqs(&mut ppu, 1), cgb as u32);
-            // 線が立ったままの再書き込みでは割り込まない
-            ppu.write(0xFF45, 0);
-            assert_eq!(count_stat_irqs(&mut ppu, 3), 0);
-        }
-    }
-
-    /// HBlank に入るのと同じ M-cycle に割り込みを無効にすると、DMG では間に合う。CGB では、SCX の端数が 0 か 3 なら間に合わない。
-    #[test]
-    fn stat_write_may_miss_hblank_irq_on_cgb() {
-        for (scx, misses) in [(0, true), (1, false), (2, false), (3, true), (4, true)] {
-            for cgb in [false, true] {
-                for (early, expected) in [(1, false), (0, cgb && misses)] {
-                    let mut ppu = lcd_on();
-                    ppu.cgb_mode = cgb;
-                    ppu.write(0xFF43, scx);
-                    advance_one_by_one(&mut ppu, 114 + 30);
-                    ppu.write(0xFF41, HBLANK_INT);
-                    // 端数 3 の行では、割り込みが HBlank の 1 M-cycle 後に起きる
-                    let at_irq = if scx == 3 { 0 } else { 1 };
-                    while !(ppu.mode == Mode::Drawing && ppu.cycle as u32 == 1 + early) {
-                        ppu.emulate_cycle();
-                    }
-                    advance_one_by_one(&mut ppu, 1 - at_irq);
-                    ppu.write(0xFF41, 0);
-                    assert_eq!(count_stat_irqs(&mut ppu, 4) != 0, expected, "scx={scx} cgb={cgb} early={early}");
-                }
-            }
-        }
+        ppu.write(0xFF45, 0);
+        assert_ne!(ppu.read(0xFF41) & LYC_EQ_LY, 0);
+        assert_eq!(ppu.take_irqs(false), STAT_IRQ);
+        // 線が立ったままの再書き込みでは割り込まない
+        ppu.write(0xFF45, 0);
+        assert_eq!(count_stat_irqs(&mut ppu, 3), 0);
     }
 
     #[test]
