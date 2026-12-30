@@ -2,7 +2,7 @@
 //!
 //! 1 ライン = 1232 サイクル（可視 1006 + HBlank 226）、228 ライン（可視 160 + VBlank 68）。
 //! HBlank 開始時に現在ラインを一括描画するスキャンライン方式。
-//! 未実装: モザイク、HBlank Interval Free、サイクル単位のフェッチタイミング。
+//! 未実装: HBlank Interval Free、サイクル単位のフェッチタイミング。
 
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
@@ -103,6 +103,7 @@ pub struct Ppu {
     win1v: u16,
     winin: u16,
     winout: u16,
+    mosaic: u16,
     bldcnt: u16,
     bldalpha: u16,
     bldy: u16,
@@ -132,7 +133,9 @@ macro_rules! render_view {
             bghofs: $ppu.bghofs,
             bgvofs: $ppu.bgvofs,
             bgpa: $ppu.bgpa,
+            bgpb: $ppu.bgpb,
             bgpc: $ppu.bgpc,
+            bgpd: $ppu.bgpd,
             bgx_int: $ppu.bgx_int,
             bgy_int: $ppu.bgy_int,
             win0h: $ppu.win0h,
@@ -141,6 +144,7 @@ macro_rules! render_view {
             win1_in_v: $ppu.win1_in_v,
             winin: $ppu.winin,
             winout: $ppu.winout,
+            mosaic: $ppu.mosaic,
             bldcnt: $ppu.bldcnt,
             bldalpha: $ppu.bldalpha,
             bldy: $ppu.bldy,
@@ -214,6 +218,7 @@ impl Ppu {
             win1v: 0,
             winin: 0,
             winout: 0,
+            mosaic: 0,
             bldcnt: 0,
             bldalpha: 0,
             bldy: 0,
@@ -452,7 +457,7 @@ impl Ppu {
             0x46 => self.win1v = merge(self.win1v),
             0x48 => self.winin = merge(self.winin) & 0x3F3F,
             0x4A => self.winout = merge(self.winout) & 0x3F3F,
-            // 0x4C: MOSAIC は未実装
+            0x4C => self.mosaic = merge(self.mosaic),
             0x50 => self.bldcnt = merge(self.bldcnt) & 0x3FFF,
             0x52 => self.bldalpha = merge(self.bldalpha) & 0x1F1F,
             0x54 => self.bldy = merge(self.bldy) & 0x1F,
@@ -487,7 +492,9 @@ struct PpuRenderView<'a> {
     bghofs: [u16; 4],
     bgvofs: [u16; 4],
     bgpa: [i16; 2],
+    bgpb: [i16; 2],
     bgpc: [i16; 2],
+    bgpd: [i16; 2],
     bgx_int: [i32; 2],
     bgy_int: [i32; 2],
     win0h: u16,
@@ -496,6 +503,7 @@ struct PpuRenderView<'a> {
     win1_in_v: bool,
     winin: u16,
     winout: u16,
+    mosaic: u16,
     bldcnt: u16,
     bldalpha: u16,
     bldy: u16,
@@ -521,9 +529,13 @@ impl PpuRenderView<'_> {
         let bld_mode = (self.bldcnt >> 6) & 3;
         let obj_on = dispcnt & 0x1000 != 0;
 
+        // BG のモザイクはレイヤーごとに掛けるので、レイヤーを分けて描く合成パスが要る
+        let bg_mosaic =
+            self.mosaic & 0xFF != 0 && (0..4).any(|n| dispcnt & (0x100 << n) != 0 && self.bgcnt[n] & 0x40 != 0);
+
         // ウィンドウなし & 色特殊効果なしの場合、半透明 OBJ が無ければ Painter's algorithm で
         // 中間 BG バッファ (1.9KB) とコンポジット探索を完全にスキップできる
-        if !windows_active && bld_mode == 0 {
+        if !windows_active && bld_mode == 0 && !bg_mosaic {
             if !obj_on {
                 self.render_scanline_painter(ly, mode, None, out);
                 return;
@@ -645,51 +657,43 @@ impl PpuRenderView<'_> {
         let bg_on = |n: usize| dispcnt & (0x100 << n) != 0;
         let vram = self.vram;
         let pal_u16 = self.pal_u16;
-        match mode {
-            0 => {
-                for n in 0..4 {
-                    if bg_on(n) {
-                        render_text_bg_raw(
-                            vram, pal_u16, self.bgcnt[n], self.bghofs[n], self.bgvofs[n], ly, &mut bg[n],
-                        );
-                    }
-                }
+        // モザイクの縦: ブロックの先頭の行をくり返し描く
+        let mosaic_h = (self.mosaic & 0xF) as usize + 1;
+        let mosaic_v = (self.mosaic >> 4 & 0xF) as usize + 1;
+        let mosaic_on = |n: usize| self.bgcnt[n] & 0x40 != 0;
+        let text_line = |n: usize| if mosaic_on(n) { ly - ly % mosaic_v } else { ly };
+        let affine_ref = |n: usize| {
+            let i = n - 2;
+            let back = if mosaic_on(n) { (ly % mosaic_v) as i32 } else { 0 };
+            (self.bgx_int[i] - self.bgpb[i] as i32 * back, self.bgy_int[i] - self.bgpd[i] as i32 * back)
+        };
+        for (n, line) in bg.iter_mut().enumerate() {
+            if !bg_on(n) {
+                continue;
             }
-            1 => {
-                for n in 0..2 {
-                    if bg_on(n) {
-                        render_text_bg_raw(
-                            vram, pal_u16, self.bgcnt[n], self.bghofs[n], self.bgvofs[n], ly, &mut bg[n],
-                        );
-                    }
-                }
-                if bg_on(2) {
+            match (mode, n) {
+                (0, _) | (1, 0 | 1) => render_text_bg_raw(
+                    vram, pal_u16, self.bgcnt[n], self.bghofs[n], self.bgvofs[n], text_line(n), line,
+                ),
+                (1, 2) | (2, 2 | 3) => {
+                    let (fx, fy) = affine_ref(n);
                     render_affine_bg_raw(
-                        vram, pal_u16, self.bgcnt[2], self.bgpa[0], self.bgpc[0], self.bgx_int[0], self.bgy_int[0],
-                        &mut bg[2],
+                        vram, pal_u16, self.bgcnt[n], self.bgpa[n - 2], self.bgpc[n - 2], fx, fy, line,
                     );
                 }
-            }
-            2 => {
-                for n in 2..4 {
-                    if bg_on(n) {
-                        let i = n - 2;
-                        render_affine_bg_raw(
-                            vram, pal_u16, self.bgcnt[n], self.bgpa[i], self.bgpc[i], self.bgx_int[i],
-                            self.bgy_int[i], &mut bg[n],
-                        );
-                    }
-                }
-            }
-            3..=5 => {
-                if bg_on(2) {
+                (3..=5, 2) => {
+                    let (fx, fy) = affine_ref(n);
                     render_bitmap_raw::<false>(
-                        vram, pal_u16, dispcnt, self.bgpa[0], self.bgpc[0], self.bgx_int[0], self.bgy_int[0],
-                        &mut bg[2],
+                        vram, pal_u16, dispcnt, self.bgpa[0], self.bgpc[0], fx, fy, line,
                     );
                 }
+                _ => continue,
             }
-            _ => {}
+            if mosaic_on(n) && mosaic_h > 1 {
+                for block in line.chunks_mut(mosaic_h) {
+                    block.fill(block[0]);
+                }
+            }
         }
 
         let backdrop = self.pal_u16[0];
@@ -857,9 +861,16 @@ impl PpuRenderView<'_> {
             if top + bh > 256 {
                 top -= 256;
             }
-            let row = ly_i32 - top;
+            let mut row = ly_i32 - top;
             if (row as u32) >= (bh as u32) {
                 continue;
+            }
+            let mosaic = attr0 & 0x1000 != 0 && self.mosaic >> 8 != 0;
+            let mut mosaic_h = 1;
+            if mosaic {
+                // ブロックの左上の画素を使う。OBJ の外に出るときは OBJ の端に寄せる
+                mosaic_h = (self.mosaic >> 8 & 0xF) as usize + 1;
+                row = (row - ly_i32 % ((self.mosaic >> 12) as i32 + 1)).max(0);
             }
 
             let mut left = (attr1 & 0x1FF) as i32;
@@ -883,7 +894,7 @@ impl PpuRenderView<'_> {
             let is_semi = mode == 1;
             let mut drew_any = false;
 
-            if !affine {
+            if !affine && !mosaic {
                 let ty = (if attr1 & 0x2000 != 0 { h - 1 - row } else { row }) as usize;
                 let h_flip = attr1 & 0x1000 != 0;
                 let tile_row_base = base_tile + (ty >> 3) * row_stride;
@@ -953,22 +964,35 @@ impl PpuRenderView<'_> {
                     }
                 }
             } else {
-                // アフィン OBJ: 開始座標のみ乗算で算出し、水平方向は PA/PC 加算のみで進める
-                let g = ((attr1 >> 9) & 0x1F) as usize * 32;
-                let pa = i16::from_le_bytes([oam[g + 6], oam[g + 7]]) as i32;
-                let pb = i16::from_le_bytes([oam[g + 14], oam[g + 15]]) as i32;
-                let pc = i16::from_le_bytes([oam[g + 22], oam[g + 23]]) as i32;
-                let pd = i16::from_le_bytes([oam[g + 30], oam[g + 31]]) as i32;
-                let lx0 = col_start - bw / 2;
-                let lyy = row - bh / 2;
-                let mut fx = pa * lx0 + pb * lyy + ((w / 2) << 8);
-                let mut fy = pc * lx0 + pd * lyy + ((h / 2) << 8);
+                // アフィン OBJ: 開始座標のみ乗算で算出し、水平方向は PA/PC 加算のみで進める。
+                // 回転しない OBJ のモザイクも、等倍か反転の行列としてここで描く
+                let (mut fx, mut fy, pa, pc);
+                if affine {
+                    let g = ((attr1 >> 9) & 0x1F) as usize * 32;
+                    pa = i16::from_le_bytes([oam[g + 6], oam[g + 7]]) as i32;
+                    let pb = i16::from_le_bytes([oam[g + 14], oam[g + 15]]) as i32;
+                    pc = i16::from_le_bytes([oam[g + 22], oam[g + 23]]) as i32;
+                    let pd = i16::from_le_bytes([oam[g + 30], oam[g + 31]]) as i32;
+                    let lx0 = col_start - bw / 2;
+                    let lyy = row - bh / 2;
+                    fx = pa * lx0 + pb * lyy + ((w / 2) << 8);
+                    fy = pc * lx0 + pd * lyy + ((h / 2) << 8);
+                } else {
+                    let h_flip = attr1 & 0x1000 != 0;
+                    pa = if h_flip { -0x100 } else { 0x100 };
+                    pc = 0;
+                    fx = (if h_flip { w - 1 - col_start } else { col_start }) << 8;
+                    fy = (if attr1 & 0x2000 != 0 { h - 1 - row } else { row }) << 8;
+                }
+                let (mut tx_i, mut ty_i) = (0, 0);
                 let pal_base = if bpp8 { 256 } else { 256 + pal_bank * 16 };
                 let tile_step = if bpp8 { 2 } else { 1 };
 
                 for sx in sx_start..sx_end {
-                    let tx_i = fx >> 8;
-                    let ty_i = fy >> 8;
+                    if mosaic_h == 1 || sx == sx_start || sx % mosaic_h == 0 {
+                        tx_i = fx >> 8;
+                        ty_i = fy >> 8;
+                    }
                     fx += pa;
                     fy += pc;
                     if (tx_i as u32) >= (w as u32) || (ty_i as u32) >= (h as u32) {
