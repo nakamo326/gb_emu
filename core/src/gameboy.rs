@@ -172,7 +172,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             }
             self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
             if self.mmu.ppu.hblank_trigger {
-                self.step_hblank_dma(pending_apu);
+                self.mmu.request_hblank_dma();
             }
         }
         if *pending_apu >= 1024 {
@@ -184,13 +184,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         (frame_ready, quit)
     }
 
-    /// HBlank DMA を 1 ブロック進める。転送元が I/O 域なら APU レジスタも読むため、先に同期する。
-    #[inline(always)]
-    fn step_hblank_dma(&mut self, pending_apu: &mut u32) {
-        self.sync_apu_for_hblank_dma(pending_apu);
-        self.mmu.step_hblank_dma();
-    }
-
+    /// HBlank DMA の転送元が I/O 域なら APU レジスタも読むので、転送が起こりうるときは先に同期する。
     #[inline(always)]
     fn sync_apu_for_hblank_dma(&mut self, pending_apu: &mut u32) {
         if self.mmu.hblank_dma_reads_io() && *pending_apu > 0 {
@@ -256,7 +250,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                     let quit = self.finish_vsync(pending_apu);
                     self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
                     if self.mmu.ppu.hblank_trigger {
-                        self.step_hblank_dma(pending_apu);
+                        self.mmu.request_hblank_dma();
                     }
                     return Some(StepResult {
                         frame_ready: true,
@@ -266,7 +260,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 }
                 self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
                 if self.mmu.ppu.hblank_trigger {
-                    self.step_hblank_dma(pending_apu);
+                    self.mmu.request_hblank_dma();
                 }
                 if *pending_apu >= 1024 {
                     self.mmu.apu.advance(*pending_apu, &mut self.audio);
@@ -285,6 +279,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     #[inline(never)]
     fn skip_hdma_stall(&mut self, pending_apu: &mut u32) -> Option<StepResult> {
         self.mmu.cancel_cart_prefetch();
+        self.sync_apu_for_hblank_dma(pending_apu);
+        self.mmu.run_requested_hblank_dma();
         let ds = self.mmu.double_speed();
         let skip = self.cycles_to_next_event(ds).min(self.mmu.hdma_stall);
         self.mmu.hdma_stall -= skip;
@@ -426,8 +422,9 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     pub fn step(&mut self) -> StepResult {
         let mut result = StepResult::default();
 
-        // HBlank DMA は命令の途中でも始まるが、CPU が止まるのは命令の境界とする
+        // HBlank DMA は命令の途中でも要求されるが、CPU が止まって転送が始まるのは命令の境界とする
         if self.mmu.hdma_stall > 0 && self.cpu.is_done() {
+            self.mmu.run_requested_hblank_dma();
             self.mmu.hdma_stall -= 1;
         } else {
             self.cpu.emulate_cycle(&mut self.mmu);
@@ -472,9 +469,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         }
         self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
 
-        // HBlank DMA の 16 バイトブロック転送（PPU が HBlank に入ったタイミング）
         if self.mmu.ppu.hblank_trigger {
-            self.mmu.step_hblank_dma();
+            self.mmu.request_hblank_dma();
         }
 
         result.double_speed = self.mmu.double_speed();
@@ -772,8 +768,8 @@ mod tests {
 
     /// 汎用 DMA の転送中は CPU が止まり、その間も DIV は進む。
     #[test]
-    fn general_dma_stalls_cpu_for_8_normal_cycles_per_block() {
-        for (double_speed, blocks, expected) in [(false, 1u8, 8), (false, 128, 1024), (true, 4, 64)] {
+    fn general_dma_stalls_cpu_for_8_normal_cycles_per_block_and_2_more() {
+        for (double_speed, blocks, expected) in [(false, 1u8, 10), (false, 128, 1026), (true, 4, 66)] {
             let mut rom = vec![0; 0x8000];
             rom[0x143] = 0x80;
             let mut gb = GameBoy::new(
