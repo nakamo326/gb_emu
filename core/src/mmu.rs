@@ -730,13 +730,6 @@ impl<C: CartridgeBus> Mmu<C> {
                 self.timer.on_if_write();
                 self.serial.on_if_write();
             }
-            0xFF26 => {
-                // CPU の書き込みは M-cycle 後半で起きるため、この M-cycle 終了時の DIV-APU ビットを参照する
-                let div_apu_high =
-                    (self.timer.counter().wrapping_add(1) >> (10 + self.double_speed() as u32)) & 1
-                        != 0;
-                self.apu.write_nr52(val, div_apu_high);
-            }
             0xFF10..=0xFF3F => self.apu.write(addr, val),
             0xFF46 => self.oam_dma.start(val),
             0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => {

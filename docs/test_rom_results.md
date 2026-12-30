@@ -128,7 +128,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `scx_during_m3` | 17 / 44 | 21 / 97 |
 | `scy` | 1 / 24 | 2 / 43 |
 | `serial` | 36 / 36 | 46 / 46 |
-| `sound` | 131 / 139 | 153 / 161 |
+| `sound` | 127 / 139 | 143 / 161 |
 | `speedchange` | 2 / 2 | 189 / 242 |
 | `sprites` | 74 / 96 | 294 / 380 |
 | `tima` | 113 / 113 | 119 / 119 |
@@ -136,4 +136,4 @@ Pixels that differ from the reference image, out of 23,040.
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 187 / 203 | 236 / 273 |
-| **Total** | **1742 / 1873** | **2731 / 3349** |
+| **Total** | **1738 / 1873** | **2721 / 3349** |

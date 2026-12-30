@@ -1323,25 +1323,11 @@ impl Apu {
         Some((acc_l as f32 * inv, acc_r as f32 * inv))
     }
 
-    /// 電源 ON 時に DIV-APU ビットが 1 だった場合の「初回イベントスキップ待ち」フラグ。
-    const FS_SKIP: u8 = 0x80;
-    /// 初回イベントをスキップ済みで、次のイベントから step 0 を実行する待ちフラグ。
-    const FS_SKIPPED: u8 = 0x40;
-
     /// DIV-APU（DIV の bit 4、倍速時は bit 5 の立ち下がりエッジ）により Frame Sequencer を 1 ステップ進める。
     #[inline(never)]
     pub fn clock_frame_sequencer(&mut self) {
         if !self.powered {
             return;
-        }
-        if self.fs_step & Self::FS_SKIP != 0 {
-            // DIV-APU ビットが 1 のときに電源 ON した直後の最初のイベントはスキップされる
-            // （extra length clock 用の bit 0 は 1 のまま保つ）
-            self.fs_step = Self::FS_SKIPPED | 1;
-            return;
-        }
-        if self.fs_step & Self::FS_SKIPPED != 0 {
-            self.fs_step = 0;
         }
         match self.fs_step {
             0 | 4 => {
@@ -1421,8 +1407,8 @@ impl Apu {
         [&mut self.ch1.length, &mut self.ch2.length, &mut self.ch3.length, &mut self.ch4.length]
     }
 
-    /// NR52 (0xFF26) への書き込み。`div_apu_high` は現在の DIV-APU ビット（通常 DIV bit 4 / 倍速 bit 5）。
-    pub fn write_nr52(&mut self, val: u8, div_apu_high: bool) {
+    /// NR52 (0xFF26) への書き込み。
+    fn write_nr52(&mut self, val: u8) {
         let was_powered = self.powered;
         self.powered = val & 0x80 != 0;
         if was_powered && !self.powered {
@@ -1443,10 +1429,8 @@ impl Apu {
             self.gain_lr = [0; 4];
             self.cur_lr = 0;
         } else if !was_powered && self.powered {
-            // 電源 ON: 次のステップが 0 になるよう Frame Sequencer をリセット（DIV 位相は保持）。
-            // ただし DIV-APU ビットが 1 の間に電源 ON すると最初のイベントがスキップされ、
-            // その間の extra length clock も有効になる。
-            self.fs_step = if div_apu_high { Self::FS_SKIP | 1 } else { 0 };
+            // 電源 ON: 次のステップが 0 になるよう Frame Sequencer をリセット（DIV 位相は保持）
+            self.fs_step = 0;
             self.update_gains();
             self.refresh_mix();
         }
@@ -1460,8 +1444,7 @@ impl Apu {
     /// この時点で CH1 は有効のまま音量が 0 まで減衰しており、CH2/CH3/CH4 は未使用のまま。
     pub fn apply_boot_state(&mut self, cgb_mode: bool) {
         self.cgb_mode = cgb_mode;
-        // Boot ROM 完了時点で既に電源 ON 済みなので初回 DIV-APU スキップは起こさない
-        self.write_nr52(0x80, false);
+        self.write_nr52(0x80);
         self.write(0xFF25, 0xF3); // NR51
         self.write(0xFF24, 0x77); // NR50
         self.write(0xFF10, 0x80); // NR10
@@ -1490,7 +1473,7 @@ impl Apu {
         // NR52 と Wave RAM は電源 OFF でも書き込み可
         match addr {
             0xFF26 => {
-                self.write_nr52(val, false);
+                self.write_nr52(val);
                 return;
             }
             0xFF30..=0xFF3F => {
@@ -2094,35 +2077,10 @@ mod tests {
     }
 
     #[test]
-    fn nr52_power_on_while_div_apu_high_skips_first_event() {
-        let mut apu = Apu::new();
-        // DIV-APU ビットが 1 の状態で電源 ON → extra_length_clock=true、最初のイベントはスキップ
-        apu.write_nr52(0x80, true);
-        apu.write(0xFF16, 61); // CH2 length = 3
-        apu.write(0xFF17, 0xF0);
-        apu.write(0xFF19, 0xC0); // extra clock で 3 -> 2
-        assert_eq!(apu.ch2.length.counter, 2);
-        assert_eq!(apu.read(0xFF26) & 0x02, 0x02);
-
-        // 1 回目の DIV-APU イベントはスキップされ length が減らない
-        apu.clock_frame_sequencer();
-        assert_eq!(apu.ch2.length.counter, 2);
-
-        // 2 回目で step 0 (Length: 2 -> 1)、3 回目は step 1 (なし)、4 回目で step 2 (Length: 1 -> 0)
-        apu.clock_frame_sequencer();
-        assert_eq!(apu.ch2.length.counter, 1);
-        apu.clock_frame_sequencer();
-        assert_eq!(apu.ch2.length.counter, 1);
-        apu.clock_frame_sequencer();
-        assert_eq!(apu.ch2.length.counter, 0);
-        assert_eq!(apu.read(0xFF26) & 0x02, 0x00);
-    }
-
-    #[test]
     fn envelope_trigger_before_step_7_adds_one_to_timer() {
         let run = |advance_steps: u8| {
             let mut apu = Apu::new();
-            apu.write_nr52(0x80, false);
+            apu.write(0xFF26, 0x80);
             for _ in 0..advance_steps {
                 apu.clock_frame_sequencer();
             }

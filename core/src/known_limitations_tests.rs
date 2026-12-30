@@ -29,6 +29,7 @@
 //! |---|---|
 //! | CH1 のスイープのオーバーフローは 1 M-cycle 遅れて効く。DIV-APU のエッジと同じ M-cycle（CGB では直前も）のトリガーは、エッジの後の扱いになる | gambatte `sound` の `init_reset_sweep_counter_timing` / `init_reset_env_counter_timing` |
 //! | DMG で CH3 の動作中に Wave RAM を読み書きできるのは、CH3 が読むのと同じ瞬間だけ。いつも読み書きできないものとして扱う | blargg `dmg_sound` の 09・12、gambatte `sound` の `ch3_reset_nr4init` |
+//! | DIV-APU の bit が 1 の間に APU の電源を入れると、最初の Frame Sequencer のステップが飛ぶ | gambatte `sound` の `init_reset` / `late_reset_nr52` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!
