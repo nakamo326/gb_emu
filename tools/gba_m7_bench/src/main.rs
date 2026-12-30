@@ -643,6 +643,39 @@ fn main() -> ! {
         );
     }
 
+    // 6. HALT を使わず、変数を読み続けて VBlank を待つゲーム (画面はシナリオ 1 と同じ)
+    {
+        const WAIT_ROM: [u32; 7] = [
+            0xE3A0_1403, // mov r1, #0x03000000
+            0xE591_2180, // 0: ldr r2, [r1, #0x180] (割り込みの回数)
+            0xE591_0180, // 1: ldr r0, [r1, #0x180]
+            0xE150_0002, // cmp r0, r2
+            0x0AFF_FFFC, // beq 1b
+            0xE581_0004, // str r0, [r1, #4]
+            0xEAFF_FFF9, // b 0b
+        ];
+        let buf = unsafe { &mut *addr_of_mut!(ROM) };
+        for (dst, op) in buf.chunks_exact_mut(4).zip(WAIT_ROM) {
+            dst.copy_from_slice(&op.to_le_bytes());
+        }
+        let rom = unsafe { core::slice::from_raw_parts(addr_of_mut!(ROM).cast::<u8>(), 28) };
+        let mut gba = unsafe { fresh_gba(rom) };
+        populate_ppu_tiles(&mut gba.bus.ppu);
+        populate_oam(&mut gba.bus.ppu, 32, 0, false);
+        gba.bus.write16(0x0400_0000, 0x1340);
+        gba.bus.write16(0x0400_0008, 24 << 8);
+        gba.bus.write16(0x0400_000A, 1 | (25 << 8));
+        install_hle_irq_handler(&mut gba);
+        gba.bus.write16(0x0400_0004, 0x0008);
+        gba.bus.write16(0x0400_0200, 0x0001);
+        gba.bus.write16(0x0400_0208, 1);
+        ok &= measure_scenario(
+            "6. ARM+Mode0 (busy-wait for VBlank)",
+            &mut gba,
+            Expected { max_insns: 3_690_000, video: 0xa32e_f73d, cpu: 0x2281_9ca5, audio: SILENCE },
+        );
+    }
+
     debug::exit(if ok { debug::EXIT_SUCCESS } else { debug::EXIT_FAILURE });
     loop {}
 }

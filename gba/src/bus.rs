@@ -108,6 +108,8 @@ pub struct Bus {
     pub(crate) pending_cycles: u32,
     /// バッチ実行中に即時同期が必要な I/O 書き込み（DMA/Timer/IRQ/HALT）が起きたフラグ
     pub(crate) batch_break: bool,
+    /// 読むたびに値が変わりうるもの（タイマーと EEPROM）を読んだ
+    pub(crate) volatile_read: bool,
 }
 
 #[inline(always)]
@@ -203,6 +205,7 @@ impl Bus {
             halt_request: false,
             pending_cycles: 0,
             batch_break: false,
+            volatile_read: false,
         }
     }
 
@@ -394,6 +397,7 @@ impl Bus {
     #[cold]
     fn read_rom_oob16(&mut self, addr: u32) -> u16 {
         if self.is_eeprom(addr) {
+            self.volatile_read = true;
             return self.backup.eeprom_read();
         }
         self.read8(addr) as u16 | (self.read8(addr + 1) as u16) << 8
@@ -614,6 +618,7 @@ impl Bus {
             0x060..=0x0AE => self.apu.read_io(off),
             0x0B0..=0x0DE => self.dma.read_io(off),
             0x100..=0x10E => {
+                self.volatile_read = true;
                 self.flush_timers();
                 self.timers.read_io(off)
             }
