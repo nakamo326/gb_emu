@@ -709,10 +709,12 @@ impl<C: CartridgeBus> Mmu<C> {
                 self.apu.write_nr52(val, div_apu_high);
             }
             0xFF10..=0xFF3F => {
-                let div_apu_edge = self.timer.counter().wrapping_add(1)
-                    & ((2048u32 << self.double_speed() as u32) - 1)
-                    == 0;
-                self.apu.write_with_div_edge(addr, val, div_apu_edge);
+                let ds = self.double_speed() as u32;
+                let period_mask = (2048u32 << ds) - 1;
+                let rem_to_edge = period_mask - (self.timer.counter() & period_mask);
+                let div_apu_edge = rem_to_edge == 0;
+                let div_apu_edge_next = rem_to_edge > 0 && rem_to_edge <= (1u32 << ds);
+                self.apu.write_with_div_edge(addr, val, div_apu_edge, div_apu_edge_next);
             }
             0xFF46 => self.oam_dma.start(val),
             0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => {
