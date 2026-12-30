@@ -510,6 +510,9 @@ struct Channel3 {
     nr34: u8,
     enabled: bool,
     wave_pos: u8, // 0-31
+    /// 直前の M-cycle 後半（実機の CPU アクセスと重なる 2 T-cycle）に Wave RAM を読んだか。
+    /// DMG では CH3 有効中の Wave RAM 読み書きがこのタイミングでのみ成立する。
+    wave_just_read: bool,
     vol_shift: u8, // 4=mute, 0=100%, 1=50%, 2=25%
     freq_timer: u16,
     period: u16,
@@ -524,7 +527,8 @@ impl Channel3 {
     fn new() -> Self {
         Self {
             nr30: 0, nr31: 0, nr32: 0, nr33: 0, nr34: 0,
-            enabled: false, wave_pos: 0, vol_shift: 4, freq_timer: 0, period: 2048, out: 0,
+            enabled: false, wave_pos: 0, wave_just_read: false, vol_shift: 4,
+            freq_timer: 0, period: 2048, out: 0,
             length: LengthCounter::new(256),
             wave_ram: [0; 16],
             wave_out: [0; 32],
@@ -562,6 +566,10 @@ impl Channel3 {
 
     #[inline(always)]
     fn tick(&mut self) -> bool {
+        self.wave_just_read = false;
+        if !self.enabled {
+            return false;
+        }
         // CH3 の周期は (2048 - freq_val) * 2 T-cycles。
         // 1 M-cycle = 4 T-cycles なので、1 M-cycle あたり 2 回 (各 2 T-cycles) 進めることで
         // 実機と同じ周波数 (65,536 / (2048 - freq_val) Hz) を再現する。
@@ -570,7 +578,7 @@ impl Channel3 {
             return false;
         }
         let mut stepped = false;
-        for _ in 0..2 {
+        for i in 0..2 {
             if self.freq_timer > 0 {
                 self.freq_timer -= 1;
             }
@@ -578,9 +586,12 @@ impl Channel3 {
                 self.freq_timer = self.period;
                 self.wave_pos = (self.wave_pos + 1) & 31;
                 stepped = true;
+                if i == 1 {
+                    self.wave_just_read = true;
+                }
             }
         }
-        if stepped && self.enabled {
+        if stepped {
             let new_out = self.calc_out_enabled();
             if new_out != self.out {
                 self.out = new_out;
@@ -590,11 +601,30 @@ impl Channel3 {
         false
     }
 
-    fn trigger(&mut self) {
+    /// DMG で CH3 動作中に Wave RAM 読み出しと重なって再トリガーしたときの Wave RAM 破損を再現する。
+    /// 参照バイトが 0..4 なら先頭 1 バイトをそのバイトで上書きし、4..16 なら属する 4 バイト境界ブロックを先頭 4 バイトへコピーする。
+    fn corrupt_wave_ram(&mut self, pos: u8) {
+        let byte_idx = (pos >> 1) as usize;
+        if byte_idx < 4 {
+            self.wave_ram[0] = self.wave_ram[byte_idx];
+        } else {
+            let base = byte_idx & !3;
+            self.wave_ram.copy_within(base..base + 4, 0);
+        }
+        self.rebuild_wave_out();
+    }
+
+    fn trigger(&mut self, cgb_mode: bool) {
+        // DMG では、CH3 が有効で次の 2 T-cycle に Wave RAM を読むタイミングで再トリガーすると Wave RAM が破損する
+        if !cgb_mode && self.enabled && self.freq_timer == 1 {
+            let next_pos = (self.wave_pos + 1) & 31;
+            self.corrupt_wave_ram(next_pos);
+        }
         self.enabled = self.dac_enabled();
         // 実機ではトリガーから最初のサンプルを読むまでに 6 T-cycle 余分にかかる
         self.freq_timer = self.period + 3;
         self.wave_pos = 0;
+        self.wave_just_read = false;
         self.update_out();
     }
 
@@ -605,7 +635,7 @@ impl Channel3 {
         }
     }
 
-    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool) {
+    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool, cgb_mode: bool) {
         match addr {
             0xFF1A => {
                 self.nr30 = val & 0x80;
@@ -638,12 +668,16 @@ impl Channel3 {
                     self.enabled = false;
                 }
                 if val & 0x80 != 0 {
-                    self.trigger();
+                    self.trigger(cgb_mode);
                 }
             }
             0xFF30..=0xFF3F => {
-                // CH3有効時: wave_pos/2 のバイトのみアクセス可（実機挙動）
+                // CH3 有効時: wave_pos/2 のバイトにアクセスが向く。
+                // DMG では CH3 が Wave RAM を読んだ直後のサイクルのみ書き込みが通り、それ以外は無視される。
                 let idx = if self.enabled {
+                    if !cgb_mode && !self.wave_just_read {
+                        return;
+                    }
                     (self.wave_pos >> 1) as usize
                 } else {
                     (addr - 0xFF30) as usize
@@ -658,7 +692,7 @@ impl Channel3 {
         self.update_out();
     }
 
-    fn read(&self, addr: u16) -> u8 {
+    fn read(&self, addr: u16, cgb_mode: bool) -> u8 {
         match addr {
             0xFF1A => self.nr30 | 0x7F,
             0xFF1B => 0xFF, // 書き込み専用
@@ -667,7 +701,11 @@ impl Channel3 {
             0xFF1E => self.nr34 | 0xBF,
             0xFF30..=0xFF3F => {
                 if self.enabled {
-                    self.wave_ram[(self.wave_pos >> 1) as usize]
+                    if cgb_mode || self.wave_just_read {
+                        self.wave_ram[(self.wave_pos >> 1) as usize]
+                    } else {
+                        0xFF
+                    }
                 } else {
                     self.wave_ram[(addr - 0xFF30) as usize]
                 }
@@ -678,7 +716,7 @@ impl Channel3 {
 
     fn reset(&mut self) {
         self.nr30 = 0; self.nr31 = 0; self.nr32 = 0; self.nr33 = 0; self.nr34 = 0;
-        self.enabled = false; self.wave_pos = 0; self.vol_shift = 4;
+        self.enabled = false; self.wave_pos = 0; self.wave_just_read = false; self.vol_shift = 4;
         self.freq_timer = 0; self.period = 2048; self.out = 0;
         self.length = LengthCounter::new(256);
         self.wave_out = [0; 32];
@@ -980,6 +1018,7 @@ impl Apu {
             return;
         }
         if !self.powered {
+            self.ch3.wave_just_read = false;
             self.acc_l = 0;
             self.acc_r = 0;
             self.acc_n = 0;
@@ -1002,6 +1041,7 @@ impl Apu {
         // 全チャンネル無効（無音）時は Frame Sequencer とサンプル生成を分離し、
         // O(1) 乗算シフト＋単発 `push_raw_const(0, 0, count)` で一括処理する。
         if !self.ch1.enabled && !self.ch2.enabled && !self.ch3.enabled && !self.ch4.enabled {
+            self.ch3.wave_just_read = false;
             let mut fs_counter = self.fs_counter + n;
             while fs_counter >= FS_PERIOD {
                 fs_counter -= FS_PERIOD;
@@ -1046,6 +1086,7 @@ impl Apu {
         let mut acc_l = self.acc_l;
         let mut acc_r = self.acc_r;
         let mut acc_n = self.acc_n;
+        self.ch3.wave_just_read = false;
 
         loop {
             // 次の発火サイクルの手前まで出力は一定。区間をまとめて積算し、
@@ -1141,6 +1182,9 @@ impl Apu {
             }
             if t.ch3 == 1 {
                 let ch = &mut self.ch3;
+                if n == 1 && (t.ch3_odd == 0 || ch.period == 1) {
+                    ch.wave_just_read = true;
+                }
                 let mut half = 2 - t.ch3_odd;
                 // 周期 1 (半 M-cycle ごとに更新) では 1 サイクルに 2 回進む
                 for _ in 0..2 {
@@ -1217,6 +1261,7 @@ impl Apu {
     #[inline(always)]
     fn emulate_cycle_raw(&mut self) -> Option<(u32, u32, u32)> {
         if !self.powered {
+            self.ch3.wave_just_read = false;
             // 無音サンプルでカウンタを回す
             self.acc_l = 0;
             self.acc_r = 0;
@@ -1332,11 +1377,11 @@ impl Apu {
             0xFF18 => 0xFF,
             0xFF19 => self.ch2.read(addr),
             // CH3
-            0xFF1A => self.ch3.read(addr),
+            0xFF1A => self.ch3.read(addr, self.cgb_mode),
             0xFF1B => 0xFF,
-            0xFF1C => self.ch3.read(addr),
+            0xFF1C => self.ch3.read(addr, self.cgb_mode),
             0xFF1D => 0xFF,
-            0xFF1E => self.ch3.read(addr),
+            0xFF1E => self.ch3.read(addr, self.cgb_mode),
             // CH4
             0xFF1F => 0xFF, // 未使用
             0xFF20 => 0xFF,
@@ -1355,7 +1400,7 @@ impl Apu {
                 powered_bit | ch1_bit | ch2_bit | ch3_bit | ch4_bit | 0x70
             }
             // Wave RAM
-            0xFF30..=0xFF3F => self.ch3.read(addr),
+            0xFF30..=0xFF3F => self.ch3.read(addr, self.cgb_mode),
             _ => 0xFF,
         }
     }
@@ -1399,7 +1444,7 @@ impl Apu {
                 return;
             }
             0xFF30..=0xFF3F => {
-                self.ch3.write(addr, val, false);
+                self.ch3.write(addr, val, false, self.cgb_mode);
                 if self.powered {
                     self.refresh_mix();
                 }
@@ -1428,7 +1473,7 @@ impl Apu {
             0xFF10..=0xFF14 => self.ch1.write(addr, val, extra_length_clock),
             0xFF15 => {}
             0xFF16..=0xFF19 => self.ch2.write(addr, val, extra_length_clock),
-            0xFF1A..=0xFF1E => self.ch3.write(addr, val, extra_length_clock),
+            0xFF1A..=0xFF1E => self.ch3.write(addr, val, extra_length_clock, self.cgb_mode),
             0xFF1F => {}
             0xFF20..=0xFF23 => self.ch4.write(addr, val, extra_length_clock),
             0xFF24 => {
@@ -1774,10 +1819,10 @@ mod tests {
     fn ch3_wave_out_cache_matches_wave_ram_across_vol_and_reset() {
         let mut ch3 = Channel3::new();
         for i in 0u16..16 {
-            ch3.write(0xFF30 + i, ((i as u8) << 4) | (15 - i as u8), false);
+            ch3.write(0xFF30 + i, ((i as u8) << 4) | (15 - i as u8), false, false);
         }
         for &nr32 in &[0x00u8, 0x20, 0x40, 0x60] {
-            ch3.write(0xFF1C, nr32, false);
+            ch3.write(0xFF1C, nr32, false, false);
             let shift = match (nr32 >> 5) & 3 {
                 0 => 4,
                 1 => 0,
@@ -1797,7 +1842,7 @@ mod tests {
             ch3.wave_pos = pos;
             assert_eq!(ch3.calc_out_enabled(), 0);
         }
-        ch3.write(0xFF1C, 0x20, false); // 100%
+        ch3.write(0xFF1C, 0x20, false, false); // 100%
         for pos in 0u8..32 {
             ch3.wave_pos = pos;
             let byte = ch3.wave_ram[(pos >> 1) as usize];
@@ -1850,6 +1895,127 @@ mod tests {
             apu.write(0xFF16, 64 - 10); // 電源 OFF 中の書き込み
             apu.write(0xFF26, 0x80);
             assert_eq!(apu.ch2.length.counter, expected, "cgb={cgb_mode}");
+        }
+    }
+
+    #[test]
+    fn dmg_wave_ram_access_while_on_requires_same_cycle_read() {
+        let setup = |cgb_mode: bool| {
+            let mut apu = Apu::new();
+            apu.cgb_mode = cgb_mode;
+            apu.write(0xFF26, 0x80);
+            for i in 0u16..16 {
+                apu.write(0xFF30 + i, (i as u8) * 0x11 + 0x10);
+            }
+            // freq = 0x7FD -> period = 3 (6 T-cycles):
+            // trigger 後 M=0..2 で timer 6->4->2->(1->0: pos=1, 2nd half read!)
+            apu.write(0xFF1A, 0x80);
+            apu.write(0xFF1D, 0xFD);
+            apu.write(0xFF1E, 0x87);
+            apu
+        };
+
+        let mut dmg = setup(false);
+        let mut cgb = setup(true);
+        let mut dmg_reads = Vec::new();
+        let mut cgb_reads = Vec::new();
+        for _ in 0..6 {
+            dmg.emulate_cycle();
+            cgb.emulate_cycle();
+            dmg_reads.push(dmg.read(0xFF30));
+            cgb_reads.push(cgb.read(0xFF30));
+        }
+        // M=2 終了時 (index 2): 2nd half で pos=1 (byte 0 = 0x10) を読む -> DMG=0x10
+        // M=3 終了時 (index 3): 読みなし -> DMG=0xFF, CGB=0x10
+        // M=4 終了時 (index 4): 1st half で pos=2 (byte 1 = 0x21) を読む -> DMG=0xFF, CGB=0x21
+        // M=5 終了時 (index 5): 2nd half で pos=3 (byte 1 = 0x21) を読む -> DMG=0x21, CGB=0x21
+        assert_eq!(dmg_reads, [0xFF, 0xFF, 0x10, 0xFF, 0xFF, 0x21]);
+        assert_eq!(cgb_reads, [0x10, 0x10, 0x10, 0x10, 0x21, 0x21]);
+
+        // 書き込み: DMG は wave_just_read でないとき無視、CGB は現在位置のバイトへ書く
+        let mut dmg_w = setup(false);
+        let mut cgb_w = setup(true);
+        for _ in 0..5 {
+            dmg_w.emulate_cycle();
+            cgb_w.emulate_cycle();
+        }
+        // index 4 (1st half で pos=2 = byte 1): DMG は無視、CGB は byte 1 を上書き
+        dmg_w.write(0xFF30, 0x99);
+        cgb_w.write(0xFF30, 0x99);
+        dmg_w.write(0xFF1A, 0x00);
+        cgb_w.write(0xFF1A, 0x00);
+        assert_eq!(dmg_w.read(0xFF31), 0x21);
+        assert_eq!(cgb_w.read(0xFF31), 0x99);
+    }
+
+    #[test]
+    fn dmg_wave_retrigger_corrupts_wave_ram_only_on_dmg() {
+        let run = |cgb_mode: bool, pos: u8, timer: u16| {
+            let mut apu = Apu::new();
+            apu.cgb_mode = cgb_mode;
+            apu.write(0xFF26, 0x80);
+            for i in 0u16..16 {
+                apu.write(0xFF30 + i, (i as u8) * 0x11);
+            }
+            apu.write(0xFF1A, 0x80);
+            apu.write(0xFF1D, 0xFE);
+            apu.write(0xFF1E, 0x87);
+            apu.ch3.wave_pos = pos;
+            apu.ch3.freq_timer = timer;
+            // 再トリガー
+            apu.write(0xFF1E, 0x87);
+            apu.write(0xFF1A, 0x00);
+            (0u16..16).map(|i| apu.read(0xFF30 + i)).collect::<Vec<_>>()
+        };
+
+        let intact: Vec<u8> = (0u8..16).map(|i| i * 0x11).collect();
+
+        // byte_idx < 4 (next_pos = 5 -> byte 2 = 0x22): 先頭 1 バイトのみ上書き
+        let mut expect_low = intact.clone();
+        expect_low[0] = 0x22;
+        assert_eq!(run(false, 4, 1), expect_low);
+
+        // byte_idx >= 4 (next_pos = 18 -> byte 9 -> ブロック 8..12 = 0x88..0xBB): 先頭 4 バイトを上書き
+        let mut expect_high = intact.clone();
+        expect_high[0..4].copy_from_slice(&[0x88, 0x99, 0xAA, 0xBB]);
+        assert_eq!(run(false, 17, 1), expect_high);
+
+        // freq_timer != 1 や CGB では破損しない
+        assert_eq!(run(false, 17, 2), intact);
+        assert_eq!(run(true, 17, 1), intact);
+    }
+
+    #[test]
+    fn apu_advance_matches_emulate_cycle_for_dmg_wave_just_read() {
+        struct NullSink;
+        impl AudioSink for NullSink {
+            fn push(&mut self, _l: f32, _r: f32) {}
+        }
+        for nr33 in [0xFFu8, 0xFE, 0xFD, 0xFC, 0xFB] {
+            for step_chunk in [1u32, 2, 3, 5, 7] {
+                let mut slow = Apu::new();
+                let mut fast = Apu::new();
+                for a in [&mut slow, &mut fast] {
+                    a.write(0xFF26, 0x80);
+                    for i in 0u16..16 {
+                        a.write(0xFF30 + i, (i as u8) * 0x11 + 1);
+                    }
+                    a.write(0xFF1A, 0x80);
+                    a.write(0xFF1D, nr33);
+                    a.write(0xFF1E, 0x87);
+                }
+                for _ in 0..40 {
+                    for _ in 0..step_chunk {
+                        slow.emulate_cycle();
+                    }
+                    fast.advance(step_chunk, &mut NullSink);
+                    assert_eq!(
+                        (fast.read(0xFF30), fast.ch3.wave_pos, fast.ch3.freq_timer, fast.ch3.wave_just_read),
+                        (slow.read(0xFF30), slow.ch3.wave_pos, slow.ch3.freq_timer, slow.ch3.wave_just_read),
+                        "nr33={nr33:#x} chunk={step_chunk}"
+                    );
+                }
+            }
         }
     }
 }
