@@ -98,9 +98,10 @@ fn io_bit(set: &[u32; 8], addr: u16) -> bool {
 }
 
 /// 次の Timer / Serial / OAM DMA / PPU イベントまで値が変わらない I/O レジスタ。
-/// DIV/TIMA (0x04–0x05) と APU (0x10–0x3F) はサイクルごとに進むため含めない。
+/// SB (0x01) は転送中に 1 bit ずつ、DIV/TIMA (0x04–0x05) と APU (0x10–0x3F) はサイクルごとに進むため含めない。
 static IO_READ_STABLE: [u32; 8] = io_set(&[
-    (0x00, 0x02), // P1 / SB / SC（ボタン状態はフレーム完成時にしか更新されない）
+    (0x00, 0x00), // P1（ボタン状態はフレーム完成時にしか更新されない）
+    (0x02, 0x02), // SC
     (0x0F, 0x0F), // IF
     (0x40, 0x4B), // PPU レジスタ
     (0x4D, 0x4D), // KEY1
@@ -112,12 +113,13 @@ static IO_READ_STABLE: [u32; 8] = io_set(&[
 ]);
 
 /// 書き込んでも次の Timer / Serial / OAM DMA / PPU イベントの時刻・割り込み要求が変わらない I/O レジスタ。
+/// - SB (0x01) は、転送中に書くと、そのとき何 bit ずれていたかで後の値が変わるため含めない。
 /// - LCDC (0x40)・STAT (0x41)・LYC (0x45) は値次第なので [`Mmu::write_stable_slow`] で個別判定する。
 /// - HDMA5 (0x55) は HBlank DMA の開始で `run_fast` の境界またぎ可否が変わるため含めない。
 /// - OAM DMA (0x46) は書き込みが次のイベントの時刻を決めるため含めない。
 /// - IF / IE は書き込み直後に割り込みが成立しうるため含めない。
 static IO_WRITE_STABLE: [u32; 8] = io_set(&[
-    (0x00, 0x01), // P1 / SB
+    (0x00, 0x00), // P1
     (0x42, 0x43), // SCY / SCX
     (0x47, 0x4B), // DMG パレット / WY / WX
     (0x4D, 0x4D), // KEY1（速度が変わるのは STOP 実行時）
@@ -257,11 +259,17 @@ impl<C: CartridgeBus> Mmu<C> {
         self.key1 & 0x01 != 0
     }
 
+    /// DIV を 0 に戻す。同じカウンタで動くタイマーとシリアルも進むことがある。
+    fn reset_div(&mut self) {
+        self.serial.on_div_reset(self.timer.counter());
+        self.timer.write(0xFF04, 0);
+    }
+
     /// STOP 命令によるダブルスピード切替を実行する。STOP は DIV もリセットする。
     fn perform_speed_switch(&mut self) {
         self.key1 = (self.key1 ^ 0x80) & !0x01;
         self.ppu.set_double_speed(self.key1 & 0x80 != 0);
-        self.timer.write(0xFF04, 0);
+        self.reset_div();
     }
 
     fn on_halt(&mut self) {
@@ -686,7 +694,8 @@ impl<C: CartridgeBus> Mmu<C> {
                 }
                 self.serial.write_control(val, self.cgb_mode, self.timer.counter());
             }
-            0xFF04..=0xFF07 => self.timer.write(addr, val),
+            0xFF04 => self.reset_div(),
+            0xFF05..=0xFF07 => self.timer.write(addr, val),
             0xFF0F => {
                 self.if_ = val & 0x1F;
                 self.ppu.on_if_write();
