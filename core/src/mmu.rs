@@ -935,8 +935,10 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     /// CGB では、タイマーとシリアルの要求がもう 1 M-cycle 消え続ける（gambatte の
     /// `tc00_irq_late_retrigger` と `start_wait_trigger_int8_read_if` による推定）。
     fn finish_acknowledging_irq(&mut self, bit: u8) {
-        if self.cgb_mode && matches!(bit, 2 | 3) {
-            self.acknowledge_irq(bit);
+        match bit {
+            0 | 1 => self.ppu.finish_acknowledging_irq(1 << bit),
+            2 | 3 if self.cgb_mode => self.acknowledge_irq(bit),
+            _ => {}
         }
     }
     #[inline(always)]
