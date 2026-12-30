@@ -13,55 +13,33 @@ pub struct Serial {
     control: u8,
     /// 転送完了までの残り CPU M-cycle 数
     remaining: u32,
-    /// 直前の M-cycle で割り込みを要求した。IF を読めば見えるが、CPU が受け付けるのは次の M-cycle から
-    irq_visible: bool,
 }
 
 impl Serial {
     pub fn new() -> Self {
-        Self { data: 0, control: 0, remaining: IDLE, irq_visible: false }
+        Self { data: 0, control: 0, remaining: IDLE }
     }
 
-    /// 転送が完了するか、CPU がその割り込みを受け付けるまでの M-cycle 数。どちらもなければ `u32::MAX`。
+    /// 転送が完了するまでの M-cycle 数。転送していなければ `u32::MAX`。
     #[inline(always)]
     pub fn cycles_to_next_event(&self) -> u32 {
-        if self.irq_visible { 1 } else { self.remaining }
+        self.remaining
     }
 
-    /// `n` M-cycle まとめて進める。CPU がシリアル割り込みを受け付けるようになったら true を返す。
+    /// `n` M-cycle まとめて進める。転送が完了し、割り込みが起きたら true を返す。
     #[inline(always)]
     pub fn advance(&mut self, n: u32) -> bool {
-        if self.remaining == IDLE && !self.irq_visible {
-            return false;
-        }
-        self.advance_busy(n)
-    }
-
-    #[inline(never)]
-    fn advance_busy(&mut self, n: u32) -> bool {
-        let accepted = n > 0 && core::mem::take(&mut self.irq_visible);
         if self.remaining == IDLE {
-            return accepted;
+            return false;
         }
         if n < self.remaining {
             self.remaining -= n;
-            return accepted;
+            return false;
         }
-        self.irq_visible = n == self.remaining;
         self.data = 0xFF;
         self.remaining = IDLE;
         self.control &= !0x80;
-        accepted || !self.irq_visible
-    }
-
-    /// IF を読むと見える、まだ CPU が受け付けない割り込みがあるか。
-    pub fn irq_visible(&self) -> bool {
-        self.irq_visible
-    }
-
-    /// IF への書き込み。まだ CPU が受け付けていない割り込みは、書いた値に置き換わる。
-    pub fn on_if_write(&mut self) {
-        self.irq_visible = false;
+        true
     }
 
     pub fn read(&self, addr: u16, cgb_mode: bool) -> u8 {
@@ -99,14 +77,9 @@ mod tests {
             assert_eq!(s.cycles_to_next_event(), cycles);
             assert!(!s.advance(cycles - 1));
             assert_ne!(s.read(0xFF02, cgb) & 0x80, 0);
-            assert!(!s.advance(1));
+            assert!(s.advance(1));
             assert_eq!(s.read(0xFF01, cgb), 0xFF);
             assert_eq!(s.read(0xFF02, cgb) & 0x80, 0);
-            // CPU が受け付けるのは、IF に見えた 1 M-cycle 後
-            assert!(s.irq_visible());
-            assert_eq!(s.cycles_to_next_event(), 1);
-            assert!(s.advance(1));
-            assert!(!s.irq_visible());
             assert_eq!(s.cycles_to_next_event(), u32::MAX);
         }
     }
@@ -130,7 +103,7 @@ mod tests {
             for step in 0..40 {
                 let irq = (0..chunk).fold(false, |irq, _| b.advance(1) | irq);
                 assert_eq!(a.advance(chunk), irq, "chunk={chunk} step={step}");
-                assert_eq!((a.irq_visible(), a.cycles_to_next_event()), (b.irq_visible(), b.cycles_to_next_event()));
+                assert_eq!(a.cycles_to_next_event(), b.cycles_to_next_event());
             }
         }
     }

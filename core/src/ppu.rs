@@ -385,8 +385,8 @@ pub struct Ppu {
     /// 行末にある 2 回の LY=WY の比較のうち、レジスタが書かれる前に済ませた回数
     wy_checks: u8,
     cycle: u8,
-    /// 直前の M-cycle で起きた割り込み（IF のビット）。IF を読めば見えるが、CPU が受け付けるのは次の M-cycle から
-    irqs_visible: u8,
+    /// 直前の M-cycle で起きた割り込み（IF のビット）。次の M-cycle で CPU が受け付けられるようになる
+    raised_irqs: u8,
     /// CPU が受け付ける VBlank 割り込みがあるか
     vblank_irq: bool,
     /// CPU が受け付ける STAT 割り込みがあるか
@@ -500,7 +500,7 @@ impl Ppu {
             line_wx_min: 0,
             stopped_window_dots: 0,
             wy_checks: 0,
-            irqs_visible: 0,
+            raised_irqs: 0,
             lyc_compare_delay: false,
             mode2_line: false,
             vblank_irq: false,
@@ -1265,7 +1265,7 @@ impl Ppu {
             // 行末を通らない 0 行目の比較は、ON にした瞬間に行われる
             self.compare_wy(0);
             self.update_stat_line(0);
-            self.accept_visible_irqs();
+            self.accept_raised_irqs();
         }
     }
 
@@ -1495,7 +1495,7 @@ impl Ppu {
         self.stat = self.stat & !LYC_EQ_LY | if matches { LYC_EQ_LY } else { 0 };
         let level = self.stat_level(self.stat, matches);
         if !self.stat_line && (level || self.stat & pulse != 0) {
-            self.irqs_visible |= STAT_IRQ;
+            self.raised_irqs |= STAT_IRQ;
         }
         self.stat_line = level;
     }
@@ -1545,7 +1545,7 @@ impl Ppu {
         }
         if halted && self.stat_irq && self.halted_cpu_wakes_late() {
             self.stat_irq = false;
-            self.irqs_visible |= STAT_IRQ;
+            self.raised_irqs |= STAT_IRQ;
         }
         let vblank = core::mem::take(&mut self.vblank_irq);
         let stat = core::mem::take(&mut self.stat_irq);
@@ -1565,34 +1565,11 @@ impl Ppu {
             && (self.cgb_mode || matches!(self.hblank_dot, 1 | 2))
     }
 
-    /// IF を読むと見える、まだ CPU が受け付けない割り込み。
-    pub fn irqs_visible_early(&self) -> u8 {
-        self.irqs_visible
-    }
-
-    /// IF の `mask` のビットへの書き込み。まだ CPU が受け付けていない割り込みは、書いた値に置き換わる。
-    pub fn on_if_write(&mut self, mask: u8) {
-        self.irqs_visible &= !mask;
-        if mask & STAT_IRQ != 0 && self.hblank_irq_delay {
-            self.stat_line = true;
-        }
-    }
-
-    /// CPU が IF を消した次の M-cycle。VBlank と、LY が変わってから起きる STAT 割り込みと、M-cycle の最初のドットで
-    /// 起きる HBlank 割り込みは、まだ消える（gambatte の `ly0`・`m1`・`lyc153int_m2irq`・`irq_precedence` にある
-    /// `late_retrigger` と `late_m0irq_retrigger` による推定）。
-    pub fn finish_acknowledging_irq(&mut self, mask: u8) {
-        let hblank_starts = self.hblank_dot == 0 && self.hblank_remaining() == self.hblank_cycles();
-        if self.mode != Mode::HBlank || hblank_starts {
-            self.irqs_visible &= !mask;
-        }
-    }
-
-    /// IF に見えている割り込みを、CPU が受け付けるようにする。
+    /// 直前の M-cycle で起きた割り込みを、CPU が受け付けられるようにする。
     #[inline(always)]
-    fn accept_visible_irqs(&mut self) {
-        if self.irqs_visible != 0 {
-            let irqs = core::mem::take(&mut self.irqs_visible);
+    fn accept_raised_irqs(&mut self) {
+        if self.raised_irqs != 0 {
+            let irqs = core::mem::take(&mut self.raised_irqs);
             self.vblank_irq |= irqs & VBLANK_IRQ != 0;
             self.stat_irq |= irqs & STAT_IRQ != 0;
         }
@@ -1601,7 +1578,7 @@ impl Ppu {
     /// 次の PPU モード遷移（描画/HBlank/VBlank 境界）か、CPU が割り込みを受け付けるまでの通常 M-cycle 数。
     #[inline(always)]
     pub fn cycles_to_next_event(&self) -> u32 {
-        if self.irqs_visible != 0 { 1 } else { self.cycle as u32 }
+        if self.raised_irqs != 0 { 1 } else { self.cycle as u32 }
     }
 
     /// 次のモード遷移を命令の途中でまたいではいけないか。
@@ -1624,7 +1601,7 @@ impl Ppu {
         if n == 0 {
             return false;
         }
-        self.accept_visible_irqs();
+        self.accept_raised_irqs();
         let c = self.cycle as u32;
         if n < c {
             self.cycle = (c - n) as u8;
@@ -1634,14 +1611,14 @@ impl Ppu {
         let vsync = self.step_mode();
         if overshoot > 0 {
             self.cycle -= overshoot as u8;
-            self.accept_visible_irqs();
+            self.accept_raised_irqs();
         }
         vsync
     }
 
     #[inline(always)]
     pub fn emulate_cycle(&mut self) -> bool {
-        self.accept_visible_irqs();
+        self.accept_raised_irqs();
         self.cycle -= 1;
         self.cycle == 0 && self.step_mode()
     }
@@ -1667,7 +1644,7 @@ impl Ppu {
                 self.splits_line_end = false;
                 self.cycle = 1;
                 if !self.stat_line {
-                    self.irqs_visible = STAT_IRQ;
+                    self.raised_irqs = STAT_IRQ;
                 }
                 // 直後の LY=LYC は、割り込み線が続くので割り込みにならない
                 self.mode2_line = true;
@@ -1687,7 +1664,7 @@ impl Ppu {
                     self.cycle = 114;
                     self.window_line_counter = 0;
                     self.window_triggered = false;
-                    self.irqs_visible |= VBLANK_IRQ;
+                    self.raised_irqs |= VBLANK_IRQ;
                 }
             }
             // LY は 153 行目の最初の 1 M-cycle だけ 153 になり、残りは VBlank のまま 0 を返す
@@ -1738,9 +1715,9 @@ impl Ppu {
             }
         }
         self.update_stat_line(pulse);
-        if self.irqs_visible != 0 && self.double_speed {
-            // 倍速では、IF に見える時刻と受け付ける時刻をまだ分けていない
-            self.accept_visible_irqs();
+        if self.raised_irqs != 0 && self.double_speed {
+            // 倍速では遅らせない
+            self.accept_raised_irqs();
         }
 
         is_vsync
@@ -2420,69 +2397,39 @@ mod tests {
         assert_eq!(color_edges(0, &[(20, 0xFF40, 0x99)]), [80]);
     }
 
-    /// LCD ON から `STAT` の `enable` による割り込みが、IF に見えるまでと、受け付けられるまでの M-cycle 数（2 行目以降）。
-    fn stat_irq_times(double_speed: bool, halted: bool, enable: u8) -> (u32, u32) {
+    /// LCD ON から `STAT` の `enable` による割り込みが起きるまでの M-cycle 数（2 行目以降）。
+    fn stat_irq_times(double_speed: bool, halted: bool, enable: u8) -> u32 {
         let mut ppu = lcd_on();
         ppu.set_double_speed(double_speed);
         ppu.write(0xFF45, 2);
         advance_one_by_one(&mut ppu, 114 + 1);
         ppu.write(0xFF41, enable);
         ppu.take_irqs(false);
-        let mut visible = None;
-        for now in 116.. {
-            ppu.emulate_cycle();
-            let taken = ppu.take_irqs(halted) & STAT_IRQ != 0;
-            if taken || ppu.irqs_visible_early() & STAT_IRQ != 0 {
-                visible.get_or_insert(now);
-            }
-            if taken {
-                return (visible.unwrap(), now);
-            }
-        }
-        unreachable!()
+        (116..)
+            .find(|_| {
+                ppu.emulate_cycle();
+                ppu.take_irqs(halted) & STAT_IRQ != 0
+            })
+            .unwrap()
     }
 
-    /// 割り込みは、IF に見えた 1 M-cycle 後に受け付けられる。モード 2 は LY=LYC より 1 M-cycle 早いが、
-    /// HALT 中の CPU は同時に受け付ける。
+    /// モード 2 の割り込みは LY=LYC より 1 M-cycle 早いが、
+    /// HALT 中の CPU が起きるのは同時になる。
     #[test]
-    fn stat_irqs_are_visible_one_cycle_before_they_are_taken() {
+    fn mode2_irq_comes_one_cycle_before_lyc_irq_unless_halted() {
         for halted in [false, true] {
-            assert_eq!(stat_irq_times(false, halted, LYC_EQ_LY_INT), (228, 229));
-            assert_eq!(stat_irq_times(true, halted, LYC_EQ_LY_INT), (228, 228), "倍速では同時");
-            assert_eq!(stat_irq_times(true, halted, OAM_SCAN_INT), (228, 228), "倍速では同時");
+            assert_eq!(stat_irq_times(false, halted, LYC_EQ_LY_INT), 229);
+            assert_eq!(stat_irq_times(true, halted, LYC_EQ_LY_INT), 228, "倍速では同時");
+            assert_eq!(stat_irq_times(true, halted, OAM_SCAN_INT), 228, "倍速では同時");
         }
-        assert_eq!(stat_irq_times(false, false, OAM_SCAN_INT), (227, 228));
-        assert_eq!(stat_irq_times(false, true, OAM_SCAN_INT), (227, 229));
+        assert_eq!(stat_irq_times(false, false, OAM_SCAN_INT), 228);
+        assert_eq!(stat_irq_times(false, true, OAM_SCAN_INT), 229);
         // 両方とも有効なら、後の LY=LYC は続いた割り込み線に隠れる
         let mut ppu = lcd_on();
         ppu.write(0xFF45, 1);
         ppu.write(0xFF41, OAM_SCAN_INT | LYC_EQ_LY_INT);
         ppu.take_irqs(false);
         assert_eq!(count_stat_irqs(&mut ppu, 114 + 50), 1);
-    }
-
-    /// VBlank も同じで、受け付けられる前に IF を書くか、CPU が IF を消すと、要求は取り消される。
-    #[test]
-    fn irqs_can_be_cancelled_before_they_are_taken() {
-        type Cancel = fn(&mut Ppu);
-        let cases: [(Cancel, u8); 5] = [
-            (|_| {}, VBLANK_IRQ | STAT_IRQ),
-            (|ppu| ppu.on_if_write(0xFF), 0),
-            (|ppu| ppu.on_if_write(VBLANK_IRQ), STAT_IRQ),
-            (|ppu| ppu.on_if_write(STAT_IRQ), VBLANK_IRQ),
-            (|ppu| ppu.finish_acknowledging_irq(STAT_IRQ), VBLANK_IRQ),
-        ];
-        for (cancel, taken) in cases {
-            let mut ppu = lcd_on();
-            ppu.write(0xFF41, VBLANK_INT);
-            ppu.take_irqs(false);
-            advance_one_by_one(&mut ppu, 114 * 144);
-            assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (VBLANK_IRQ | STAT_IRQ, 0));
-            assert_eq!(ppu.cycles_to_next_event(), 1, "高速パスも、受け付ける時刻で止まる");
-            cancel(&mut ppu);
-            ppu.emulate_cycle();
-            assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (0, taken));
-        }
     }
 
     #[test]
@@ -2566,12 +2513,11 @@ mod tests {
         }
     }
 
-    /// HBlank 割り込みは、CPU が受け付ける 1 M-cycle 前から IF に見え、その間に IF へ書けば取り消せる。
-    /// 時刻は SCX の端数で変わる。HALT 中の CPU が起きるまでの遅れは、端数と機種で変わる。
+    /// HBlank 割り込みの時刻は SCX の端数で変わる。HALT 中の CPU が起きるまでの遅れは、端数と機種で変わる。
     #[test]
     fn hblank_irq_timing_depends_on_scx_and_halt() {
-        // HBlank に入ってから、IF に見えるまでと、受け付けられるまでの M-cycle 数
-        let times = |scx, cgb, halted, clear_if| {
+        // HBlank に入ってから、割り込みが起きるまでの M-cycle 数
+        let time = |scx, cgb, halted| {
             let mut ppu = lcd_on();
             ppu.cgb_mode = cgb;
             ppu.write(0xFF43, scx);
@@ -2583,31 +2529,16 @@ mod tests {
             while ppu.mode == Mode::Drawing {
                 ppu.emulate_cycle();
             }
-            let mut visible = None;
-            for now in 0..5 {
-                if ppu.take_irqs(halted) != 0 {
-                    return (visible, Some(now));
-                }
-                if ppu.irqs_visible_early() != 0 {
-                    visible.get_or_insert(now);
-                    if clear_if {
-                        ppu.on_if_write(0xFF);
-                    }
-                }
+            (0..5).find(|_| {
+                let irq = ppu.take_irqs(halted) != 0;
                 ppu.emulate_cycle();
-            }
-            (visible, None)
+                irq
+            })
         };
-        // (SCX, IF に見える, 通常, DMG の HALT, CGB の HALT)
-        for (scx, visible, running, dmg, cgb) in
-            [(0, 0, 1, 1, 2), (1, 0, 1, 2, 2), (2, 0, 1, 2, 2), (3, 1, 2, 2, 3), (4, 0, 1, 1, 2)]
-        {
-            for is_cgb in [false, true] {
-                assert_eq!(times(scx, is_cgb, false, false), (Some(visible), Some(running)), "scx={scx}");
-                assert_eq!(times(scx, is_cgb, false, true), (Some(visible), None), "scx={scx}");
-            }
-            assert_eq!(times(scx, false, true, false), (Some(visible), Some(dmg)), "scx={scx}");
-            assert_eq!(times(scx, true, true, false), (Some(visible), Some(cgb)), "scx={scx}");
+        // (SCX, 通常, DMG の HALT, CGB の HALT)
+        for (scx, running, dmg, cgb) in [(0, 1, 1, 2), (1, 1, 2, 2), (2, 1, 2, 2), (3, 2, 2, 3), (4, 1, 1, 2)] {
+            assert_eq!([time(scx, false, false), time(scx, true, false)], [Some(running); 2], "scx={scx}");
+            assert_eq!([time(scx, false, true), time(scx, true, true)], [Some(dmg), Some(cgb)], "scx={scx}");
         }
     }
 

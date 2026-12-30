@@ -39,6 +39,7 @@
 //! | HBlank DMA は、HBlank に入ったときに実行していた命令が終わってから送る。それまでの書き込みは、そのブロックに間に合う | gambatte `dma` の `hdma_late_destl` / `hdma_late_length` / `hdma_late_wrambank` |
 //! | LY が変わるのと同じ M-cycle に、LYC を今の行から次の行の番号へ変えると、割り込みが起きない | gambatte `lycEnable` の `ff45_enable_weirdpoint` / `lyc153_late_ff45_enable` |
 //! | CGB では、行の境目や HBlank の始まりと同じ M-cycle に STAT か LYC へ書いても、そこでの割り込みに間に合わない。LYC はさらに 1 M-cycle 遅れて効く。DMG と同じく、書いた M-cycle から効くものとして扱う | gambatte `lycEnable` / `m0enable` / `m1` / `m2enable` の、DMG と CGB で期待値が違うもの |
+//! | 割り込みは IF に見えた 1 M-cycle 後に受け付けられ、その間に IF を書くか、割り込みに応じると取り消される。IF に立つのと受け付けは同時とし、PPU の割り込みは受け付ける時刻に、タイマーとシリアルは要求の時刻に合わせる | gambatte `ly0` / `m1` / `m2int_m0irq` / `tima` / `irq_precedence` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!

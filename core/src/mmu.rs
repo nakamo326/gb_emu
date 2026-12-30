@@ -53,10 +53,8 @@ pub trait MemoryBus {
         self.write(addr, val as u8);
     }
     fn if_(&self) -> u8;
-    /// CPU が `bit` の割り込みを受け付けた。IF に見えるだけで、まだ受け付けられない要求も消える。
+    /// CPU が `bit` の割り込みを受け付けた。
     fn acknowledge_irq(&mut self, bit: u8);
-    /// [`Self::acknowledge_irq`] の次の M-cycle。
-    fn finish_acknowledging_irq(&mut self, bit: u8);
     fn ie(&self) -> u8;
     /// 速度の切り替えが準備されているか（KEY1 bit0）。
     fn speed_switch_requested(&self) -> bool;
@@ -456,11 +454,7 @@ impl<C: CartridgeBus> Mmu<C> {
             0xFF00 => self.joypad.read(),
             0xFF01 | 0xFF02 => self.serial.read(addr, self.cgb_mode),
             0xFF04..=0xFF07 => self.timer.read(addr),
-            0xFF0F => {
-                let timer = (self.timer.irq_visible() as u8) << 2;
-                let serial = (self.serial.irq_visible() as u8) << 3;
-                self.if_ | self.ppu.irqs_visible_early() | timer | serial | 0xE0 // 上位3bitは常に1
-            }
+            0xFF0F => self.if_ | 0xE0, // 上位3bitは常に1
             0xFF10..=0xFF3F => self.apu.read(addr),
             0xFF46 => self.oam_dma.page(),
             // CGB 専用レジスタは DMG には存在しない
@@ -562,12 +556,7 @@ impl<C: CartridgeBus> Mmu<C> {
             }
             0xFF04 => self.reset_div(self.double_speed()),
             0xFF05..=0xFF07 => self.timer.write(addr, val),
-            0xFF0F => {
-                self.if_ = val & 0x1F;
-                self.ppu.on_if_write(0xFF);
-                self.timer.on_if_write();
-                self.serial.on_if_write();
-            }
+            0xFF0F => self.if_ = val & 0x1F,
             0xFF10..=0xFF3F => self.apu.write(addr, val),
             0xFF46 => self.oam_dma.start(val),
             0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => {
@@ -757,21 +746,6 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     #[inline(always)]
     fn acknowledge_irq(&mut self, bit: u8) {
         self.if_ &= !(1 << bit);
-        match bit {
-            0 | 1 => self.ppu.on_if_write(1 << bit),
-            2 => self.timer.on_if_write(),
-            3 => self.serial.on_if_write(),
-            _ => {}
-        }
-    }
-    /// CGB では、タイマーとシリアルの要求がもう 1 M-cycle 消え続ける（gambatte の
-    /// `tc00_irq_late_retrigger` と `start_wait_trigger_int8_read_if` による推定）。
-    fn finish_acknowledging_irq(&mut self, bit: u8) {
-        match bit {
-            0 | 1 => self.ppu.finish_acknowledging_irq(1 << bit),
-            2 | 3 if self.cgb_mode => self.acknowledge_irq(bit),
-            _ => {}
-        }
     }
     #[inline(always)]
     fn ie(&self) -> u8 {

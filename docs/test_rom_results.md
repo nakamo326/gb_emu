@@ -97,46 +97,46 @@ Pixels that differ from the reference image, out of 23,040.
 | `cgbpal_m3` | – | 35 / 44 |
 | `display_startstate` | 4 / 4 | 10 / 10 |
 | `div` | 2 / 2 | 6 / 6 |
-| `dma` | – | 142 / 229 |
+| `dma` | – | 141 / 229 |
 | `dmgpalette_during_m3` | 14 / 17 | – |
-| `enable_display` | 58 / 68 | 94 / 116 |
-| `halt` | 73 / 75 | 77 / 83 |
-| `irq_precedence` | 20 / 20 | 35 / 44 |
-| `lcd_offset` | – | 36 / 62 |
+| `enable_display` | 52 / 68 | 88 / 116 |
+| `halt` | 67 / 75 | 73 / 83 |
+| `irq_precedence` | 14 / 20 | 29 / 44 |
+| `lcd_offset` | – | 33 / 62 |
 | `lcdirq_precedence` | 31 / 31 | 31 / 31 |
-| `ly0` | 33 / 33 | 48 / 63 |
-| `lyc0int_m0irq` | 2 / 2 | 3 / 4 |
-| `lyc153int_m2irq` | 6 / 6 | 8 / 10 |
+| `ly0` | 24 / 33 | 39 / 63 |
+| `lyc0int_m0irq` | 1 / 2 | 2 / 4 |
+| `lyc153int_m2irq` | 3 / 6 | 5 / 10 |
 | `lycEnable` | 74 / 78 | 105 / 147 |
 | `lycint_ly` | 2 / 2 | 3 / 4 |
 | `lycint_lycflag` | 4 / 4 | 6 / 8 |
-| `lycint_lycirq` | 2 / 2 | 2 / 2 |
+| `lycint_lycirq` | 1 / 2 | 1 / 2 |
 | `lycint_m0stat` | 2 / 2 | 3 / 4 |
-| `lycm2int` | 9 / 9 | 9 / 9 |
+| `lycm2int` | 6 / 9 | 6 / 9 |
 | `lywrite` | 4 / 4 | 4 / 4 |
-| `m0enable` | 68 / 69 | 73 / 98 |
-| `m0int_m0irq` | 2 / 2 | 2 / 2 |
+| `m0enable` | 68 / 69 | 72 / 98 |
+| `m0int_m0irq` | 1 / 2 | 1 / 2 |
 | `m0int_m0stat` | 4 / 4 | 6 / 8 |
 | `m0int_m3stat` | 2 / 2 | 3 / 4 |
-| `m1` | 61 / 61 | 84 / 109 |
-| `m2enable` | 42 / 42 | 53 / 78 |
-| `m2int_m0irq` | 32 / 32 | 38 / 40 |
+| `m1` | 52 / 61 | 75 / 109 |
+| `m2enable` | 40 / 42 | 51 / 78 |
+| `m2int_m0irq` | 20 / 32 | 26 / 40 |
 | `m2int_m0stat` | 2 / 2 | 4 / 4 |
-| `m2int_m2irq` | 6 / 6 | 9 / 12 |
+| `m2int_m2irq` | 3 / 6 | 6 / 12 |
 | `m2int_m2stat` | 2 / 2 | 6 / 6 |
 | `m2int_m3stat` | 10 / 10 | 24 / 31 |
-| `miscmstatirq` | 138 / 139 | 130 / 140 |
+| `miscmstatirq` | 135 / 139 | 127 / 140 |
 | `oam_access` | 22 / 24 | 38 / 45 |
 | `oamdma` | 143 / 393 | 130 / 418 |
 | `scx_during_m3` | 17 / 44 | 21 / 97 |
 | `scy` | 1 / 24 | 2 / 43 |
 | `serial` | 19 / 36 | 24 / 46 |
 | `sound` | 127 / 139 | 143 / 161 |
-| `speedchange` | 2 / 2 | 189 / 242 |
-| `sprites` | 74 / 96 | 294 / 380 |
-| `tima` | 113 / 113 | 119 / 119 |
+| `speedchange` | 2 / 2 | 183 / 242 |
+| `sprites` | 73 / 96 | 293 / 380 |
+| `tima` | 63 / 113 | 65 / 119 |
 | `undef_ops` | 10 / 10 | 10 / 10 |
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
-| `window` | 187 / 203 | 236 / 273 |
-| **Total** | **1474 / 1873** | **2367 / 3349** |
+| `window` | 184 / 203 | 235 / 273 |
+| **Total** | **1355 / 1873** | **2237 / 3349** |

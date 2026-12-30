@@ -489,32 +489,6 @@ mod tests {
         }
     }
 
-    /// 割り込みに応じている間に次の要求が IF に見えると、IF を消す M-cycle までに見えたものは一緒に消える。
-    /// タイマーの要求では、CGB のほうが 1 M-cycle 長く消える。
-    #[test]
-    fn acknowledging_timer_irq_clears_requests_that_just_became_visible() {
-        for cgb in [false, true] {
-            for visible_at in 2..=8 {
-                let (mut c, mut m) = setup(&[]);
-                m.set_cgb_mode(cgb);
-                c.ime = true;
-                m.ie = 0x04;
-                m.if_ = 0x04;
-                // 1024 M-cycle 周期で、`visible_at` M-cycle 目の終わりに要求が見えるようにする
-                m.timer.set_counter(1024 - (visible_at - 1));
-                m.write(0xFF05, 0xFF);
-                m.write(0xFF07, 0x04);
-                for cycle in 1..=10 {
-                    c.emulate_cycle(&mut m);
-                    m.if_ |= (m.timer.emulate_cycle() as u8) << 2;
-                    assert!(cycle != visible_at || m.timer.irq_visible());
-                }
-                let last_cleared = if cgb { 4 } else { 3 };
-                assert_eq!(m.if_ & 0x04 != 0, visible_at > last_cleared, "cgb={cgb} visible_at={visible_at}");
-            }
-        }
-    }
-
     #[test]
     fn repeated_ei_does_not_postpone_interrupt() {
         let (mut c, mut m) = setup(&[0xFB, 0xFB, 0xFB]); // EI; EI; EI
