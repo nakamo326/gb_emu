@@ -218,9 +218,6 @@ struct BgTiles {
 
 /// `dst` をタイル 1 行ずつ (8px 単位) で埋める。BG と Window の共通処理。
 /// `MASK` はスプライトのある行でだけ必要になる `mask` を生成するか。
-///
-/// VRAM を 1 本の配列として索引すると、Cortex-M7 ではレジスタが足りず退避が増えて遅くなる。
-/// 128bit 単位の書き込みは 0.2% しか縮まず、`unsafe` を増やすほどではない（いずれも m7_bench で計測）。
 fn draw_tiles<const CGB: bool, const MASK: bool, const PALETTES: usize>(
     vram: &[[u8; 0x2000]; 2],
     pairs: &[[u32; 16]; PALETTES],
@@ -229,12 +226,30 @@ fn draw_tiles<const CGB: bool, const MASK: bool, const PALETTES: usize>(
     dst: &mut [u16],
     mask: &mut BgMask,
 ) {
-    let tiles: &[u8; 32] = vram[0][at.map_row..][..32].try_into().unwrap();
-    let attrs: &[u8; 32] = vram[1][at.map_row..][..32].try_into().unwrap();
     // unsigned (0x8000 基準): そのまま 0..=255
     // signed   (0x8800 基準): 0..=127 -> 256..=383, 128..=255 -> 128..=255
-    let bias: u8 = if lcdc & TILE_DATA_ADDRESSING_MODE != 0 { 0 } else { 0x80 };
-    let row = at.row << 1;
+    if lcdc & TILE_DATA_ADDRESSING_MODE != 0 {
+        draw_biased_tiles::<CGB, MASK, PALETTES, 0>(vram, pairs, at, dst, mask);
+    } else {
+        draw_biased_tiles::<CGB, MASK, PALETTES, 0x80>(vram, pairs, at, dst, mask);
+    }
+}
+
+/// [`draw_tiles`] の本体。タイル番号の補正 `BIAS` を定数にして、ループで使うレジスタを空ける。
+///
+/// VRAM を 1 本の配列として索引すると、Cortex-M7 ではレジスタが足りず退避が増えて遅くなる。
+/// 128bit 単位の書き込みは 0.2% しか縮まず、`unsafe` を増やすほどではない（いずれも m7_bench で計測）。
+fn draw_biased_tiles<const CGB: bool, const MASK: bool, const PALETTES: usize, const BIAS: u8>(
+    vram: &[[u8; 0x2000]; 2],
+    pairs: &[[u32; 16]; PALETTES],
+    at: TileCursor,
+    dst: &mut [u16],
+    mask: &mut BgMask,
+) {
+    let tiles: &[u8; 32] = vram[0][at.map_row..][..32].try_into().unwrap();
+    let attrs: &[u8; 32] = vram[1][at.map_row..][..32].try_into().unwrap();
+    // `& 7` で番地が必ずバンクに収まり、境界検査が消える
+    let row = (at.row & 7) << 1;
     let mut col = at.col;
 
     let masks = mask.opaque[1..].iter_mut().zip(mask.front[1..].iter_mut());
@@ -243,7 +258,7 @@ fn draw_tiles<const CGB: bool, const MASK: bool, const PALETTES: usize>(
         col += 1;
         let attr = if CGB { attrs[c] } else { 0 };
         let row = if attr & 0x40 != 0 { row ^ 14 } else { row };
-        let addr = ((((tiles[c] ^ bias) as usize + bias as usize) << 4) | row) & 0x1FFE;
+        let addr = (((tiles[c] ^ BIAS) as usize + BIAS as usize) << 4) | row;
         let bank = &vram[(attr >> 3 & 1) as usize];
         let mut v = u16::from_le_bytes([bank[addr], bank[addr + 1]]) as u32;
         if attr & 0x20 != 0 {
