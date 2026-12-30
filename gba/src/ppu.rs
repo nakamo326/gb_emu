@@ -115,6 +115,39 @@ pub struct Ppu {
     win_v_init: bool,
 }
 
+/// `$ppu` から [`PpuRenderView`] を作る。`framebuffer` を同時に可変で借りられるよう、
+/// メソッドにせずフィールドごとに借りる。
+macro_rules! render_view {
+    ($ppu:ident) => {
+        PpuRenderView {
+            vram: &$ppu.vram[..],
+            oam: &$ppu.oam[..],
+            pal_u16: &$ppu.pal_u16,
+            #[cfg(feature = "rgb565-output")]
+            pal_painter: &$ppu.pal_out,
+            #[cfg(not(feature = "rgb565-output"))]
+            pal_painter: &$ppu.pal_u16,
+            dispcnt: $ppu.dispcnt,
+            bgcnt: $ppu.bgcnt,
+            bghofs: $ppu.bghofs,
+            bgvofs: $ppu.bgvofs,
+            bgpa: $ppu.bgpa,
+            bgpc: $ppu.bgpc,
+            bgx_int: $ppu.bgx_int,
+            bgy_int: $ppu.bgy_int,
+            win0h: $ppu.win0h,
+            win1h: $ppu.win1h,
+            win0_in_v: $ppu.win0_in_v,
+            win1_in_v: $ppu.win1_in_v,
+            winin: $ppu.winin,
+            winout: $ppu.winout,
+            bldcnt: $ppu.bldcnt,
+            bldalpha: $ppu.bldalpha,
+            bldy: $ppu.bldy,
+        }
+    };
+}
+
 impl Ppu {
     #[cfg(feature = "alloc")]
     pub fn new() -> Self {
@@ -430,34 +463,7 @@ impl Ppu {
     /// 内部フレームバッファの `ly` 行目へゼロコピー描画する。
     #[cfg(not(feature = "scanline-only"))]
     fn render_scanline_to_fb(&mut self, ly: usize) {
-        #[cfg(feature = "rgb565-output")]
-        let pal_painter = &self.pal_out;
-        #[cfg(not(feature = "rgb565-output"))]
-        let pal_painter = &self.pal_u16;
-
-        let view = PpuRenderView {
-            vram: &self.vram[..],
-            oam: &self.oam[..],
-            pal_u16: &self.pal_u16,
-            pal_painter,
-            dispcnt: self.dispcnt,
-            bgcnt: self.bgcnt,
-            bghofs: self.bghofs,
-            bgvofs: self.bgvofs,
-            bgpa: self.bgpa,
-            bgpc: self.bgpc,
-            bgx_int: self.bgx_int,
-            bgy_int: self.bgy_int,
-            win0h: self.win0h,
-            win1h: self.win1h,
-            win0_in_v: self.win0_in_v,
-            win1_in_v: self.win1_in_v,
-            winin: self.winin,
-            winout: self.winout,
-            bldcnt: self.bldcnt,
-            bldalpha: self.bldalpha,
-            bldy: self.bldy,
-        };
+        let view = render_view!(self);
         let fb_row: &mut [u16; WIDTH] =
             (&mut self.framebuffer[ly * WIDTH..ly * WIDTH + WIDTH]).try_into().unwrap();
         view.render_scanline(ly, fb_row);
@@ -465,34 +471,7 @@ impl Ppu {
 
     /// 任意の 1 ラインバッファ (240px) へ現在状態の `ly` 行目を描画する。
     pub fn render_scanline_into(&self, ly: usize, out: &mut [u16; WIDTH]) {
-        #[cfg(feature = "rgb565-output")]
-        let pal_painter = &self.pal_out;
-        #[cfg(not(feature = "rgb565-output"))]
-        let pal_painter = &self.pal_u16;
-
-        let view = PpuRenderView {
-            vram: &self.vram[..],
-            oam: &self.oam[..],
-            pal_u16: &self.pal_u16,
-            pal_painter,
-            dispcnt: self.dispcnt,
-            bgcnt: self.bgcnt,
-            bghofs: self.bghofs,
-            bgvofs: self.bgvofs,
-            bgpa: self.bgpa,
-            bgpc: self.bgpc,
-            bgx_int: self.bgx_int,
-            bgy_int: self.bgy_int,
-            win0h: self.win0h,
-            win1h: self.win1h,
-            win0_in_v: self.win0_in_v,
-            win1_in_v: self.win1_in_v,
-            winin: self.winin,
-            winout: self.winout,
-            bldcnt: self.bldcnt,
-            bldalpha: self.bldalpha,
-            bldy: self.bldy,
-        };
+        let view = render_view!(self);
         view.render_scanline(ly, out);
     }
 }
