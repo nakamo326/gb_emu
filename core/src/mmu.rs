@@ -580,7 +580,11 @@ impl<C: CartridgeBus> Mmu<C> {
             0xFF00 => self.joypad.read(),
             0xFF01 | 0xFF02 => self.serial.read(addr, self.cgb_mode),
             0xFF04..=0xFF07 => self.timer.read(addr),
-            0xFF0F => self.if_ | self.ppu.irqs_visible_early() | 0xE0, // 上位3bitは常に1
+            0xFF0F => {
+                let timer = (self.timer.irq_visible() as u8) << 2;
+                let serial = (self.serial.irq_visible() as u8) << 3;
+                self.if_ | self.ppu.irqs_visible_early() | timer | serial | 0xE0 // 上位3bitは常に1
+            }
             0xFF10..=0xFF3F => self.apu.read(addr),
             0xFF46 => self.oam_dma.page(),
             // CGB 専用レジスタは DMG には存在しない
@@ -686,6 +690,8 @@ impl<C: CartridgeBus> Mmu<C> {
             0xFF0F => {
                 self.if_ = val & 0x1F;
                 self.ppu.on_if_write();
+                self.timer.on_if_write();
+                self.serial.on_if_write();
             }
             0xFF10..=0xFF3F => self.apu.write(addr, val),
             0xFF46 => self.oam_dma.start(val),

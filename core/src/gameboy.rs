@@ -303,8 +303,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         let to_cpu_clocked = self
             .mmu
             .timer
-            .cycles_to_irq()
-            .min(self.mmu.serial.cycles_to_irq())
+            .cycles_to_next_event()
+            .min(self.mmu.serial.cycles_to_next_event())
             .min(self.mmu.oam_dma.cycles_to_next_event());
         let ppu_av = self.mmu.ppu.cycles_to_next_event();
         let to_ppu = if ds {
