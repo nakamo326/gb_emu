@@ -23,6 +23,12 @@
 //! | CGB の 0xFEA0–0xFEFF を、欠けのない RAM として扱う。実機では機種ごとに一部のビットが欠けるか、番地で決まる値が読める | なし |
 //! | CGB での DMG 互換モード、SGB がない | mooneye の `-C` / `-S` 系 |
 //!
+//! 次の動作は、原因が分かっていて再現もできるが、ゲームに影響する経路を説明できないので取り入れない。
+//!
+//! | 再現しない動作 | 不合格になる主な ROM |
+//! |---|---|
+//! | CH1 のスイープのオーバーフローは 1 M-cycle 遅れて効く。DIV-APU のエッジと同じ M-cycle（CGB では直前も）のトリガーは、エッジの後の扱いになる | gambatte `sound` の `init_reset_sweep_counter_timing` / `init_reset_env_counter_timing` |
+//!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!
 //! [game-boy-test-roms v7.0]: https://github.com/c-sp/game-boy-test-roms/releases/tag/v7.0
