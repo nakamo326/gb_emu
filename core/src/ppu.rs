@@ -345,7 +345,7 @@ pub struct Ppu {
     wy_checks: u8,
     cycle: u8,
     /// VBlank 割り込み要求フラグ
-    pub vblank_irq: bool,
+    vblank_irq: bool,
     /// STAT 割り込み要求フラグ
     pub stat_irq: bool,
     /// STAT 割り込み線のレベル。各要因の OR で、立ち上がりだけが割り込みになる
@@ -924,18 +924,17 @@ impl Ppu {
         dots as u8
     }
 
-    /// Window の分を合わせて、モード 3 が最短より延びる M-cycle 数。
-    fn count_drawing_extra(&self) -> u8 {
+    /// Window の分を合わせて、モード 3 が最短より延びるドット数。
+    fn extra_dots(&self) -> u8 {
         let window = self.line_wx.is_some() || self.window_will_start();
-        let window_dots = self.stopped_window_dots + if window { WINDOW_START_DOTS } else { 0 };
-        (self.fetch_dots + window_dots) / 4
+        self.fetch_dots + self.stopped_window_dots + if window { WINDOW_START_DOTS } else { 0 }
     }
 
     /// 行の途中で Window の設定が変わったときに、モード 3 の残りを合わせる。
     fn update_drawing_extra(&mut self) {
         if self.mode == Mode::Drawing {
             let elapsed = self.drawing_cycles() - self.cycle;
-            self.drawing_extra = self.count_drawing_extra();
+            self.drawing_extra = self.extra_dots() / 4;
             // すでに過ぎた時刻までは縮められない
             let short = (elapsed + 1).saturating_sub(self.drawing_cycles());
             self.drawing_extra += short;
@@ -1301,6 +1300,14 @@ impl Ppu {
         !self.stat_line && self.stat_level(self.stat, val)
     }
 
+    /// 起きた割り込みを IF のビットで取り出す。
+    #[inline(always)]
+    pub fn take_irqs(&mut self) -> u8 {
+        let vblank = core::mem::take(&mut self.vblank_irq);
+        let stat = core::mem::take(&mut self.stat_irq);
+        vblank as u8 | (stat as u8) << 1
+    }
+
     /// 次の PPU モード遷移（描画/HBlank/VBlank 境界）までの通常 M-cycle 数。
     #[inline(always)]
     pub fn cycles_to_next_event(&self) -> u32 {
@@ -1406,7 +1413,7 @@ impl Ppu {
                 self.starting = false;
                 self.mode = Mode::Drawing;
                 self.fetch_dots = self.count_fetch_dots();
-                self.drawing_extra = self.count_drawing_extra();
+                self.drawing_extra = self.extra_dots() / 4;
                 self.cycle = self.drawing_cycles();
             }
             Mode::Drawing => {

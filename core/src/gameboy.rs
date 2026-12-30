@@ -174,14 +174,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 quit = self.finish_vsync(pending_apu);
                 frame_ready = true;
             }
-            if self.mmu.ppu.vblank_irq {
-                self.mmu.ppu.vblank_irq = false;
-                self.mmu.if_ |= 0x01;
-            }
-            if self.mmu.ppu.stat_irq {
-                self.mmu.ppu.stat_irq = false;
-                self.mmu.if_ |= 0x02;
-            }
+            self.mmu.if_ |= self.mmu.ppu.take_irqs();
             if self.mmu.ppu.hblank_trigger {
                 self.step_hblank_dma(pending_apu);
             }
@@ -264,14 +257,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 self.mmu.ppu.hblank_trigger = false;
                 if self.mmu.ppu.emulate_cycle() {
                     let quit = self.finish_vsync(pending_apu);
-                    if self.mmu.ppu.vblank_irq {
-                        self.mmu.ppu.vblank_irq = false;
-                        self.mmu.if_ |= 0x01;
-                    }
-                    if self.mmu.ppu.stat_irq {
-                        self.mmu.ppu.stat_irq = false;
-                        self.mmu.if_ |= 0x02;
-                    }
+                    self.mmu.if_ |= self.mmu.ppu.take_irqs();
                     if self.mmu.ppu.hblank_trigger {
                         self.step_hblank_dma(pending_apu);
                     }
@@ -281,14 +267,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                         double_speed: self.mmu.double_speed(),
                     });
                 }
-                if self.mmu.ppu.vblank_irq {
-                    self.mmu.ppu.vblank_irq = false;
-                    self.mmu.if_ |= 0x01;
-                }
-                if self.mmu.ppu.stat_irq {
-                    self.mmu.ppu.stat_irq = false;
-                    self.mmu.if_ |= 0x02;
-                }
+                self.mmu.if_ |= self.mmu.ppu.take_irqs();
                 if self.mmu.ppu.hblank_trigger {
                     self.step_hblank_dma(pending_apu);
                 }
@@ -481,14 +460,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             self.mmu.update_joypad(&btn);
             result.frame_ready = true;
         }
-        if self.mmu.ppu.vblank_irq {
-            self.mmu.ppu.vblank_irq = false;
-            self.mmu.if_ |= 0x01;
-        }
-        if self.mmu.ppu.stat_irq {
-            self.mmu.ppu.stat_irq = false;
-            self.mmu.if_ |= 0x02;
-        }
+        self.mmu.if_ |= self.mmu.ppu.take_irqs();
 
         // HBlank DMA の 16 バイトブロック転送（PPU が HBlank に入ったタイミング）
         if self.mmu.ppu.hblank_trigger {
