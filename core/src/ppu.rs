@@ -278,6 +278,9 @@ fn draw_biased_tiles<const CGB: bool, const MASK: bool, const PALETTES: usize, c
 /// Window の開始時に、タイルを読み直す間だけ画素の出力が止まるドット数。
 const WINDOW_START_DOTS: u8 = 6;
 
+/// Window に関わるレジスタへの書き込みが、WX との比較に届くまでのドット数。実機との画素の差が最も少なくなる値。
+const WX_WRITE_DOTS: i32 = 2;
+
 /// スプライトのタイルを読む間に、画素の出力が止まるドット数の計算。
 struct SpriteDelays {
     fine_x: u8,
@@ -848,20 +851,6 @@ impl Ppu {
         self.window_enabled() && (self.line_wx_min..167).contains(&self.wx)
     }
 
-    /// WX がこの値より小さい Window は、画素 `x` を出力中に `addr` を書いても間に合わない。
-    /// 書いた値が比較に届くまでの時間はレジスタごとに違う（gambatte の期待値による）。
-    fn wx_limit(&self, x: i32, addr: u16) -> i32 {
-        let enabled = self.lcdc & WINDOW_ENABLE != 0;
-        let dots = match (addr, self.cgb_mode) {
-            (0xFF40, false) if enabled => 4,
-            (0xFF40, false) => 5,
-            (0xFF40, true) if enabled => 3,
-            (_, false) => 3,
-            (_, true) => 2,
-        };
-        x + FIRST_PIXEL_DOTS + 1 - dots
-    }
-
     /// `addr` が `val` に変わる前に、もう変わらない左側を今の設定で描いておく。
     #[cold]
     #[inline(never)]
@@ -870,7 +859,8 @@ impl Ppu {
         let output_x = self.output_x();
         let lcdc = if addr == 0xFF40 { self.lcdc ^ val } else { 0 };
         let controls_window = matches!(addr, 0xFF4A | 0xFF4B) || lcdc & WINDOW_ENABLE != 0;
-        let wx_limit = self.wx_limit(output_x, if controls_window { addr } else { 0xFF4B });
+        // WX がこの値より小さい Window は、もう始まっているか、この書き込みが間に合わない
+        let wx_limit = output_x + FIRST_PIXEL_DOTS - WX_WRITE_DOTS;
         if self.line_wx.is_none() {
             if self.window_will_start() && (self.wx as i32) < wx_limit {
                 self.line_wx = Some(self.wx);
@@ -892,7 +882,7 @@ impl Ppu {
             0xFF40 if lcdc & (BG_TILE_MAP | WINDOW_TILE_MAP) != 0 => from_next_tile(7),
             0xFF40 if lcdc & TILE_DATA_ADDRESSING_MODE != 0 => from_next_tile(4),
             0xFF40 if lcdc & WINDOW_ENABLE != 0 && self.line_wx.is_some() => {
-                from_next_tile(if self.cgb_mode { 9 } else { 7 })
+                from_next_tile(7)
             }
             0xFF40 if lcdc & WINDOW_ENABLE != 0 => x,
             0xFF40 => x + 1,
@@ -909,7 +899,7 @@ impl Ppu {
                 skip: skip as u8,
                 col: (((self.scx as i32 - skip) >> 3) - (self.scx >> 3) as i32) as u8,
             };
-            let stopped = output_x + FIRST_PIXEL_DOTS - wx as i32 - if self.cgb_mode { 2 } else { 0 };
+            let stopped = output_x + FIRST_PIXEL_DOTS - wx as i32;
             self.stopped_window_dots += stopped.clamp(0, WINDOW_START_DOTS as i32) as u8;
             self.count_window_line();
         }

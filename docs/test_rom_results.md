@@ -65,7 +65,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `m3_lcdc_tile_sel_change` | 1318 |
 | `m3_lcdc_tile_sel_win_change` | 1464 |
 | `m3_lcdc_win_en_change_multiple` | 0 |
-| `m3_lcdc_win_en_change_multiple_wx` | 21 |
+| `m3_lcdc_win_en_change_multiple_wx` | 326 |
 | `m3_lcdc_win_map_change` | 940 |
 | `m3_obp0_change` | 432 |
 | `m3_scx_high_5_bits` | 12 |
@@ -77,7 +77,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `m3_wx_4_change_sprites` | 10 |
 | `m3_wx_5_change` | 638 |
 | `m3_wx_6_change` | 0 |
-| **Total** | **11336** |
+| **Total** | **11641** |
 
 ## rtc3test (MBC3 clock)
 
@@ -138,5 +138,5 @@ Pixels that differ from the reference image, out of 23,040.
 | `undef_ops` | 10 / 10 | 10 / 10 |
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
-| `window` | 178 / 203 | 215 / 273 |
-| **Total** | **1325 / 1873** | **2188 / 3349** |
+| `window` | 175 / 203 | 203 / 273 |
+| **Total** | **1322 / 1873** | **2176 / 3349** |
