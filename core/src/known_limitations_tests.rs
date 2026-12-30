@@ -24,7 +24,7 @@
 //! | TAC の下位 2bit が 0 でないとき、倍速の切り替えで TIMA が 1 M-cycle 進まない | gambatte `speedchange` の `tima01`–`tima03` |
 //! | HALT と HBlank が同時に始まったとき、その回の HBlank DMA を送らない | gambatte `dma` の `hdma_late_m0halt` |
 //! | DMG の OAM 破壊バグがない | blargg `oam_bug` |
-//! | OAM DMA の転送中も PPU は OAM を読め、スプライトが消えない | gambatte `oamdma` の `late_sp` / `late_halt_stat`、strikethrough |
+//! | モード 3 の間に OAM DMA が転送中でも、スプライトのタイル番号と属性が化けない | strikethrough |
 //! | HDMA と OAM DMA が重なっても競合しない | gambatte `dma` の `hdma_transition_oamdma`、`oamdma` の `hdmasrc0000` |
 //! | CGB の 0xFEA0–0xFEFF を、欠けのない RAM として扱う。実機では機種ごとに一部のビットが欠けるか、番地で決まる値が読める | なし |
 //! | CGB での DMG 互換モード、SGB がない | mooneye の `-C` / `-S` 系 |

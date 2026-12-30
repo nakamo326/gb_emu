@@ -297,19 +297,24 @@ impl<C: CartridgeBus> Mmu<C> {
         self.cart.cancel_prefetch();
     }
 
-    /// OAM DMA を `n` M-cycle 進める。CPU が同じ M-cycle に行うアクセスより後に呼ぶ。
+    /// OAM DMA を `n` M-cycle 進める。CPU が同じ M-cycle に行うアクセスより後、PPU を進める前に呼ぶ。
+    /// `ppu_half_cycles` は、PPU が最後に進んでから `n` M-cycle 後までの長さ（通常速度の 0.5 M-cycle 単位）。
     #[inline(always)]
-    pub fn advance_oam_dma(&mut self, n: u32) {
+    pub fn advance_oam_dma(&mut self, n: u32, ppu_half_cycles: u32) {
         if self.oam_dma.is_busy() {
-            self.run_oam_dma(n);
+            self.run_oam_dma(n, ppu_half_cycles);
         }
     }
 
     #[inline(never)]
-    fn run_oam_dma(&mut self, mut cycles: u32) {
+    fn run_oam_dma(&mut self, mut cycles: u32, ppu_half_cycles: u32) {
         while cycles > 0 {
             let source = self.oam_dma.source();
+            let was_transferring = self.oam_dma.is_transferring();
             let (n, mut positions) = self.oam_dma.advance(cycles);
+            if self.oam_dma.is_transferring() != was_transferring {
+                self.ppu.set_oam_dma_transferring(!was_transferring, ppu_half_cycles);
+            }
             cycles -= n;
             // 競合は 1 M-cycle ずつ進めているときにだけ起こる
             if let Some(val) = self.oam_dma.take_replaced() {
@@ -1018,7 +1023,7 @@ mod tests {
             mmu.write(addr, if addr < 0xD000 { 0x76 } else { 0x87 });
         }
         mmu.write(0xFF46, page);
-        mmu.advance_oam_dma(2 + position);
+        mmu.advance_oam_dma(2 + position, 0);
         mmu
     }
 
@@ -1032,9 +1037,9 @@ mod tests {
         assert_eq!((oam(&mmu, 9), oam(&mmu, 10)), (0x76, 0x00));
         // HRAM からは転送元を変えられ、続きのバイトから反映される
         mmu.write(0xFF46, 0xD0);
-        mmu.advance_oam_dma(2);
+        mmu.advance_oam_dma(2, 0);
         assert_eq!((oam(&mmu, 10), oam(&mmu, 11), oam(&mmu, 12)), (0x76, 0x87, 0x00));
-        mmu.advance_oam_dma(160);
+        mmu.advance_oam_dma(160, 0);
         assert_eq!((oam(&mmu, 0), oam(&mmu, 159)), (0x87, 0x87));
         assert_eq!(mmu.read(0xFE00), 0x87);
     }
@@ -1067,9 +1072,9 @@ mod tests {
             let mut mmu = transferring(cgb, page, 10);
             let ctx = format!("cgb={cgb} page={page:#04x} addr={addr:#06x}");
             assert_eq!(mmu.read(addr), read, "{ctx}");
-            mmu.advance_oam_dma(1);
+            mmu.advance_oam_dma(1, 0);
             assert_eq!(oam(&mmu, 10), transferred, "{ctx}");
-            mmu.advance_oam_dma(200);
+            mmu.advance_oam_dma(200, 0);
             assert_eq!(mmu.read(0xD123), 0x87, "{ctx}: 転送後は元に戻る");
         }
     }
@@ -1089,10 +1094,10 @@ mod tests {
         ] {
             let mut mmu = transferring(cgb, page, 10);
             mmu.write(addr, 0xF0);
-            mmu.advance_oam_dma(1);
+            mmu.advance_oam_dma(1, 0);
             let ctx = format!("cgb={cgb} page={page:#04x} addr={addr:#06x}");
             assert_eq!(oam(&mmu, 10), transferred, "{ctx}");
-            mmu.advance_oam_dma(200);
+            mmu.advance_oam_dma(200, 0);
             assert_eq!(mmu.read(addr), kept, "{ctx}");
         }
     }
@@ -1101,7 +1106,7 @@ mod tests {
     fn bank_switch_takes_effect_from_the_next_transferred_byte() {
         let mut mmu = transferring(true, 0xD0, 10);
         mmu.write(0xFF70, 2);
-        mmu.advance_oam_dma(2);
+        mmu.advance_oam_dma(2, 0);
         assert_eq!((oam(&mmu, 10), oam(&mmu, 11)), (0x87, 0x00));
     }
 
@@ -1117,10 +1122,10 @@ mod tests {
             assert_eq!(read(&mmu), expected);
 
             mmu.write(0xFF46, 0xC0);
-            mmu.advance_oam_dma(2);
+            mmu.advance_oam_dma(2, 0);
             mmu.write(0xFEA0, 0x56);
             assert_eq!(read(&mmu), [0xFF, 0xFF]);
-            mmu.advance_oam_dma(160);
+            mmu.advance_oam_dma(160, 0);
             assert_eq!(read(&mmu), expected);
 
             mmu.write(0xFF40, 0x80);
