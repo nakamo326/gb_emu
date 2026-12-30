@@ -74,6 +74,8 @@ const EXPAND_2BPP: [u16; 256] = {
 /// 1 行の M-cycle 数と、そのうちモード 2 の分
 const LINE_CYCLES: u8 = 114;
 const OAM_SCAN_CYCLES: u8 = 20;
+/// 153 行目の LY が 153 を返す M-cycle 数。残りは VBlank のまま 0 を返す
+const LAST_LINE_CYCLES: u8 = 2;
 
 /// モード 3 の開始から左端の画素が出るまでのドット数（SCX の端数を除く）。
 /// CPU の書き込みは M-cycle 単位でしか位置が決まらないため、[`Ppu::draw_before_write`] の補正値と合わせて、
@@ -393,8 +395,6 @@ pub struct Ppu {
     pub stat_irq: bool,
     /// STAT 割り込み線のレベル。各要因の OR で、立ち上がりだけが割り込みになる
     stat_line: bool,
-    /// 153 行目で LY が 0 に戻ってから、LYC と比べられるまでの 1 M-cycle の間か
-    lyc_compare_delay: bool,
     /// 行末の 1 M-cycle の間、モード 2 の要因が割り込み線を立てているか
     mode2_line: bool,
     /// LCD を止めてから経過した行数（LCD 動作中は 0）
@@ -501,7 +501,6 @@ impl Ppu {
             stopped_window_dots: 0,
             wy_checks: 0,
             raised_irqs: 0,
-            lyc_compare_delay: false,
             mode2_line: false,
             vblank_irq: false,
             stat_irq: false,
@@ -620,9 +619,6 @@ impl Ppu {
                 _ => 0x00,
             },
             0xFF40 => self.lcdc,
-            0xFF41 if self.cycle == 1 && self.lyc_released() => {
-                0x80 | self.stat & !LYC_EQ_LY | self.visible_mode() as u8
-            }
             0xFF41 => 0x80 | self.stat | self.visible_mode() as u8,
             0xFF42 => self.scy,
             0xFF43 => self.scx,
@@ -1244,7 +1240,6 @@ impl Ppu {
         self.reset_line();
         self.hblank_irq_delay = false;
         self.splits_line_end = false;
-        self.lyc_compare_delay = false;
         self.mode2_line = false;
         self.window_line_counter = 0;
         self.window_triggered = false;
@@ -1298,7 +1293,7 @@ impl Ppu {
             }
     }
 
-    /// CPU から見える LY。モード 1・2 と LY=LYC より 1 M-cycle 早く変わる（gambatte の `lycint_ly` などによる推定）。
+    /// CPU から見える LY。行の境目の 1 M-cycle 前に次の行へ変わる（mooneye の `hblank_ly_scx_timing-GS`）。
     fn visible_ly(&self) -> u8 {
         match self.ly {
             ly if !self.ly_is_changing() => ly,
@@ -1317,13 +1312,6 @@ impl Ppu {
                 Mode::VBlank => self.ly != 0,
                 Mode::OAMScan | Mode::Drawing => false,
             }
-    }
-
-    /// 次の行の LY が見えてから LYC と比べられるまでの間で、LY=LYC がどの値でも成立しないか
-    /// （gambatte の `lycint_lycflag` による推定）。153 行目が終わるときは、[`Self::lyc_compare_delay`] で扱う。
-    #[inline(always)]
-    fn lyc_released(&self) -> bool {
-        self.ly_is_changing() && self.ly != 153
     }
 
     /// CGB のパレット RAM を CPU から読み書きできないか。モード 3 の間は、PPU が色を引くのに使っている。
@@ -1436,7 +1424,7 @@ impl Ppu {
     }
 
     fn matches_lyc(&self, lyc: u8) -> bool {
-        self.ly == lyc && !self.lyc_compare_delay && !self.lyc_released()
+        self.ly == lyc
     }
 
     fn compare_lyc(&mut self) {
@@ -1462,7 +1450,7 @@ impl Ppu {
         stat & mode_int != 0 || (stat & LYC_EQ_LY_INT != 0 && matches_lyc)
     }
 
-    /// 行の境目の直前に、LY=LYC と、0–142 行目ではモード 0 の要因が外れる（[`Self::lyc_released`]）。
+    /// 行の境目で、LY=LYC と、0–142 行目ではモード 0 の要因が一瞬外れる。
     /// 次の行で要因が成立すれば、もう一度割り込みになる（gambatte の `lycint143_m1irq` と `ff41_disable` による推定）。
     fn release_stat_line(&mut self) {
         if !self.double_speed {
@@ -1478,8 +1466,7 @@ impl Ppu {
 
     /// モードか LY が変わった後に呼び、割り込み線の立ち上がりを検出する。`pulse` は一瞬だけ立つ要因。
     fn update_stat_line(&mut self, pulse: u8) {
-        // 行の境目の後なので、[`Self::lyc_released`] ではない
-        let matches = self.ly == self.lyc && !self.lyc_compare_delay;
+        let matches = self.ly == self.lyc;
         self.stat = self.stat & !LYC_EQ_LY | if matches { LYC_EQ_LY } else { 0 };
         let level = self.stat_level(self.stat, matches);
         if !self.stat_line && (level || self.stat & pulse != 0) {
@@ -1657,10 +1644,6 @@ impl Ppu {
             }
             // LY は 153 行目の最初の 1 M-cycle だけ 153 になり、残りは VBlank のまま 0 を返す
             Mode::VBlank => match self.ly {
-                0 if self.lyc_compare_delay => {
-                    self.lyc_compare_delay = false;
-                    self.cycle = 112;
-                }
                 0 => {
                     if self.wy_checks == 0 {
                         self.compare_wy(0);
@@ -1673,13 +1656,12 @@ impl Ppu {
                 }
                 153 => {
                     self.ly = 0;
-                    self.lyc_compare_delay = !self.double_speed;
-                    self.cycle = if self.lyc_compare_delay { 1 } else { 113 };
+                    self.cycle = LINE_CYCLES - LAST_LINE_CYCLES;
                 }
                 _ => {
                     self.release_stat_line();
                     self.ly += 1;
-                    self.cycle = if self.ly == 153 { 1 } else { 114 };
+                    self.cycle = if self.ly == 153 { LAST_LINE_CYCLES } else { LINE_CYCLES };
                 }
             },
             Mode::OAMScan => {
@@ -2436,28 +2418,6 @@ mod tests {
         assert_eq!(seen(1), (2, 0));
     }
 
-    /// LY が変わってから行が始まるまでの 1 M-cycle は、LYC がどの値でも LY=LYC にならない。
-    #[test]
-    fn lyc_matches_nothing_while_ly_changes() {
-        for (time, lyc, expected) in [
-            (114 * 2 - 2, 1, true),
-            (114 * 2 - 1, 1, false),
-            (114 * 2 - 1, 2, false),
-            (114 * 2, 2, true),
-            // 153 行目の LY はすぐ 0 に戻るが、LYC とは 153、比較なし、0 の順に比べられる
-            (114 * 153 - 1, 153, false),
-            (114 * 153, 153, true),
-            (114 * 153 + 1, 153, false),
-            (114 * 153 + 1, 0, false),
-            (114 * 153 + 2, 0, true),
-        ] {
-            let mut ppu = lcd_on();
-            ppu.write(0xFF45, lyc);
-            advance_one_by_one(&mut ppu, time);
-            assert_eq!(ppu.read(0xFF41) & LYC_EQ_LY != 0, expected, "time={time} lyc={lyc}");
-        }
-    }
-
     /// パレット RAM は、STAT に見えるモード 3 より CPU の 1 M-cycle だけ遅れて閉じ、同じだけ遅れて開く。
     #[test]
     fn palette_ram_is_locked_one_cpu_cycle_after_mode_3() {
@@ -2709,15 +2669,17 @@ mod tests {
     }
 
     #[test]
-    fn ly_reads_153_for_one_cycle_then_0() {
+    fn ly_reads_153_for_two_cycles_then_0() {
         let mut ppu = lcd_on();
         count_stat_irqs(&mut ppu, 114 * 153 - 2);
         assert_eq!(ppu.read(0xFF44), 152);
         count_stat_irqs(&mut ppu, 1);
         assert_eq!(ppu.read(0xFF44), 153);
         count_stat_irqs(&mut ppu, 1);
+        assert_eq!(ppu.read(0xFF44), 153);
+        count_stat_irqs(&mut ppu, 1);
         assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 1));
-        count_stat_irqs(&mut ppu, 113);
+        count_stat_irqs(&mut ppu, 112);
         assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 1));
         count_stat_irqs(&mut ppu, 1);
         assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 2));

@@ -99,17 +99,17 @@ Pixels that differ from the reference image, out of 23,040.
 | `div` | 2 / 2 | 6 / 6 |
 | `dma` | – | 142 / 229 |
 | `dmgpalette_during_m3` | 14 / 17 | – |
-| `enable_display` | 51 / 68 | 87 / 116 |
+| `enable_display` | 49 / 68 | 85 / 116 |
 | `halt` | 67 / 75 | 73 / 83 |
 | `irq_precedence` | 14 / 20 | 29 / 44 |
-| `lcd_offset` | – | 34 / 62 |
+| `lcd_offset` | – | 38 / 62 |
 | `lcdirq_precedence` | 31 / 31 | 31 / 31 |
-| `ly0` | 23 / 33 | 38 / 63 |
+| `ly0` | 20 / 33 | 35 / 63 |
 | `lyc0int_m0irq` | 1 / 2 | 2 / 4 |
 | `lyc153int_m2irq` | 3 / 6 | 5 / 10 |
-| `lycEnable` | 74 / 78 | 105 / 147 |
+| `lycEnable` | 71 / 78 | 99 / 147 |
 | `lycint_ly` | 2 / 2 | 3 / 4 |
-| `lycint_lycflag` | 4 / 4 | 6 / 8 |
+| `lycint_lycflag` | 3 / 4 | 5 / 8 |
 | `lycint_lycirq` | 1 / 2 | 1 / 2 |
 | `lycint_m0stat` | 2 / 2 | 3 / 4 |
 | `lycm2int` | 6 / 9 | 6 / 9 |
@@ -119,7 +119,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `m0int_m0stat` | 4 / 4 | 6 / 8 |
 | `m0int_m3stat` | 2 / 2 | 3 / 4 |
 | `m1` | 52 / 61 | 75 / 109 |
-| `m2enable` | 40 / 42 | 51 / 78 |
+| `m2enable` | 40 / 42 | 52 / 78 |
 | `m2int_m0irq` | 20 / 32 | 26 / 40 |
 | `m2int_m0stat` | 2 / 2 | 4 / 4 |
 | `m2int_m2irq` | 3 / 6 | 6 / 12 |
@@ -139,4 +139,4 @@ Pixels that differ from the reference image, out of 23,040.
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 184 / 203 | 235 / 273 |
-| **Total** | **1353 / 1873** | **2238 / 3349** |
+| **Total** | **1344 / 1873** | **2231 / 3349** |

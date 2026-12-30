@@ -42,6 +42,7 @@
 //! | 割り込みは IF に見えた 1 M-cycle 後に受け付けられ、その間に IF を書くか、割り込みに応じると取り消される。IF に立つのと受け付けは同時とし、PPU の割り込みは受け付ける時刻に、タイマーとシリアルは要求の時刻に合わせる | gambatte `ly0` / `m1` / `m2int_m0irq` / `tima` / `irq_precedence` |
 //! | HALT からタイマー・シリアル・Joypad の割り込みで起きるときは、1 M-cycle 余分にかかる | gambatte `tima` |
 //! | VBlank の最後の 1 M-cycle は、STAT にモード 0 が見える | gambatte `ly0` の `lycint152_ly0stat`、`enable_display` の `frame1_m2stat_count` |
+//! | LY が変わる 1 M-cycle の間は、LYC がどの値でも LY=LYC にならない。153 行目では、LY が 0 に戻ってから LYC と比べられるまでにも間がある。LY の 153 が 1 M-cycle 長く見えるものとして、割り込みの時刻だけを合わせる | gambatte `lycEnable` / `ly0` / `lycint_lycflag` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!
