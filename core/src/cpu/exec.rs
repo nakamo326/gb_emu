@@ -1126,6 +1126,9 @@ pub(crate) fn exec_halt<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
 }
 
 /// 速度の切り替えにかかる M-cycle 数（切り替え後の速度で数える）。通常速度なら約 31 ms、倍速なら約 16 ms。
+///
+/// Pan Docs は 2050 M-cycle (8200 T-cycle) とするが、実機で確かめられた gambatte の `speedchange` は、この値でないと合格しない
+/// （`speedchange2_ly44_m3_ly_1` は、切り替えの間に LY が進む量を測る）。SameBoy も、ほぼ同じ 0x20008 T-cycle としている。
 const SPEED_SWITCH_CYCLES: u32 = 0x8001;
 
 /// STOP。速度の切り替え（KEY1 bit0 が立っている CGB）以外は再現せず、何もしない。

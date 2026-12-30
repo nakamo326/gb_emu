@@ -1276,6 +1276,9 @@ impl Ppu {
 
     /// LY=WY の比較。行の先頭と、WY か LCDC を書いたときに行う。
     /// 一度でも一致すれば、以後 WY を変えても次の VBlank まで Window は出続ける。
+    ///
+    /// Pan Docs は、CGB では LCDC で Window を無効にすると一致が取り消されるとするが、実機ではそうならない（gambatte の
+    /// `wxA6_wy01_weoff_ly02_weon_ly60` は、WY の行を過ぎてから有効に戻しても Window が出る）。
     #[inline(always)]
     fn compare_wy(&mut self) {
         self.window_triggered |= self.lcdc & WINDOW_ENABLE != 0 && self.ly == self.wy;
