@@ -377,8 +377,6 @@ pub struct Ppu {
     line_wx: Option<u8>,
     /// WX がこの値より小さい Window は、位置を通り過ぎたためこの行ではもう始まらない
     line_wx_min: u8,
-    /// この行の途中で無効になった Window が、画素の出力を止めたドット数
-    stopped_window_dots: u8,
     cycle: u8,
     /// 直前の M-cycle で起きた割り込み（IF のビット）。次の M-cycle で CPU が受け付けられるようになる
     raised_irqs: u8,
@@ -489,7 +487,6 @@ impl Ppu {
             line_bg: BgTiles { skip: 0, col: 0 },
             line_wx: None,
             line_wx_min: 0,
-            stopped_window_dots: 0,
             raised_irqs: 0,
             mode2_line: false,
             vblank_irq: false,
@@ -836,7 +833,7 @@ impl Ppu {
             }
             x = left.max(x - delays.add(s.x) as i32);
         }
-        x - self.stopped_window_dots as i32
+        x
     }
 
     /// Window が有効で、LY=WY になった後か。
@@ -891,16 +888,12 @@ impl Ppu {
             _ => x,
         };
         self.draw_until(end.clamp(0, LCD_WIDTH as i32) as u8);
-        if lcdc & WINDOW_ENABLE != 0
-            && let Some(wx) = self.line_wx.take()
-        {
+        if lcdc & WINDOW_ENABLE != 0 && self.line_wx.take().is_some() {
             // 残りの BG は、Window のタイルの並びのまま続く
             self.line_bg = BgTiles {
                 skip: skip as u8,
                 col: (((self.scx as i32 - skip) >> 3) - (self.scx >> 3) as i32) as u8,
             };
-            let stopped = output_x + FIRST_PIXEL_DOTS - wx as i32;
-            self.stopped_window_dots += stopped.clamp(0, WINDOW_START_DOTS as i32) as u8;
             self.count_window_line();
         }
     }
@@ -970,7 +963,7 @@ impl Ppu {
         let window = self.line_wx.is_some() || self.window_will_start();
         // DMG では、右端の 1 画素だけに出る Window はモード 3 を延ばさない（gambatte の期待値による）
         let window = window && (self.cgb_mode || self.line_wx.unwrap_or(self.wx) != 166);
-        self.fetch_dots + self.stopped_window_dots + if window { WINDOW_START_DOTS } else { 0 }
+        self.fetch_dots + if window { WINDOW_START_DOTS } else { 0 }
     }
 
     /// 行の途中で Window の設定が変わったときに、モード 3 の残りを合わせる。
@@ -1016,7 +1009,6 @@ impl Ppu {
         self.drawn = 0;
         self.line_wx = None;
         self.line_wx_min = 0;
-        self.stopped_window_dots = 0;
     }
 
     /// 現在の走査線を、BG を `bg` の並びで、Window を `wx` から始めるものとして描画する。
@@ -2442,7 +2434,7 @@ mod tests {
         now
     }
 
-    /// Window が始まる前に消すか動かすと、モード 3 は延びない。時刻は gambatte の `late_disable` などによる。
+    /// Window が始まる前に動かすか、行の途中で消すと、モード 3 は延びない。
     #[test]
     fn mode3_length_follows_window_changes() {
         for (cgb, base) in [(false, 43), (true, 43)] {
@@ -2453,10 +2445,10 @@ mod tests {
             assert_eq!(length(255, &[(2, 0xFF4B, 7)]), 1);
             assert_eq!(length(255, &[(3, 0xFF4B, 7)]), 0);
             assert_eq!(length(7, &[(2, 0xFF40, 0x91)]), 0);
-            assert_eq!(length(7, &[(4, 0xFF40, 0x91)]), 1);
+            assert_eq!(length(7, &[(4, 0xFF40, 0x91)]), 0);
             assert_eq!(length(7, &[(0, 0xFF40, 0x91), (2, 0xFF40, 0xB1)]), 1);
             assert_eq!(length(7, &[(0, 0xFF40, 0x91), (3, 0xFF40, 0xB1)]), 0);
-            assert_eq!(length(47, &[(20, 0xFF40, 0x91), (22, 0xFF4B, 120), (24, 0xFF40, 0xB1)]), 3);
+            assert_eq!(length(47, &[(20, 0xFF40, 0x91), (22, 0xFF4B, 120), (24, 0xFF40, 0xB1)]), 1);
             // 行の終わり際に書いても、モード 3 は書き込みより前には終わらない
             assert_eq!(length(165, &[(base, 0xFF4B, 255)]), 1);
         }

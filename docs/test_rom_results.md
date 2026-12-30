@@ -138,5 +138,5 @@ Pixels that differ from the reference image, out of 23,040.
 | `undef_ops` | 10 / 10 | 10 / 10 |
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
-| `window` | 175 / 203 | 203 / 273 |
-| **Total** | **1322 / 1873** | **2176 / 3349** |
+| `window` | 152 / 203 | 192 / 273 |
+| **Total** | **1299 / 1873** | **2165 / 3349** |
