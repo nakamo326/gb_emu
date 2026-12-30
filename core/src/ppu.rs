@@ -1274,8 +1274,6 @@ impl Ppu {
     fn visible_mode(&self) -> Mode {
         if self.first_line && self.mode == Mode::OAMScan {
             Mode::HBlank
-        } else if self.ends_vblank() {
-            Mode::HBlank
         } else {
             self.mode
         }
@@ -1298,16 +1296,6 @@ impl Ppu {
                 Mode::VBlank => self.ly == 144 && self.cycle == LINE_CYCLES,
                 Mode::HBlank | Mode::Drawing => false,
             }
-    }
-
-    /// VBlank の最後の 1 M-cycle か。STAT にはモード 0 が見える（gambatte の `ly0stat` と `m2stat_count` による推定）。
-    #[inline(always)]
-    fn ends_vblank(&self) -> bool {
-        self.cycle == 1
-            && self.mode == Mode::VBlank
-            && self.ly == 0
-            && !self.lyc_compare_delay
-            && !self.double_speed
     }
 
     /// CPU から見える LY。モード 1・2 と LY=LYC より 1 M-cycle 早く変わる（gambatte の `lycint_ly` などによる推定）。
@@ -2730,7 +2718,7 @@ mod tests {
         count_stat_irqs(&mut ppu, 1);
         assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 1));
         count_stat_irqs(&mut ppu, 113);
-        assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 0), "VBlank の最後だけモード 0 に見える");
+        assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 1));
         count_stat_irqs(&mut ppu, 1);
         assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 2));
     }
