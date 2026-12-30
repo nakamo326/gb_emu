@@ -64,6 +64,11 @@ impl Gba {
 
     #[inline(always)]
     fn step_inner<F: FnMut(&mut Ppu, u32) -> PpuEvents>(&mut self, mut step_ppu: F) -> bool {
+        // 割り込みがもう来ていれば、HALT はすぐに解ける
+        if self.bus.halt_request {
+            self.bus.halt_request = false;
+            self.cpu.halted = true;
+        }
         let pending = self.bus.ie & self.bus.if_ != 0;
         if pending {
             self.cpu.halted = false;
@@ -80,10 +85,6 @@ impl Gba {
                 self.cpu.halted = false;
             }
         }
-        if self.bus.halt_request {
-            self.bus.halt_request = false;
-            self.cpu.halted = true;
-        }
 
         let cycles = if self.cpu.halted {
             16 // halt 中は割り込みチェック粒度だけ時間を進める
@@ -91,9 +92,9 @@ impl Gba {
             self.cpu.step(&mut self.bus)
         };
 
-        self.bus.dma_service();
         self.bus.apu.step(cycles);
         self.bus.step_timers(cycles);
+        self.bus.dma_service();
         let ev = step_ppu(&mut self.bus.ppu, cycles);
         self.apply_ppu_events(ev)
     }
@@ -132,7 +133,12 @@ impl Gba {
     #[inline(always)]
     fn run_frame_inner<F: FnMut(&mut Ppu, u32) -> PpuEvents>(&mut self, mut step_ppu: F) {
         loop {
-            // 1. 割り込み・IntrWait・HALT 要求・保留 DMA のチェック
+            // 1. HALT 要求・割り込み・IntrWait のチェック
+            // 割り込みがもう来ていれば、HALT はすぐに解ける
+            if self.bus.halt_request {
+                self.bus.halt_request = false;
+                self.cpu.halted = true;
+            }
             let pending_irq = self.bus.ie & self.bus.if_ != 0;
             if pending_irq {
                 self.cpu.halted = false;
@@ -148,22 +154,15 @@ impl Gba {
                     self.cpu.halted = false;
                 }
             }
-            if self.bus.halt_request {
-                self.bus.halt_request = false;
-                self.cpu.halted = true;
-            }
 
             // 2. HALT 中: 16 サイクル刻みのイベント前区間を O(1) 一括ワープ
             if self.cpu.halted {
-                if self.bus.dma.pending_mask != 0 {
-                    self.bus.dma_service();
-                }
                 let dist = self
                     .bus
                     .ppu
                     .cycles_to_next_event()
                     .min(self.bus.timers.cycles_to_next_overflow());
-                if dist > 16 {
+                if dist > 16 && self.bus.dma.pending_mask == 0 {
                     // step() の 16 サイクル刻みと同じ余りになるよう 16 の倍数で境界直前までワープ
                     let warp = ((dist - 1) >> 4) << 4;
                     self.bus.apu.step(warp);
@@ -173,6 +172,7 @@ impl Gba {
                 // 境界を踏む 1 ステップ（16 サイクル）
                 self.bus.apu.step(16);
                 self.bus.step_timers(16);
+                self.bus.dma_service();
                 let ev = step_ppu(&mut self.bus.ppu, 16);
                 if self.apply_ppu_events(ev) {
                     return;
@@ -187,9 +187,9 @@ impl Gba {
                 || self.bus.dma.pending_mask != 0
             {
                 let cycles = self.cpu.step(&mut self.bus);
-                self.bus.dma_service();
                 self.bus.apu.step(cycles);
                 self.bus.step_timers(cycles);
+                self.bus.dma_service();
                 let ev = step_ppu(&mut self.bus.ppu, cycles);
                 if self.apply_ppu_events(ev) {
                     return;
@@ -208,10 +208,10 @@ impl Gba {
 
             let elapsed = self.cpu.run_batch(&mut self.bus, budget);
 
-            // バッチ終了後に DMA / Timer / PPU を一括同期
-            self.bus.dma_service();
+            // バッチ終了後に Timer / DMA / PPU を一括同期
             self.bus.apu.step(elapsed);
             self.bus.flush_timers();
+            self.bus.dma_service();
             let ev = step_ppu(&mut self.bus.ppu, elapsed);
             if self.apply_ppu_events(ev) {
                 return;

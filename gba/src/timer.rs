@@ -118,6 +118,8 @@ impl Timers {
                 t.counter = t.reload;
                 t.acc = 0;
             }
+            // 動いたまま分周比を下げても、端数が 1 カウントを超えないようにする
+            t.acc &= (1 << PRESCALE_SHIFT[(t.ctrl & 3) as usize]) - 1;
             if t.ctrl & 0x80 != 0 {
                 self.active_mask |= 1 << idx;
             } else {

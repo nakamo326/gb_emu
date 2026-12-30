@@ -263,9 +263,9 @@ fn obj_affine_set(cpu: &mut Cpu, bus: &mut Bus) {
         let (sin, cos) = (libm::sin(theta), libm::cos(theta));
         bus.write16(dst, (sx * cos * 256.0) as i32 as u16);
         bus.write16(dst.wrapping_add(offset), (-sx * sin * 256.0) as i32 as u16);
-        bus.write16(dst.wrapping_add(offset * 2), (sy * sin * 256.0) as i32 as u16);
-        bus.write16(dst.wrapping_add(offset * 3), (sy * cos * 256.0) as i32 as u16);
-        dst = dst.wrapping_add(offset * 4);
+        bus.write16(dst.wrapping_add(offset.wrapping_mul(2)), (sy * sin * 256.0) as i32 as u16);
+        bus.write16(dst.wrapping_add(offset.wrapping_mul(3)), (sy * cos * 256.0) as i32 as u16);
+        dst = dst.wrapping_add(offset.wrapping_mul(4));
     }
 }
 
