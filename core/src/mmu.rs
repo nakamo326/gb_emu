@@ -724,7 +724,7 @@ impl<C: CartridgeBus> Mmu<C> {
             0xFF05..=0xFF07 => self.timer.write(addr, val),
             0xFF0F => {
                 self.if_ = val & 0x1F;
-                self.ppu.on_if_write();
+                self.ppu.on_if_write(0xFF);
                 self.timer.on_if_write();
                 self.serial.on_if_write();
             }
@@ -926,7 +926,7 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     fn acknowledge_irq(&mut self, bit: u8) {
         self.if_ &= !(1 << bit);
         match bit {
-            1 => self.ppu.on_if_write(),
+            0 | 1 => self.ppu.on_if_write(1 << bit),
             2 => self.timer.on_if_write(),
             3 => self.serial.on_if_write(),
             _ => {}

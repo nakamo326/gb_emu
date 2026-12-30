@@ -21,6 +21,9 @@ const VBLANK_INT: u8 = 1 << 4;
 const HBLANK_INT: u8 = 1 << 3;
 const LYC_EQ_LY: u8 = 1 << 2;
 
+/// IF のビット
+const STAT_IRQ: u8 = 1 << 1;
+
 pub const LCD_WIDTH: usize = 160;
 pub const LCD_HEIGHT: usize = 144;
 
@@ -1514,9 +1517,9 @@ impl Ppu {
         ((self.hblank_irq_delay && self.hblank_irq_visible) as u8) << 1
     }
 
-    /// IF への書き込み。同じ M-cycle に起きる HBlank 割り込みは、書いた値に置き換わる。
-    pub fn on_if_write(&mut self) {
-        if self.hblank_irq_delay {
+    /// IF の `mask` のビットへの書き込み。同じ M-cycle に起きる HBlank 割り込みは、書いた値に置き換わる。
+    pub fn on_if_write(&mut self, mask: u8) {
+        if mask & STAT_IRQ != 0 && self.hblank_irq_delay {
             self.hblank_irq_visible = false;
             self.stat_line = true;
         }
@@ -2491,7 +2494,7 @@ mod tests {
                 }
                 assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (visible, 0), "scx={scx}");
                 if clear_if {
-                    ppu.on_if_write();
+                    ppu.on_if_write(0xFF);
                 }
                 ppu.emulate_cycle();
                 assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (0, if clear_if { 0 } else { 2 }));
