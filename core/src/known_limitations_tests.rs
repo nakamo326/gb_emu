@@ -26,7 +26,7 @@
 //! | DMG の OAM 破壊バグがない | blargg `oam_bug` |
 //! | OAM DMA の転送中も PPU は OAM を読め、スプライトが消えない | gambatte `oamdma` の `late_sp` / `late_halt_stat`、strikethrough |
 //! | HDMA と OAM DMA が重なっても競合しない | gambatte `dma` の `hdma_transition_oamdma`、`oamdma` の `hdmasrc0000` |
-//! | 0xFEA0–0xFEFF は常に 0xFF が読める。実機では DMG なら 0x00、CGB では機種ごとに違う | gambatte `oamdma` の `busypushFEA1` / `busypushFF01` |
+//! | CGB の 0xFEA0–0xFEFF を、欠けのない RAM として扱う。実機では機種ごとに一部のビットが欠けるか、番地で決まる値が読める | なし |
 //! | CGB での DMG 互換モード、SGB がない | mooneye の `-C` / `-S` 系 |
 //!
 //! [game-boy-test-roms v7.0]: https://github.com/c-sp/game-boy-test-roms/releases/tag/v7.0

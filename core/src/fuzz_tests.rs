@@ -220,7 +220,7 @@ fn assert_same_state(fast: &Gb, reference: &Gb, ctx: &str) {
     assert_eq!(fast.cpu_snapshot(), reference.cpu_snapshot(), "{ctx}: regs");
     let (f, r) = (fast.mmu(), reference.mmu());
     assert_eq!((f.if_, f.ie), (r.if_, r.ie), "{ctx}: IF/IE");
-    for addr in (0xC000..=0xDFFFu16).chain(0xFF00..=0xFFFE) {
+    for addr in (0xC000..=0xDFFFu16).chain(0xFEA0..=0xFFFE) {
         assert_eq!(f.read(addr), r.read(addr), "{ctx}: mem {addr:#06x}");
     }
     assert!(f.ppu.memory_snapshot() == r.ppu.memory_snapshot(), "{ctx}: VRAM/OAM");
