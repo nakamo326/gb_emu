@@ -301,7 +301,7 @@ impl<C: CartridgeBus> Mmu<C> {
     /// HBlank タイミングで 16 バイトブロックを VRAM に転送する（HBlank DMA）。
     /// PPU の hblank_trigger が立っているタイミングで GameBoy::step から呼ぶ。
     pub fn step_hblank_dma(&mut self) {
-        if !self.hdma_hblank_mode || self.hdma_remaining == 0 {
+        if !self.has_pending_hblank_dma() {
             return;
         }
         self.copy_hdma_block(self.hdma_src, self.hdma_dst);

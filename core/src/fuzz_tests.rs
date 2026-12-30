@@ -263,42 +263,47 @@ fn sum_over_seeds(seeds: &[u64], run: impl Fn(u64) -> usize + Sync) -> usize {
     })
 }
 
+const FRAMES: usize = 4;
+
+/// `step()` と `run_frame()` で同じ ROM を [`FRAMES`] フレームまで実行して突き合わせ、比べたフレーム数を返す。
+fn compare_frames(rom: &[u8], seed: u64) -> usize {
+    let mut compared = 0;
+    let mut reference = new_gb(rom);
+    let mut fast = new_gb(rom);
+
+    for frame in 0..FRAMES {
+        // LCD の ON/OFF を繰り返すとフレームが完成せず run_frame() が返らないため、先に参照側で確認する
+        let mut ran_io = false;
+        let completed = (0..200_000).any(|_| {
+            let ready = reference.step().frame_ready;
+            ran_io |= (0xFF00..=0xFF80).contains(&reference.debug_cpu().0);
+            ready
+        });
+        // I/O レジスタ自体を命令として実行した場合は比較しない。DIV や波形 RAM のように時刻で変わる値を
+        // 先読みするため run_fast では一致しないが、正規のソフトでは起きず、防ぐには全ての
+        // JP / RET に判定を足すことになるため、あえて対応しない。
+        if !completed || ran_io {
+            break;
+        }
+        assert!(fast.run_frame().frame_ready);
+        let ctx = format!("seed={seed} frame={frame}");
+        assert_same_state(&fast, &reference, &ctx);
+        assert!(fast.display_mut().0 == reference.display_mut().0, "{ctx}: framebuffer");
+        assert!(fast.audio_mut().0 == reference.audio_mut().0, "{ctx}: audio");
+        compared += 1;
+    }
+    compared
+}
+
 #[test]
 fn run_frame_matches_step_on_random_programs() {
-    const FRAMES: usize = 4;
     let (base, count) = (env_or("FUZZ_BASE", 1), env_or("FUZZ_SEEDS", default_seeds()));
     // 過去に不一致を検出したシードは常に実行する
     let seeds: Vec<u64> = [2305066, 2405829, 9002197].into_iter().chain(base..base + count).collect();
 
     let compared = sum_over_seeds(&seeds, |seed| {
-        let mut compared = 0;
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let rom = build_random_rom(&mut rng);
-        let mut reference = new_gb(&rom);
-        let mut fast = new_gb(&rom);
-
-        for frame in 0..FRAMES {
-            // LCD の ON/OFF を繰り返すとフレームが完成せず run_frame() が返らないため、先に参照側で確認する
-            let mut ran_io = false;
-            let completed = (0..200_000).any(|_| {
-                let ready = reference.step().frame_ready;
-                ran_io |= (0xFF00..=0xFF80).contains(&reference.debug_cpu().0);
-                ready
-            });
-            // I/O レジスタ自体を命令として実行した場合は比較しない。DIV や波形 RAM のように時刻で変わる値を
-            // 先読みするため run_fast では一致しないが、正規のソフトでは起きず、防ぐには全ての
-            // JP / RET に判定を足すことになるため、あえて対応しない。
-            if !completed || ran_io {
-                break;
-            }
-            assert!(fast.run_frame().frame_ready);
-            let ctx = format!("seed={seed} frame={frame}");
-            assert_same_state(&fast, &reference, &ctx);
-            assert!(fast.display_mut().0 == reference.display_mut().0, "{ctx}: framebuffer");
-            assert!(fast.audio_mut().0 == reference.audio_mut().0, "{ctx}: audio");
-            compared += 1;
-        }
-        compared
+        compare_frames(&build_random_rom(&mut rng), seed)
     });
     // 大半のシードで比較が成立していること（生成器が壊れて素通りするのを防ぐ）
     assert!(compared as u64 >= count * FRAMES as u64 / 2, "only {compared} frames compared");

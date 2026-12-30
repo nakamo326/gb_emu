@@ -198,12 +198,17 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     /// HBlank DMA を 1 ブロック進める。転送元が I/O 域なら APU レジスタも読むため、先に同期する。
     #[inline(always)]
     fn step_hblank_dma(&mut self, pending_apu: &mut u32) {
+        self.sync_apu_for_hblank_dma(pending_apu);
+        self.mmu.step_hblank_dma();
+    }
+
+    #[inline(always)]
+    fn sync_apu_for_hblank_dma(&mut self, pending_apu: &mut u32) {
         if self.mmu.hblank_dma_reads_io() && *pending_apu > 0 {
             self.mmu.cancel_cart_prefetch();
             self.mmu.apu.advance(*pending_apu, &mut self.audio);
             *pending_apu = 0;
         }
-        self.mmu.step_hblank_dma();
     }
 
     /// VSync (フレーム完成・60Hz) 時の APU フラッシュ・画面描画・入力ポーリング。
