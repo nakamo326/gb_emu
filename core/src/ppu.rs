@@ -200,6 +200,15 @@ struct TileCursor {
     row: usize,
 }
 
+/// 1 行の BG のタイルの並び。
+#[derive(Clone, Copy)]
+struct BgTiles {
+    /// 左端で捨てる画素数 (0–7)
+    skip: u8,
+    /// 左端のタイルのマップ上の列。32 で折り返す
+    col: u8,
+}
+
 /// `dst` をタイル 1 行ずつ (8px 単位) で埋める。BG と Window の共通処理。
 /// `MASK` はスプライトのある行でだけ必要になる `mask` を生成するか。
 ///
@@ -243,7 +252,7 @@ fn draw_tiles<const CGB: bool, const MASK: bool, const PALETTES: usize>(
 }
 
 /// Window の開始時に、タイルを読み直す間だけ画素の出力が止まるドット数。
-const WINDOW_START_DOTS: u32 = 6;
+const WINDOW_START_DOTS: u8 = 6;
 
 /// スプライトのタイルを読む間に、画素の出力が止まるドット数の計算。
 struct SpriteDelays {
@@ -310,6 +319,8 @@ pub struct Ppu {
     drawn: u8,
     /// この行でモード 3 が最短より延びる M-cycle 数
     drawing_extra: u8,
+    /// そのうち、SCX の端数とスプライトによる分（ドット数）
+    fetch_dots: u8,
     /// `sprite_dots` を計算したときの SCX の端数。OAM が変わったら無効値 `u8::MAX` にする
     sprite_dots_fine_x: u8,
     /// `sprite_dots` を計算したときのスプライトの集合（`oam_lines` の要素）
@@ -404,6 +415,7 @@ impl Ppu {
             window_triggered: false,
             drawn: 0,
             drawing_extra: 0,
+            fetch_dots: 0,
             sprite_dots_fine_x: u8::MAX,
             sprite_dots_set: [0; 2],
             sprite_dots: 0,
@@ -797,7 +809,8 @@ impl Ppu {
         // 1 行分を描いてから、描き終えていた部分を戻す
         let line_start = LINE_PAD + LCD_WIDTH * self.ly as usize;
         let done: [u16; LCD_WIDTH] = self.buffer[line_start..][..LCD_WIDTH].try_into().unwrap();
-        let window = self.render_line(self.line_fine_x as usize, wx as usize);
+        let bg = BgTiles { skip: self.line_fine_x, col: self.scx >> 3 };
+        let window = self.render_line(bg, wx as usize);
         self.buffer[line_start..][..start as usize].copy_from_slice(&done[..start as usize]);
 
         let window_started = window && wx < end.saturating_add(7);
@@ -824,13 +837,10 @@ impl Ppu {
         !self.cgb_mode && self.stat & HBLANK_INT != 0
     }
 
-    /// SCX の端数・Window・スプライトで、モード 3 が最短より延びる M-cycle 数。
-    fn count_drawing_extra(&mut self) -> u8 {
+    /// SCX の端数とスプライトで、モード 3 が最短より延びるドット数。
+    fn count_fetch_dots(&mut self) -> u8 {
         let fine_x = self.scx & 7;
         let mut dots = fine_x as u32;
-        if self.lcdc & WINDOW_ENABLE != 0 && self.window_triggered && self.wx < 167 {
-            dots += WINDOW_START_DOTS;
-        }
         if !self.sprite_buffer.is_empty() {
             let set = self.oam_lines[self.ly as usize];
             if self.sprite_dots_fine_x != fine_x || self.sprite_dots_set != set {
@@ -841,14 +851,21 @@ impl Ppu {
             }
             dots += self.sprite_dots;
         }
-        (dots / 4) as u8
+        dots as u8
+    }
+
+    /// Window の分を合わせて、モード 3 が最短より延びる M-cycle 数。
+    fn count_drawing_extra(&self) -> u8 {
+        let window = self.lcdc & WINDOW_ENABLE != 0 && self.window_triggered && self.wx < 167;
+        (self.fetch_dots + if window { WINDOW_START_DOTS } else { 0 }) / 4
     }
 
     /// 現在の走査線を描き終える。
     fn finish_line(&mut self) {
         let window = if self.drawn == 0 {
             self.check_window_trigger();
-            self.render_line(self.fine_x() as usize, self.wx as usize)
+            let bg = BgTiles { skip: self.scx & 7, col: self.scx >> 3 };
+            self.render_line(bg, self.wx as usize)
         } else {
             self.draw_until(LCD_WIDTH as u8);
             self.reset_line()
@@ -865,28 +882,28 @@ impl Ppu {
         core::mem::take(&mut self.line_has_window)
     }
 
-    /// 現在の走査線を、左端で `fine_x` 画素を捨て、Window を `wx` から始めるものとして描画する。
+    /// 現在の走査線を、BG を `bg` の並びで、Window を `wx` から始めるものとして描画する。
     /// Window を描いたら true を返す。
-    fn render_line(&mut self, fine_x: usize, wx: usize) -> bool {
+    fn render_line(&mut self, bg: BgTiles, wx: usize) -> bool {
         let sprites = self.lcdc & SPRITE_ENABLE != 0 && !self.sprite_buffer.is_empty();
         let mut mask = BgMask::default();
         // DMG のみ: LCDC bit0=0 で BG / Window とも無効になり、全面が色番号 0 になる。
         // CGB では bit0=0 は "BG master priority 無効" であり BG は普通に描画する（render_sprites 側で参照）。
         let window = match (self.cgb_mode, sprites) {
-            (true, true) => self.render_background::<true, true>(&mut mask, fine_x, wx),
-            (true, false) => self.render_background::<true, false>(&mut mask, fine_x, wx),
+            (true, true) => self.render_background::<true, true>(&mut mask, bg, wx),
+            (true, false) => self.render_background::<true, false>(&mut mask, bg, wx),
             (false, _) if self.lcdc & BG_WINDOW_ENABLE == 0 => {
                 let start = LINE_PAD + LCD_WIDTH * self.ly as usize;
                 self.buffer[start..start + LCD_WIDTH].fill(self.dmg_bgp_cache[0]);
                 false
             }
-            (false, true) => self.render_background::<false, true>(&mut mask, fine_x, wx),
-            (false, false) => self.render_background::<false, false>(&mut mask, fine_x, wx),
+            (false, true) => self.render_background::<false, true>(&mut mask, bg, wx),
+            (false, false) => self.render_background::<false, false>(&mut mask, bg, wx),
         };
         match (sprites, self.cgb_mode) {
             (false, _) => {}
-            (true, true) => self.render_sprites::<true>(&mask, fine_x),
-            (true, false) => self.render_sprites::<false>(&mask, fine_x),
+            (true, true) => self.render_sprites::<true>(&mask, bg.skip as usize),
+            (true, false) => self.render_sprites::<false>(&mask, bg.skip as usize),
         }
         window
     }
@@ -894,9 +911,10 @@ impl Ppu {
     fn render_background<const CGB: bool, const MASK: bool>(
         &mut self,
         mask: &mut BgMask,
-        fine_x: usize,
+        bg: BgTiles,
         wx: usize,
     ) -> bool {
+        let fine_x = bg.skip as usize;
         let win_active =
             self.lcdc & WINDOW_ENABLE != 0 && self.window_triggered && wx < LCD_WIDTH + 7;
         // Window の下に隠れる BG は描かない
@@ -906,7 +924,7 @@ impl Ppu {
         let y = self.ly.wrapping_add(self.scy) as usize;
         let bg_at = TileCursor {
             map_row: map_base(BG_TILE_MAP) + ((y >> 3) << 5),
-            col: (self.scx >> 3) as usize,
+            col: bg.col as usize,
             row: y & 7,
         };
         let win_y = self.window_line_counter as usize;
@@ -976,7 +994,8 @@ impl Ppu {
             let oam_bg_priority = s.flags & 0x80 != 0;
 
             let row = self.ly.wrapping_add(16).wrapping_sub(s.y);
-            let row = if s.flags & 0x40 != 0 { sprite_height - 1 - row } else { row };
+            // 行の途中で高さを 8 に変えると、行がスプライトの外になることがある
+            let row = if s.flags & 0x40 != 0 { (sprite_height - 1).wrapping_sub(row) } else { row };
             let tile_num = if sprite_height == 16 {
                 if row < 8 { s.tile_num & 0xFE } else { s.tile_num | 0x01 }
             } else {
@@ -1222,6 +1241,7 @@ impl Ppu {
                 self.collect_sprites();
                 self.starting = false;
                 self.mode = Mode::Drawing;
+                self.fetch_dots = self.count_fetch_dots();
                 self.drawing_extra = self.count_drawing_extra();
                 self.cycle = self.drawing_cycles();
             }
