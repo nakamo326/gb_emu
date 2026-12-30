@@ -26,7 +26,7 @@ The core has two ways to run: `step()` advances one M-cycle at a time, and `run_
 between hardware events so that it is fast enough for the Teensy. Tests run thousands of random programs on both and
 require the CPU state, memory, video, and audio to match.
 
-[Test ROM results](docs/test_rom_results.md) lists every ROM that passes or fails. CI reruns them and fails if the list
+[Test ROM results](docs/test_rom_results.md) lists what passes and what fails. CI reruns the ROMs and fails if the list
 is out of date.
 
 ## Building
@@ -35,7 +35,7 @@ You need [rustup](https://rustup.rs/). There is no desktop front end; the host t
 
 ```bash
 cargo run -p gb-host --release --example test_rom path/to/test.gb        # print the result of a blargg test ROM
-cargo run -p gb-host --release --example conformance path/to/test-roms   # run a whole collection
+cargo run -p gb-host --release --example conformance path/to/test-roms failures.txt   # run a whole collection
 ```
 
 To flash a Teensy 4.1, install [teensy_loader_cli](https://www.pjrc.com/teensy/loader_cli.html), then:

@@ -44,6 +44,7 @@ class References(unittest.TestCase):
 
     def test_cargo_examples_exist(self):
         examples = {f.stem for f in FILES if f.parent.name == "examples"}
+        examples |= {f.parent.name for f in FILES if f.name == "main.rs" and f.parent.parent.name == "examples"}
         self.check(TEXT, lambda _, line: set(re.findall(r"--example (\w+)", line)) - examples)
 
     def test_no_broken_characters(self):

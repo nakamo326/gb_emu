@@ -6,3 +6,6 @@ edition = "2024"
 
 [dependencies]
 gb-core = { path = "../core", features = ["test-harness"] }
+
+[dev-dependencies]
+png = "0.18"
