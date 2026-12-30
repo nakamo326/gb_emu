@@ -143,7 +143,6 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         if self.mmu.serial.advance(cpu_cycles) {
             self.mmu.if_ |= 0x08;
         }
-        self.mmu.advance_oam_dma(cpu_cycles);
 
         let av_cycles = if ds {
             let av = if self.av_phase {
@@ -156,6 +155,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         } else {
             cpu_cycles
         };
+
+        self.mmu.advance_oam_dma(cpu_cycles, 2 * av_cycles + self.av_phase as u32);
 
         if av_cycles == 0 {
             return (false, false);
@@ -248,9 +249,9 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             if self.mmu.serial.advance(1) {
                 self.mmu.if_ |= 0x08;
             }
-            self.mmu.advance_oam_dma(1);
 
             self.av_phase = self.mmu.double_speed() && !self.av_phase;
+            self.mmu.advance_oam_dma(1, 2 - self.av_phase as u32);
             if !self.av_phase {
                 *pending_apu += 1;
                 self.mmu.cart.advance_clock(1);
@@ -445,11 +446,11 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         if self.mmu.serial.advance(1) {
             self.mmu.if_ |= 0x08;
         }
-        self.mmu.advance_oam_dma(1);
 
         // PPU/APU のクロックは実機ではダブルスピード切替の影響を受けない。
         // ダブルスピード時の 1 step は実時間で半 M-cycle 相当なので、1 step おきに進める。
         self.av_phase = self.mmu.double_speed() && !self.av_phase;
+        self.mmu.advance_oam_dma(1, 2 - self.av_phase as u32);
         if self.av_phase {
             result.double_speed = true;
             return result;
