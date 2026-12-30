@@ -259,9 +259,13 @@ impl<C: CartridgeBus> Mmu<C> {
 
     /// STOP 命令によるダブルスピード切替を実行する。STOP は DIV もリセットする。
     fn perform_speed_switch(&mut self) {
+        let div_apu_falling = self.timer.div_apu_bit(self.double_speed());
         self.key1 = (self.key1 ^ 0x80) & !0x01;
         self.ppu.set_double_speed(self.key1 & 0x80 != 0);
         self.timer.write(0xFF04, 0);
+        if div_apu_falling {
+            self.apu.clock_frame_sequencer();
+        }
     }
 
     fn on_halt(&mut self) {
@@ -477,8 +481,8 @@ impl<C: CartridgeBus> Mmu<C> {
         self.write(0xFF05, 0x00);
         self.write(0xFF06, 0x00);
         self.write(0xFF07, 0x00);
-        // APU
-        self.write(0xFF26, 0xF1);
+        // APU（Boot ROM 完了時点で既に電源 ON 済みなので初回 DIV-APU スキップは起こさない）
+        self.apu.write_nr52(0xF1, false);
         self.write(0xFF25, 0xF3);
         self.write(0xFF24, 0x77);
         self.write(0xFF10, 0x80);
@@ -682,10 +686,24 @@ impl<C: CartridgeBus> Mmu<C> {
                 }
                 self.serial.write_control(val, self.cgb_mode, self.timer.counter());
             }
-            0xFF04..=0xFF07 => self.timer.write(addr, val),
+            0xFF04 => {
+                let div_apu_falling = self.timer.div_apu_bit(self.double_speed());
+                self.timer.write(addr, val);
+                if div_apu_falling {
+                    self.apu.clock_frame_sequencer();
+                }
+            }
+            0xFF05..=0xFF07 => self.timer.write(addr, val),
             0xFF0F => {
                 self.if_ = val & 0x1F;
                 self.ppu.on_if_write();
+            }
+            0xFF26 => {
+                // CPU の書き込みは M-cycle 後半で起きるため、この M-cycle 終了時の DIV-APU ビットを参照する
+                let div_apu_high =
+                    (self.timer.counter().wrapping_add(1) >> (10 + self.double_speed() as u32)) & 1
+                        != 0;
+                self.apu.write_nr52(val, div_apu_high);
             }
             0xFF10..=0xFF3F => self.apu.write(addr, val),
             0xFF46 => self.oam_dma.start(val),
@@ -1136,5 +1154,24 @@ mod tests {
             mmu.write(0xFF40, 0x00);
             assert_eq!(read(&mmu), expected);
         }
+    }
+
+    #[test]
+    fn div_write_clocks_apu_frame_sequencer_on_falling_edge() {
+        let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
+        mmu.write(0xFF26, 0x80);
+        mmu.write(0xFF16, 63); // CH2 length = 1
+        mmu.write(0xFF17, 0xF0);
+        mmu.write(0xFF19, 0xC0); // trigger + length enable
+
+        // DIV bit 4 (counter bit 10) が 0 のときの書き込みは立ち下がりにならず CH2 は止まらない
+        mmu.timer.set_counter(0x3FF);
+        mmu.write(0xFF04, 0);
+        assert_eq!(mmu.read(0xFF26) & 0x02, 0x02);
+
+        // DIV bit 4 (counter bit 10) が 1 のときの書き込みは立ち下がりとなり、即座に Length が 0 になる
+        mmu.timer.set_counter(0x400);
+        mmu.write(0xFF04, 0);
+        assert_eq!(mmu.read(0xFF26) & 0x02, 0x00);
     }
 }

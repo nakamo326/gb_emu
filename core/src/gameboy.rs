@@ -144,25 +144,32 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             self.mmu.if_ |= 0x08;
         }
 
-        let av_cycles = if ds {
+        let (av_cycles, div_mask) = if ds {
             let av = if self.av_phase {
                 (cpu_cycles + 1) >> 1
             } else {
                 cpu_cycles >> 1
             };
             self.av_phase ^= (cpu_cycles & 1) != 0;
-            av
+            (av, 0xFFFu32)
         } else {
-            cpu_cycles
+            (cpu_cycles, 0x7FFu32)
         };
 
         self.mmu.advance_oam_dma(cpu_cycles, 2 * av_cycles + self.av_phase as u32);
+
+        // cpu_cycles <= 2048 なので、DIV-APU 周期 (2048 / 倍速 4096) 境界の通過は余り比較 1 回で判定できる
+        let div_rem = self.mmu.timer.counter() & div_mask;
+        if div_rem < cpu_cycles {
+            self.advance_apu_across_div_edges(div_rem, cpu_cycles, av_cycles, ds, pending_apu);
+        } else {
+            *pending_apu += av_cycles;
+        }
 
         if av_cycles == 0 {
             return (false, false);
         }
 
-        *pending_apu += av_cycles;
         self.mmu.cart.advance_clock(av_cycles);
 
         let mut frame_ready = false;
@@ -187,6 +194,46 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             *pending_apu = 0;
         }
         (frame_ready, quit)
+    }
+
+    /// `cpu_cycles` の途中で DIV-APU の立ち下がりエッジをまたいだとき、エッジの正確なサイクル位置で
+    /// APU を同期してから `clock_frame_sequencer` を呼び、残りの `av_cycles` を `pending_apu` に積む。
+    #[cold]
+    #[inline(never)]
+    fn advance_apu_across_div_edges(
+        &mut self,
+        div_rem: u32,
+        cpu_cycles: u32,
+        av_cycles: u32,
+        ds: bool,
+        pending_apu: &mut u32,
+    ) {
+        let period = 2048u32 << (ds as u32);
+        let old_av_phase = ds && (self.av_phase ^ ((cpu_cycles & 1) != 0));
+        // 最後のエッジは cpu_cycles - div_rem サイクル目。cpu_cycles <= period なのでエッジは高々 1 回。
+        let mut next_edge = cpu_cycles - div_rem;
+        while next_edge > period {
+            next_edge -= period;
+        }
+        let mut done_av = 0u32;
+        while next_edge <= cpu_cycles {
+            let pre_cpu = next_edge - 1;
+            let pre_av = if ds {
+                if old_av_phase { (pre_cpu + 1) >> 1 } else { pre_cpu >> 1 }
+            } else {
+                pre_cpu
+            };
+            *pending_apu += pre_av - done_av;
+            done_av = pre_av;
+            if *pending_apu > 0 {
+                self.mmu.cancel_cart_prefetch();
+                self.mmu.apu.advance(*pending_apu, &mut self.audio);
+                *pending_apu = 0;
+            }
+            self.mmu.apu.clock_frame_sequencer();
+            next_edge += period;
+        }
+        *pending_apu += av_cycles - done_av;
     }
 
     /// HBlank DMA を 1 ブロック進める。転送元が I/O 域なら APU レジスタも読むため、先に同期する。
@@ -246,11 +293,19 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             if self.mmu.timer.emulate_cycle() {
                 self.mmu.if_ |= 0x04;
             }
+            let ds = self.mmu.double_speed();
+            if self.mmu.timer.counter() & ((2048u32 << ds as u32) - 1) == 0 {
+                if *pending_apu > 0 {
+                    self.mmu.apu.advance(*pending_apu, &mut self.audio);
+                    *pending_apu = 0;
+                }
+                self.mmu.apu.clock_frame_sequencer();
+            }
             if self.mmu.serial.advance(1) {
                 self.mmu.if_ |= 0x08;
             }
 
-            self.av_phase = self.mmu.double_speed() && !self.av_phase;
+            self.av_phase = ds && !self.av_phase;
             self.mmu.advance_oam_dma(1, 2 - self.av_phase as u32);
             if !self.av_phase {
                 *pending_apu += 1;
@@ -443,13 +498,17 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         if self.mmu.timer.emulate_cycle() {
             self.mmu.if_ |= 0x04;
         }
+        let ds = self.mmu.double_speed();
+        if self.mmu.timer.counter() & ((2048u32 << ds as u32) - 1) == 0 {
+            self.mmu.apu.clock_frame_sequencer();
+        }
         if self.mmu.serial.advance(1) {
             self.mmu.if_ |= 0x08;
         }
 
         // PPU/APU のクロックは実機ではダブルスピード切替の影響を受けない。
         // ダブルスピード時の 1 step は実時間で半 M-cycle 相当なので、1 step おきに進める。
-        self.av_phase = self.mmu.double_speed() && !self.av_phase;
+        self.av_phase = ds && !self.av_phase;
         self.mmu.advance_oam_dma(1, 2 - self.av_phase as u32);
         if self.av_phase {
             result.double_speed = true;

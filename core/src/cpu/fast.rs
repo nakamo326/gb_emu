@@ -1019,17 +1019,22 @@ impl Cpu {
             return self.regs.sp >= 0xFF00;
         }
         match self.opcode {
-            // LDH (a8), A / LDH A, (a8)
+            // STOP（速度切替で DIV リセット → DIV-APU クロックが起きうる）
+            0x10 => true,
+            // LDH (a8), A / LDH A, (a8)（書き込み側は DIV 0xFF04 リセットでも APU が動く）
             0xE0 | 0xF0 => {
                 let a8 = if !bus.bootrom_active() && self.regs.pc < 0x8000 {
                     bus.read_rom(self.regs.pc)
                 } else {
                     bus.read(self.regs.pc)
                 };
-                may_touch_apu(a8)
+                may_touch_apu(a8) || (self.opcode == 0xE0 && a8 == 0x04)
             }
             // LD ($FF00+C), A / LD A, ($FF00+C)
-            0xE2 | 0xF2 => may_touch_apu(self.regs.c()),
+            0xE2 | 0xF2 => {
+                let c = self.regs.c();
+                may_touch_apu(c) || (self.opcode == 0xE2 && c == 0x04)
+            }
             // LD (a16), A / LD A, (a16) / LD (a16), SP
             0xEA | 0xFA | 0x08 => {
                 let hi_addr = self.regs.pc.wrapping_add(1);
