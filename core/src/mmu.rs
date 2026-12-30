@@ -1028,32 +1028,21 @@ mod tests {
         assert_eq!(mmu.read(0xD000), 0x12, "SVBK で WRAM バンクが切り替わらないこと");
     }
 
-    /// OAM の後ろは、DMG では 0、CGB では RAM で、どちらも OAM と同じ間だけ塞がれる。
+    /// OAM の後ろには何もなく、OAM と同じ間だけ塞がれる。
     #[test]
-    fn area_after_oam_is_ram_on_cgb_and_zero_on_dmg() {
-        for (cgb, expected) in [(false, [0x00, 0x00]), (true, [0x12, 0x34])] {
-            let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
-            mmu.set_cgb_mode(cgb);
-            let read = |mmu: &Mmu<NullCartridge>| [mmu.read(0xFEA0), mmu.read(0xFEFF)];
-            mmu.write(0xFEA0, 0x12);
-            mmu.write(0xFEFF, 0x34);
-            assert_eq!(read(&mmu), expected);
-
-            mmu.write(0xFF46, 0xC0);
-            mmu.advance_oam_dma(2);
-            mmu.write(0xFEA0, 0x56);
-            assert_eq!(read(&mmu), [0xFF, 0xFF]);
-            mmu.advance_oam_dma(160);
-            assert_eq!(read(&mmu), expected);
-
-            mmu.write(0xFF40, 0x80);
-            (0..40).for_each(|_| _ = mmu.ppu.emulate_cycle());
-            assert_eq!(mmu.read(0xFF41) & 3, 3);
-            mmu.write(0xFEA0, 0x56);
-            assert_eq!(read(&mmu), [0xFF, 0xFF]);
-            mmu.write(0xFF40, 0x00);
-            assert_eq!(read(&mmu), expected);
-        }
+    fn area_after_oam_reads_zero_unless_oam_is_blocked() {
+        let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
+        let read = |mmu: &Mmu<NullCartridge>| [mmu.read(0xFEA0), mmu.read(0xFEFF)];
+        mmu.write(0xFEA0, 0x12);
+        assert_eq!(read(&mmu), [0, 0]);
+        mmu.write(0xFF46, 0xC0);
+        mmu.advance_oam_dma(2);
+        assert_eq!(read(&mmu), [0xFF, 0xFF]);
+        mmu.advance_oam_dma(160);
+        assert_eq!(read(&mmu), [0, 0]);
+        mmu.write(0xFF40, 0x80);
+        (0..40).for_each(|_| _ = mmu.ppu.emulate_cycle());
+        assert_eq!((mmu.read(0xFF41) & 3, read(&mmu)), (3, [0xFF, 0xFF]));
     }
 
     #[test]

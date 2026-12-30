@@ -350,8 +350,6 @@ pub struct Ppu {
     /// VBK (0xFF4F): 現在の VRAM バンク番号 (0 or 1)
     vbk: u8,
     oam: [u8; 0xA0],
-    /// CGB で OAM の後ろ (0xFEA0–0xFEFF) にある RAM。DMG にはない
-    after_oam: [u8; 0x60],
     /// OAMScan で収集したスプライト（最大10）
     sprite_buffer: heapless::Vec<SpriteData, 10>,
     /// `sprite_buffer` を集めたときのスプライトの集合（`oam_lines` と同じ並び）
@@ -495,7 +493,6 @@ impl Ppu {
             vram: [[0u8; 0x2000]; 2],
             vbk: 0,
             oam: [0; 0xA0],
-            after_oam: [0; 0x60],
             buffer: [0; LCD_WIDTH * LCD_HEIGHT + 2 * LINE_PAD],
             sprite_buffer: heapless::Vec::new(),
             sprite_set: [0; 2],
@@ -641,7 +638,7 @@ impl Ppu {
             }
             0xFEA0..=0xFEFF => match self.visible_mode() {
                 Mode::Drawing | Mode::OAMScan => 0xFF,
-                _ if self.cgb_mode => self.after_oam[addr as usize - 0xFEA0],
+                // 使用禁止の領域。CGB で読める値は機種によって違う
                 _ => 0x00,
             },
             0xFF40 => self.lcdc,
@@ -688,11 +685,6 @@ impl Ppu {
                     if (off & 3) == 0 {
                         self.oam_y_dirty = true;
                     }
-                }
-            }
-            0xFEA0..=0xFEFF => {
-                if self.cgb_mode && !matches!(self.visible_mode(), Mode::Drawing | Mode::OAMScan) {
-                    self.after_oam[addr as usize - 0xFEA0] = val;
                 }
             }
             0xFF40 => self.write_lcdc(val),

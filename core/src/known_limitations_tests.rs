@@ -20,7 +20,6 @@
 //! | DMG の OAM 破壊バグがない | blargg `oam_bug` |
 //! | モード 3 の間に OAM DMA が転送中でも、スプライトのタイル番号と属性が化けない | strikethrough |
 //! | HDMA と OAM DMA が重なっても競合しない | gambatte `dma` の `hdma_transition_oamdma`、`oamdma` の `hdmasrc0000` |
-//! | CGB の 0xFEA0–0xFEFF を、欠けのない RAM として扱う。実機では機種ごとに一部のビットが欠けるか、番地で決まる値が読める | なし |
 //! | CGB での DMG 互換モード、SGB がない | mooneye の `-C` / `-S` 系 |
 //!
 //! 次の動作は、原因が分かっていて再現もできるが、ゲームに影響する経路を説明できないので取り入れない。
@@ -35,6 +34,7 @@
 //! | HALT の間は OAM DMA の転送が止まる | gambatte `oamdma` の `oamdmasrc80_halt_*` |
 //! | OAM DMA は 1 M-cycle に 1 バイトずつ転送し、その間に同じバスへアクセスした CPU とは競合する。最初のバイトを転送するときに、まとめてコピーする | gambatte `oamdma` |
 //! | 走査 (モード 2) の途中で OAM DMA が始まるか終わると、転送中に順番が来たスプライトだけが消える。走査が終わるときに転送中かどうかで、行ごとに決める | gambatte `oamdma` の `late_sp*` |
+//! | CGB の 0xFEA0–0xFEFF は RAM か、番地で決まる値で、機種ごとに違う。使用禁止の領域なので 0 を返す | gambatte `oamdma` の `busypushFEA1` / `busypushFF01` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!
