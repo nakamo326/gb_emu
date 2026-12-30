@@ -130,3 +130,21 @@ fn obj_mosaic_uses_screen_grid_and_clamps_to_obj() {
         assert_eq!(px(&fb, 14, 5), 0);
     }
 }
+
+#[test]
+fn obj_tiles_wrap_inside_obj_vram() {
+    // 256 色の OBJ が最後のタイル番号を使うと、後半は OBJ 用 VRAM の先頭になる
+    let fb = render(|gba| {
+        gba.bus.write16(PALETTE + 0x202, 0x001F);
+        gba.bus.write16(PALETTE + 0x204, 0x03E0);
+        gba.bus.ppu.vram[0x1_7FE0..].fill(1);
+        gba.bus.ppu.vram[0x1_0000..0x1_0020].fill(2);
+        for i in 1..128 {
+            gba.bus.write16(OAM + i * 8, 0x0200); // 非表示
+        }
+        gba.bus.write16(OAM, 0x2000);
+        gba.bus.write16(OAM + 4, 0x03FF);
+        gba.bus.write16(IO, 0x1040);
+    });
+    assert_eq!([fb[0], fb[4 * WIDTH]], [0x001F, 0x03E0]);
+}

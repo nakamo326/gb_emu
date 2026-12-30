@@ -910,7 +910,7 @@ impl PpuRenderView<'_> {
                             if bitmap_mode && tile < 512 {
                                 continue;
                             }
-                            let b = vram[0x1_0000 + (tile & 0x3FF) * 32 + ty_off + ((tx & 7) >> 1)];
+                            let b = vram[obj_vram(tile, ty_off + ((tx & 7) >> 1))];
                             let nib = (b >> ((tx & 1) * 4)) & 0xF;
                             if nib != 0 {
                                 obj_win[sx] = true;
@@ -927,7 +927,7 @@ impl PpuRenderView<'_> {
                             if bitmap_mode && tile < 512 {
                                 continue;
                             }
-                            let b = vram[0x1_0000 + (tile & 0x3FF) * 32 + ty_off + ((tx & 7) >> 1)];
+                            let b = vram[obj_vram(tile, ty_off + ((tx & 7) >> 1))];
                             let nib = ((b >> ((tx & 1) * 4)) & 0xF) as usize;
                             if nib != 0 {
                                 color[sx] = pal[nib];
@@ -949,7 +949,7 @@ impl PpuRenderView<'_> {
                         if bitmap_mode && tile < 512 {
                             continue;
                         }
-                        let idx = vram[0x1_0000 + (tile & 0x3FF) * 32 + ty_off + (tx & 7)] as usize;
+                        let idx = vram[obj_vram(tile, ty_off + (tx & 7))] as usize;
                         if idx == 0 {
                             continue;
                         }
@@ -1008,9 +1008,9 @@ impl PpuRenderView<'_> {
                         continue;
                     }
                     let idx = if bpp8 {
-                        vram[0x1_0000 + (tile & 0x3FF) * 32 + (ty & 7) * 8 + (tx & 7)] as usize
+                        vram[obj_vram(tile, (ty & 7) * 8 + (tx & 7))] as usize
                     } else {
-                        let b = vram[0x1_0000 + (tile & 0x3FF) * 32 + (ty & 7) * 4 + ((tx & 7) >> 1)];
+                        let b = vram[obj_vram(tile, (ty & 7) * 4 + ((tx & 7) >> 1))];
                         ((b >> ((tx & 1) * 4)) & 0xF) as usize
                     };
                     if idx == 0 {
@@ -1301,6 +1301,12 @@ fn render_bitmap_raw<const ENCODE: bool>(
             put(dst, &vram[page + (y * w + x) * bytes..][..bytes]);
         }
     }
+}
+
+/// OBJ のタイルデータの位置。最後のタイルからはみ出す 256 色の OBJ は、OBJ 用 32KB の先頭へ回り込む
+#[inline(always)]
+fn obj_vram(tile: usize, off: usize) -> usize {
+    0x1_0000 + (tile * 32 + off & 0x7FFF)
 }
 
 const OBJ_SIZES: [[(i32, i32); 4]; 3] = [
