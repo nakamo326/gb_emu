@@ -856,6 +856,30 @@ mod tests {
         assert_eq!(transferred_blocks(&mmu), 1);
     }
 
+    /// HBlank 中に HALT に入り、後の行の HBlank で復帰したときも、その HBlank の分を送る。
+    #[test]
+    fn hblank_dma_resumes_in_a_later_hblank_after_halting_in_hblank() {
+        // 1 行後は HBlank、その 40 M-cycle 後は次の行の描画中
+        for (halted_cycles, expected) in [(114, 2), (114 + 40, 1), (228, 2)] {
+            let mut mmu = cgb_with_hdma_setup();
+            mmu.write(0xFF40, 0x80);
+            (0..114 + 100).for_each(|_| _ = mmu.ppu.emulate_cycle());
+            mmu.write(0xFF55, 0x84); // HBlank 中なので、すぐに 1 ブロック送る
+            assert_eq!(transferred_blocks(&mmu), 1);
+            mmu.on_halt();
+            for _ in 0..halted_cycles {
+                mmu.ppu.hblank_trigger = false;
+                mmu.ppu.emulate_cycle();
+                if mmu.ppu.hblank_trigger {
+                    mmu.run_hblank_dma();
+                }
+            }
+            assert_eq!(transferred_blocks(&mmu), 1);
+            mmu.on_unhalt();
+            assert_eq!(transferred_blocks(&mmu), expected, "{halted_cycles}");
+        }
+    }
+
     #[test]
     fn hblank_dma_started_with_lcd_off_sends_first_block() {
         let mut mmu = cgb_with_hdma_setup();
