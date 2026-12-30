@@ -44,6 +44,7 @@
 //! | LY が変わる 1 M-cycle の間は、LYC がどの値でも LY=LYC にならない。153 行目では、LY が 0 に戻ってから LYC と比べられるまでにも間がある。LY の 153 が 1 M-cycle 長く見えるものとして、割り込みの時刻だけを合わせる | gambatte `lycEnable` / `ly0` / `lycint_lycflag` |
 //! | HBlank 割り込みを受け付ける時刻は、モード 3 の長さの端数・機種・HALT 中かどうかの組で決まる。端数があれば 1 M-cycle 遅れるものとして扱う | gambatte `halt` / `m0enable` / `m2int_m0irq` |
 //! | LCD を ON にした直後の行は、画素を出し始めるのが 1 M-cycle 早く、モード 3 もその分だけ短い | gambatte `enable_display` の `frame0_*` |
+//! | モード 3 の最初の 1 M-cycle に SCX の下位 3 bit を変えると、画素の位置だけでなくモード 3 の長さも変わる | gambatte `m2int_m3stat` の `late_scx4` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!

@@ -536,6 +536,8 @@ cgb04c m2int_m2irq/m2int_m2irq_ifw_ds_2_cgb04c_out0.gbc
 dmg08 m2int_m2irq/m2int_m2irq_late_retrigger_2_dmg08_cgb04c_out0.gbc
 cgb04c m2int_m2irq/m2int_m2irq_late_retrigger_2_dmg08_cgb04c_out0.gbc
 cgb04c m2int_m2irq/m2int_m2irq_late_retrigger_ds_2_cgb04c_out0.gbc
+dmg08 m2int_m3stat/scx/late_scx4_1_dmg08_cgb04c_out3.gbc
+cgb04c m2int_m3stat/scx/late_scx4_1_dmg08_cgb04c_out3.gbc
 cgb04c m2int_m3stat/scx/late_scx4_ds_1_cgb04c_out3.gbc
 cgb04c m2int_m3stat/scx/m2int_scx1_m3stat_ds_1_cgb04c_out3.gbc
 cgb04c m2int_m3stat/scx/m2int_scx2_m3stat_ds_1_cgb04c_out3.gbc

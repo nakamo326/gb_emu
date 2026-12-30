@@ -666,14 +666,7 @@ impl Ppu {
                 self.stat_line = self.stat_level(self.stat, self.matches_lyc(self.lyc));
             }
             0xFF42 => self.scy = val,
-            0xFF43 => {
-                self.scx = val;
-                // SCX の端数は、モード 3 が STAT に見えてからの 1 M-cycle まで間に合う（gambatte の `late_scx4` による推定）
-                if self.line_split && self.starts_drawing() {
-                    self.fetch_dots = self.count_fetch_dots();
-                    self.update_drawing_extra();
-                }
-            }
+            0xFF43 => self.scx = val,
             0xFF44 => {}
             0xFF45 => self.stat_irq |= self.set_lyc(val),
             0xFF47 => {
@@ -1255,14 +1248,6 @@ impl Ppu {
         } else {
             self.mode
         }
-    }
-
-    /// モード 3 の最初の 1 M-cycle か。LCD ON 直後の行と倍速は、書き込みがもう間に合わないので含めない。
-    fn starts_drawing(&self) -> bool {
-        self.mode == Mode::Drawing
-            && self.cycle == self.drawing_cycles()
-            && !self.first_line
-            && !self.double_speed
     }
 
     /// 0–144 行目の最初の 1 M-cycle か。
