@@ -404,6 +404,8 @@ pub struct Ppu {
     /// HBlank を、モード 2 の割り込みが起きる行末の 1 M-cycle 前で区切っているか
     splits_line_end: bool,
     double_speed: bool,
+    /// 倍速で、PPU の 1 M-cycle のうち前半が過ぎたか。CPU の 1 M-cycle は PPU の半分にあたる。通常速度では常に false
+    pub half_elapsed: bool,
     /// この行の途中で、描画に関わるレジスタが書かれたか
     line_split: bool,
     /// 途中まで描いた行の、左端で捨てる画素数。実機は行の最初にしか SCX の下位 3bit を見ない
@@ -469,6 +471,16 @@ pub struct Ppu {
 // Teensy の表示転送は `pixel_buffer()` を 2px = 32bit 単位で読む。整列が崩れると黙って低速な経路へ落ちる。
 const _: () = assert!((core::mem::offset_of!(Ppu, buffer) + LINE_PAD * 2) % 4 == 0);
 
+/// パレット RAM の `idx` バイト目を含む色。
+fn palette_color(ram: &[u8; 64], idx: usize) -> u16 {
+    encode_color(u16::from_le_bytes([ram[idx & !1], ram[idx | 1]]))
+}
+
+/// パレット RAM へ書いた後の BCPS / OCPS。bit 7 が立っていれば番地が進む。
+fn next_palette_index(spec: u8) -> u8 {
+    if spec & 0x80 != 0 { 0x80 | (spec + 1) & 0x3F } else { spec }
+}
+
 impl Ppu {
     pub fn new() -> Self {
         let dmg0 = [DMG_PALETTE[0]; 4];
@@ -503,6 +515,7 @@ impl Ppu {
             drawing_extra: 0,
             drawing_base: MIN_DRAWING_CYCLES,
             double_speed: false,
+            half_elapsed: false,
             hblank_irq_visible: false,
             splits_line_end: false,
             fetch_dots: 0,
@@ -731,17 +744,10 @@ impl Ppu {
                 if self.cgb_mode {
                     let idx = (self.bcps & 0x3F) as usize;
                     self.bg_palette_ram[idx] = val;
-                    let base = idx & !1;
-                    let raw = u16::from_le_bytes([
-                        self.bg_palette_ram[base],
-                        self.bg_palette_ram[base + 1],
-                    ]);
-                    let pal_idx = idx >> 3;
-                    self.bg_pal_cache[pal_idx][(idx >> 1) & 3] = encode_color(raw);
-                    self.bg_pal_pairs[pal_idx] = build_pal_pairs(&self.bg_pal_cache[pal_idx]);
-                    if self.bcps & 0x80 != 0 {
-                        self.bcps = (self.bcps & 0x80) | ((idx as u8 + 1) & 0x3F);
-                    }
+                    let pal = idx >> 3;
+                    self.bg_pal_cache[pal][(idx >> 1) & 3] = palette_color(&self.bg_palette_ram, idx);
+                    self.bg_pal_pairs[pal] = build_pal_pairs(&self.bg_pal_cache[pal]);
+                    self.bcps = next_palette_index(self.bcps);
                 }
             }
             0xFF6A => {
@@ -753,15 +759,8 @@ impl Ppu {
                 if self.cgb_mode {
                     let idx = (self.ocps & 0x3F) as usize;
                     self.obj_palette_ram[idx] = val;
-                    let base = idx & !1;
-                    let raw = u16::from_le_bytes([
-                        self.obj_palette_ram[base],
-                        self.obj_palette_ram[base + 1],
-                    ]);
-                    self.obj_pal_cache[idx >> 3][(idx >> 1) & 3] = encode_color(raw);
-                    if self.ocps & 0x80 != 0 {
-                        self.ocps = (self.ocps & 0x80) | ((idx as u8 + 1) & 0x3F);
-                    }
+                    self.obj_pal_cache[idx >> 3][(idx >> 1) & 3] = palette_color(&self.obj_palette_ram, idx);
+                    self.ocps = next_palette_index(self.ocps);
                 }
             }
             0xFF6C => {

@@ -26,9 +26,6 @@ pub struct StepResult {
 #[repr(C)]
 pub struct GameBoy<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> {
     cpu: Cpu,
-    /// CGB ダブルスピード時に PPU/APU を 1 step おきに進めるための位相フラグ。通常速度では常に false で、
-    /// 倍速に入ったときの位相は、それまでに実行したサイクル数によらない。
-    av_phase: bool,
     mmu: Mmu<C>,
     input: I,
     audio: A,
@@ -43,7 +40,6 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             display,
             audio,
             input,
-            av_phase: false,
         };
         gb.init_hardware();
         gb
@@ -66,7 +62,6 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             core::ptr::addr_of_mut!((*ptr).display).write(display);
             core::ptr::addr_of_mut!((*ptr).audio).write(audio);
             core::ptr::addr_of_mut!((*ptr).input).write(input);
-            core::ptr::addr_of_mut!((*ptr).av_phase).write(false);
             let gb = slot.assume_init_mut();
             gb.init_hardware();
             gb
@@ -145,18 +140,18 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         }
 
         let av_cycles = if ds {
-            let av = if self.av_phase {
+            let av = if self.mmu.ppu.half_elapsed {
                 (cpu_cycles + 1) >> 1
             } else {
                 cpu_cycles >> 1
             };
-            self.av_phase ^= (cpu_cycles & 1) != 0;
+            self.mmu.ppu.half_elapsed ^= (cpu_cycles & 1) != 0;
             av
         } else {
             cpu_cycles
         };
 
-        self.mmu.advance_oam_dma(cpu_cycles, 2 * av_cycles + self.av_phase as u32);
+        self.mmu.advance_oam_dma(cpu_cycles, 2 * av_cycles + self.mmu.ppu.half_elapsed as u32);
 
         if av_cycles == 0 {
             return (false, false);
@@ -250,9 +245,9 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 self.mmu.if_ |= 0x08;
             }
 
-            self.av_phase = self.mmu.double_speed() && !self.av_phase;
-            self.mmu.advance_oam_dma(1, 2 - self.av_phase as u32);
-            if !self.av_phase {
+            self.mmu.ppu.half_elapsed = self.mmu.double_speed() && !self.mmu.ppu.half_elapsed;
+            self.mmu.advance_oam_dma(1, 2 - self.mmu.ppu.half_elapsed as u32);
+            if !self.mmu.ppu.half_elapsed {
                 *pending_apu += 1;
                 self.mmu.cart.advance_clock(1);
 
@@ -308,7 +303,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             .min(self.mmu.oam_dma.cycles_to_next_event());
         let ppu_av = self.mmu.ppu.cycles_to_next_event();
         let to_ppu = if ds {
-            if self.av_phase {
+            if self.mmu.ppu.half_elapsed {
                 ppu_av * 2 - 1
             } else {
                 ppu_av * 2
@@ -449,9 +444,9 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
 
         // PPU/APU のクロックは実機ではダブルスピード切替の影響を受けない。
         // ダブルスピード時の 1 step は実時間で半 M-cycle 相当なので、1 step おきに進める。
-        self.av_phase = self.mmu.double_speed() && !self.av_phase;
-        self.mmu.advance_oam_dma(1, 2 - self.av_phase as u32);
-        if self.av_phase {
+        self.mmu.ppu.half_elapsed = self.mmu.double_speed() && !self.mmu.ppu.half_elapsed;
+        self.mmu.advance_oam_dma(1, 2 - self.mmu.ppu.half_elapsed as u32);
+        if self.mmu.ppu.half_elapsed {
             result.double_speed = true;
             return result;
         }
