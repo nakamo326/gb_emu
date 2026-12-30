@@ -26,11 +26,11 @@ CI fails if they stop matching this file or [gambatte_failures.txt](gambatte_fai
 | `blargg/dmg_sound/rom_singles` | 12 / 12 |
 | `blargg/cgb_sound/rom_singles` | 12 / 12 |
 | `blargg/oam_bug/rom_singles` | 3 / 8 |
-| `mooneye-test-suite/acceptance` | 63 / 66 |
+| `mooneye-test-suite/acceptance` | 64 / 66 |
 | `mooneye-test-suite/emulator-only/mbc1` | 13 / 13 |
 | `mooneye-test-suite/emulator-only/mbc2` | 7 / 7 |
 | `mooneye-test-suite/emulator-only/mbc5` | 8 / 8 |
-| **Total** | **138 / 146** |
+| **Total** | **139 / 146** |
 
 ### Failing ROMs
 
@@ -39,7 +39,6 @@ CI fails if they stop matching this file or [gambatte_failures.txt](gambatte_fai
 - `blargg/oam_bug/rom_singles/5-timing_bug.gb`
 - `blargg/oam_bug/rom_singles/7-timing_effect.gb`
 - `blargg/oam_bug/rom_singles/8-instr_effect.gb`
-- `mooneye-test-suite/acceptance/ppu/hblank_ly_scx_timing-GS.gb`
 - `mooneye-test-suite/acceptance/ppu/lcdon_timing-GS.gb`
 - `mooneye-test-suite/acceptance/ppu/lcdon_write_timing-GS.gb`
 
@@ -96,8 +95,8 @@ Pixels that differ from the reference image, out of 23,040.
 | `dma` | – | 150 / 229 |
 | `dmgpalette_during_m3` | 14 / 17 | – |
 | `enable_display` | 58 / 68 | 94 / 116 |
-| `halt` | 55 / 75 | 49 / 83 |
-| `irq_precedence` | 17 / 20 | 32 / 44 |
+| `halt` | 73 / 75 | 77 / 83 |
+| `irq_precedence` | 20 / 20 | 35 / 44 |
 | `lcd_offset` | – | 36 / 62 |
 | `lcdirq_precedence` | 31 / 31 | 31 / 31 |
 | `ly0` | 33 / 33 | 48 / 63 |
@@ -110,13 +109,13 @@ Pixels that differ from the reference image, out of 23,040.
 | `lycint_m0stat` | 2 / 2 | 3 / 4 |
 | `lycm2int` | 9 / 9 | 9 / 9 |
 | `lywrite` | 4 / 4 | 4 / 4 |
-| `m0enable` | 57 / 69 | 66 / 98 |
+| `m0enable` | 68 / 69 | 77 / 98 |
 | `m0int_m0irq` | 2 / 2 | 2 / 2 |
-| `m0int_m0stat` | 3 / 4 | 5 / 8 |
+| `m0int_m0stat` | 4 / 4 | 6 / 8 |
 | `m0int_m3stat` | 2 / 2 | 3 / 4 |
 | `m1` | 61 / 61 | 88 / 109 |
 | `m2enable` | 42 / 42 | 64 / 78 |
-| `m2int_m0irq` | 30 / 32 | 36 / 40 |
+| `m2int_m0irq` | 32 / 32 | 38 / 40 |
 | `m2int_m0stat` | 2 / 2 | 4 / 4 |
 | `m2int_m2irq` | 6 / 6 | 9 / 12 |
 | `m2int_m2stat` | 2 / 2 | 6 / 6 |
@@ -135,4 +134,4 @@ Pixels that differ from the reference image, out of 23,040.
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 187 / 203 | 236 / 273 |
-| **Total** | **1715 / 1873** | **2668 / 3349** |
+| **Total** | **1750 / 1873** | **2713 / 3349** |
