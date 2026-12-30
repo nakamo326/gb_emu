@@ -23,17 +23,21 @@ CI fails if they stop matching this file or [gambatte_failures.txt](gambatte_fai
 | `blargg/mem_timing-2/rom_singles` | 3 / 3 |
 | `blargg/interrupt_time` | 1 / 1 |
 | `blargg/halt_bug.gb` | 1 / 1 |
-| `blargg/dmg_sound/rom_singles` | 12 / 12 |
+| `blargg/dmg_sound/rom_singles` | 8 / 12 |
 | `blargg/cgb_sound/rom_singles` | 12 / 12 |
 | `blargg/oam_bug/rom_singles` | 3 / 8 |
-| `mooneye-test-suite/acceptance` | 64 / 66 |
+| `mooneye-test-suite/acceptance` | 63 / 66 |
 | `mooneye-test-suite/emulator-only/mbc1` | 13 / 13 |
 | `mooneye-test-suite/emulator-only/mbc2` | 7 / 7 |
 | `mooneye-test-suite/emulator-only/mbc5` | 8 / 8 |
-| **Total** | **139 / 146** |
+| **Total** | **134 / 146** |
 
 ### Failing ROMs
 
+- `blargg/dmg_sound/rom_singles/08-len ctr during power.gb`
+- `blargg/dmg_sound/rom_singles/09-wave read while on.gb`
+- `blargg/dmg_sound/rom_singles/11-regs after power.gb`
+- `blargg/dmg_sound/rom_singles/12-wave write while on.gb`
 - `blargg/oam_bug/rom_singles/2-causes.gb`
 - `blargg/oam_bug/rom_singles/4-scanline_timing.gb`
 - `blargg/oam_bug/rom_singles/5-timing_bug.gb`
@@ -41,6 +45,7 @@ CI fails if they stop matching this file or [gambatte_failures.txt](gambatte_fai
 - `blargg/oam_bug/rom_singles/8-instr_effect.gb`
 - `mooneye-test-suite/acceptance/ppu/lcdon_timing-GS.gb`
 - `mooneye-test-suite/acceptance/ppu/lcdon_write_timing-GS.gb`
+- `mooneye-test-suite/acceptance/serial/boot_sclk_align-dmgABCmgb.gb`
 
 ## mealybug-tearoom-tests (DMG)
 
@@ -60,7 +65,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `m3_lcdc_tile_sel_change` | 1318 |
 | `m3_lcdc_tile_sel_win_change` | 1464 |
 | `m3_lcdc_win_en_change_multiple` | 0 |
-| `m3_lcdc_win_en_change_multiple_wx` | 21 |
+| `m3_lcdc_win_en_change_multiple_wx` | 326 |
 | `m3_lcdc_win_map_change` | 940 |
 | `m3_obp0_change` | 432 |
 | `m3_scx_high_5_bits` | 12 |
@@ -72,7 +77,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `m3_wx_4_change_sprites` | 10 |
 | `m3_wx_5_change` | 638 |
 | `m3_wx_6_change` | 0 |
-| **Total** | **11336** |
+| **Total** | **11641** |
 
 ## rtc3test (MBC3 clock)
 
@@ -89,49 +94,49 @@ Pixels that differ from the reference image, out of 23,040.
 | `bgen` | – | 1 / 2 |
 | `bgtiledata` | 8 / 16 | 7 / 18 |
 | `bgtilemap` | 16 / 16 | 12 / 24 |
-| `cgbpal_m3` | – | 35 / 44 |
-| `display_startstate` | 4 / 4 | 10 / 10 |
+| `cgbpal_m3` | – | 23 / 44 |
+| `display_startstate` | 3 / 4 | 10 / 10 |
 | `div` | 2 / 2 | 6 / 6 |
-| `dma` | – | 156 / 229 |
+| `dma` | – | 141 / 229 |
 | `dmgpalette_during_m3` | 14 / 17 | – |
-| `enable_display` | 58 / 68 | 94 / 116 |
-| `halt` | 73 / 75 | 77 / 83 |
-| `irq_precedence` | 20 / 20 | 43 / 44 |
-| `lcd_offset` | – | 36 / 62 |
+| `enable_display` | 50 / 68 | 84 / 116 |
+| `halt` | 65 / 75 | 61 / 83 |
+| `irq_precedence` | 14 / 20 | 29 / 44 |
+| `lcd_offset` | – | 38 / 62 |
 | `lcdirq_precedence` | 31 / 31 | 31 / 31 |
-| `ly0` | 33 / 33 | 48 / 63 |
-| `lyc0int_m0irq` | 2 / 2 | 3 / 4 |
-| `lyc153int_m2irq` | 6 / 6 | 8 / 10 |
-| `lycEnable` | 76 / 78 | 113 / 147 |
+| `ly0` | 20 / 33 | 35 / 63 |
+| `lyc0int_m0irq` | 1 / 2 | 2 / 4 |
+| `lyc153int_m2irq` | 3 / 6 | 5 / 10 |
+| `lycEnable` | 71 / 78 | 99 / 147 |
 | `lycint_ly` | 2 / 2 | 3 / 4 |
-| `lycint_lycflag` | 4 / 4 | 6 / 8 |
-| `lycint_lycirq` | 2 / 2 | 2 / 2 |
+| `lycint_lycflag` | 3 / 4 | 5 / 8 |
+| `lycint_lycirq` | 1 / 2 | 1 / 2 |
 | `lycint_m0stat` | 2 / 2 | 3 / 4 |
-| `lycm2int` | 9 / 9 | 9 / 9 |
+| `lycm2int` | 6 / 9 | 6 / 9 |
 | `lywrite` | 4 / 4 | 4 / 4 |
-| `m0enable` | 68 / 69 | 84 / 98 |
-| `m0int_m0irq` | 2 / 2 | 2 / 2 |
-| `m0int_m0stat` | 4 / 4 | 6 / 8 |
+| `m0enable` | 59 / 69 | 65 / 98 |
+| `m0int_m0irq` | 1 / 2 | 1 / 2 |
+| `m0int_m0stat` | 3 / 4 | 5 / 8 |
 | `m0int_m3stat` | 2 / 2 | 3 / 4 |
-| `m1` | 61 / 61 | 88 / 109 |
-| `m2enable` | 42 / 42 | 64 / 78 |
-| `m2int_m0irq` | 32 / 32 | 38 / 40 |
+| `m1` | 52 / 61 | 75 / 109 |
+| `m2enable` | 40 / 42 | 52 / 78 |
+| `m2int_m0irq` | 18 / 32 | 24 / 40 |
 | `m2int_m0stat` | 2 / 2 | 4 / 4 |
-| `m2int_m2irq` | 6 / 6 | 9 / 12 |
+| `m2int_m2irq` | 3 / 6 | 6 / 12 |
 | `m2int_m2stat` | 2 / 2 | 6 / 6 |
-| `m2int_m3stat` | 10 / 10 | 24 / 31 |
-| `miscmstatirq` | 138 / 139 | 130 / 140 |
+| `m2int_m3stat` | 9 / 10 | 23 / 31 |
+| `miscmstatirq` | 135 / 139 | 127 / 140 |
 | `oam_access` | 22 / 24 | 38 / 45 |
-| `oamdma` | 388 / 393 | 406 / 418 |
+| `oamdma` | 143 / 393 | 130 / 418 |
 | `scx_during_m3` | 17 / 44 | 21 / 97 |
 | `scy` | 1 / 24 | 2 / 43 |
-| `serial` | 36 / 36 | 46 / 46 |
-| `sound` | 139 / 139 | 156 / 161 |
-| `speedchange` | 2 / 2 | 189 / 242 |
-| `sprites` | 74 / 96 | 294 / 380 |
-| `tima` | 113 / 113 | 119 / 119 |
+| `serial` | 19 / 36 | 24 / 46 |
+| `sound` | 127 / 139 | 143 / 161 |
+| `speedchange` | 2 / 2 | 183 / 242 |
+| `sprites` | 73 / 96 | 293 / 380 |
+| `tima` | 64 / 113 | 66 / 119 |
 | `undef_ops` | 10 / 10 | 10 / 10 |
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
-| `window` | 187 / 203 | 236 / 273 |
-| **Total** | **1750 / 1873** | **2734 / 3349** |
+| `window` | 142 / 203 | 192 / 273 |
+| **Total** | **1288 / 1873** | **2151 / 3349** |

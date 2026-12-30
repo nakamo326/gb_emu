@@ -22,6 +22,9 @@ follows the scroll position, the window, and the sprites, rounded to the M-cycle
 if the scroll, a palette, or another drawing register changes in the middle of a line, it draws the part before the
 change first, so such effects are accurate to about 4 pixels.
 
+Hardware behavior is left out on purpose when we cannot explain how it would affect a game, even if a test ROM checks it.
+[known_limitations_tests.rs](core/src/known_limitations_tests.rs) lists what is missing and which ROMs fail because of it.
+
 The core has two ways to run: `step()` advances one M-cycle at a time, and `run_frame()` executes whole instructions
 between hardware events so that it is fast enough for the Teensy. Tests run thousands of random programs on both and
 require the CPU state, memory, video, and audio to match.

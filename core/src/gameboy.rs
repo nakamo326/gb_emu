@@ -151,7 +151,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             (cpu_cycles, 0x7FFu32)
         };
 
-        self.mmu.advance_oam_dma(cpu_cycles, 2 * av_cycles + self.mmu.ppu.half_elapsed as u32);
+        self.mmu.advance_oam_dma(cpu_cycles);
 
         // cpu_cycles <= 2048 なので、DIV-APU 周期 (2048 / 倍速 4096) 境界の通過は余り比較 1 回で判定できる
         let div_rem = self.mmu.timer.counter() & div_mask;
@@ -179,9 +179,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             }
             self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
             if self.mmu.ppu.hblank_trigger {
-                // 高速パスの命令は IE を書かない
-                let ie = self.mmu.ie;
-                self.mmu.on_hblank_trigger(if self.cpu.ime { ie } else { 0 });
+                self.mmu.run_hblank_dma();
             }
         }
         if *pending_apu >= 1024 {
@@ -233,16 +231,6 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         *pending_apu += av_cycles - done_av;
     }
 
-    /// HBlank DMA の転送元が I/O 域なら APU レジスタも読むので、転送が起こりうるときは先に同期する。
-    #[inline(always)]
-    fn sync_apu_for_hblank_dma(&mut self, pending_apu: &mut u32) {
-        if self.mmu.hblank_dma_reads_io() && *pending_apu > 0 {
-            self.mmu.cancel_cart_prefetch();
-            self.mmu.apu.advance(*pending_apu, &mut self.audio);
-            *pending_apu = 0;
-        }
-    }
-
     /// VSync (フレーム完成・60Hz) 時の APU フラッシュ・画面描画・入力ポーリング。
     /// `run_frame` 内でのコード重複を避けるため `#[cold] #[inline(never)]` に分離する。
     #[cold]
@@ -267,19 +255,13 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     #[inline(never)]
     fn step_strict_instruction(&mut self, pending_apu: &mut u32) -> Option<StepResult> {
         // APU レジスタ域 (0xFF10..=0xFF3F) に触りうる命令のときだけ毎サイクル APU を同期する。
-        // OAM DMA 中は、先読みしたオペランドが実際に読むときの値と変わりうるので、常に同期する。
-        let sync_apu = self.mmu.oam_dma.is_busy() || self.cpu.strict_step_needs_apu_sync(&self.mmu);
-        if self.cpu.is_halted() {
-            // HALT から復帰すると HBlank DMA が始まることがある
-            self.sync_apu_for_hblank_dma(pending_apu);
-        }
+        let sync_apu = self.cpu.strict_step_needs_apu_sync(&self.mmu);
         loop {
             if sync_apu && *pending_apu > 0 {
                 self.mmu.apu.advance(*pending_apu, &mut self.audio);
                 *pending_apu = 0;
             }
 
-            let ie = self.mmu.ie;
             self.cpu.emulate_cycle(&mut self.mmu);
 
             if self.mmu.timer.emulate_cycle() {
@@ -298,7 +280,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             }
 
             self.mmu.ppu.half_elapsed = ds && !self.mmu.ppu.half_elapsed;
-            self.mmu.advance_oam_dma(1, 2 - self.mmu.ppu.half_elapsed as u32);
+            self.mmu.advance_oam_dma(1);
             if !self.mmu.ppu.half_elapsed {
                 *pending_apu += 1;
                 self.mmu.cart.advance_clock(1);
@@ -308,7 +290,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                     let quit = self.finish_vsync(pending_apu);
                     self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
                     if self.mmu.ppu.hblank_trigger {
-                        self.mmu.on_hblank_trigger(if self.cpu.ime { ie } else { 0 });
+                        self.mmu.run_hblank_dma();
                     }
                     return Some(StepResult {
                         frame_ready: true,
@@ -318,7 +300,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 }
                 self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
                 if self.mmu.ppu.hblank_trigger {
-                    self.mmu.on_hblank_trigger(if self.cpu.ime { ie } else { 0 });
+                    self.mmu.run_hblank_dma();
                 }
                 if *pending_apu >= 1024 {
                     self.mmu.apu.advance(*pending_apu, &mut self.audio);
@@ -337,8 +319,6 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     #[inline(never)]
     fn skip_hdma_stall(&mut self, pending_apu: &mut u32) -> Option<StepResult> {
         self.mmu.cancel_cart_prefetch();
-        self.sync_apu_for_hblank_dma(pending_apu);
-        self.mmu.run_requested_hblank_dma();
         let ds = self.mmu.double_speed();
         let skip = self.cycles_to_next_event(ds).min(self.mmu.hdma_stall);
         self.mmu.hdma_stall -= skip;
@@ -406,17 +386,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 continue;
             }
 
-            // OAM DMA と競合しうるアクセスは、1 M-cycle ずつ進めないと転送中のバイトが決まらない
-            let oam_dma_transferring = self.mmu.oam_dma.is_transferring();
-
             // 2. 割り込みディスパッチ (5 M-cycle) の一括高速実行
-            if !oam_dma_transferring
-                && self.cpu.can_dispatch_interrupt_fast(pending)
-                && self.cycles_to_next_event(ds) >= 5
-            {
-                if self.cpu.is_halted() {
-                    self.sync_apu_for_hblank_dma(&mut pending_apu);
-                }
+            if self.cpu.can_dispatch_interrupt_fast(pending) && self.cycles_to_next_event(ds) >= 5 {
                 if self.cpu.dispatch_interrupt_fast(&mut self.mmu) {
                     let (frame_ready, quit) = self.advance_timer_ppu(5, ds, &mut pending_apu);
                     if frame_ready || quit {
@@ -436,15 +407,11 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 // CPU から見える LY はイベントの 1 M-cycle 前に変わるので、そこを次の回に分ける。
                 // 残り 1 M-cycle の回では、VRAM・OAM・STAT に触る命令はイベントをまたぐため厳密実行になる
                 let budget = if ds || budget == 1 { budget } else { budget - 1 };
-                let budget = if oam_dma_transferring {
-                    budget.min(self.cpu.hram_delay_loop_cycles(&self.mmu))
-                } else {
-                    budget
-                };
                 if budget > 0 {
                     let allow_overshoot = !self.mmu.ppu.next_event_is_exact()
                         && !self.mmu.has_pending_hblank_dma()
-                        && !self.mmu.oam_dma.is_busy()
+                        // またいだ命令が転送元を書き換えると、コピーする内容が変わる
+                        && !self.mmu.oam_dma.is_starting()
                         && self.mmu.timer.tma != 0xFF;
                     let spent = self.cpu.run_fast(&mut self.mmu, budget, allow_overshoot);
                     if spent > 0 {
@@ -478,9 +445,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     /// HDMA のために、CPU が命令の境界で止まるか。
     #[inline(always)]
     fn hdma_stops_cpu(&self) -> bool {
-        self.mmu.hdma_stall > 0
-            && self.cpu.is_done()
-            && !(self.mmu.hblank_dma_yields && self.cpu.ime && self.mmu.ie & self.mmu.if_ & 0x1F != 0)
+        self.mmu.hdma_stall > 0 && self.cpu.is_done()
     }
 
     /// 1 M-cycle 進める。フレーム完成時に display へ draw し、入力をポーリングする。
@@ -488,10 +453,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     pub fn step(&mut self) -> StepResult {
         let mut result = StepResult::default();
 
-        let ie = self.mmu.ie;
-        // HBlank DMA は命令の途中でも要求されるが、CPU が止まって転送が始まるのは命令の境界とする
+        // HBlank DMA は命令の途中でも始まるが、CPU が止まるのは命令の境界とする
         if self.hdma_stops_cpu() {
-            self.mmu.run_requested_hblank_dma();
             self.mmu.hdma_stall -= 1;
         } else {
             self.cpu.emulate_cycle(&mut self.mmu);
@@ -513,7 +476,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         // PPU/APU のクロックは実機ではダブルスピード切替の影響を受けない。
         // ダブルスピード時の 1 step は実時間で半 M-cycle 相当なので、1 step おきに進める。
         self.mmu.ppu.half_elapsed = ds && !self.mmu.ppu.half_elapsed;
-        self.mmu.advance_oam_dma(1, 2 - self.mmu.ppu.half_elapsed as u32);
+        self.mmu.advance_oam_dma(1);
         if self.mmu.ppu.half_elapsed {
             result.double_speed = true;
             return result;
@@ -541,7 +504,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
 
         if self.mmu.ppu.hblank_trigger {
-            self.mmu.on_hblank_trigger(if self.cpu.ime { ie } else { 0 });
+            self.mmu.run_hblank_dma();
         }
 
         result.double_speed = self.mmu.double_speed();

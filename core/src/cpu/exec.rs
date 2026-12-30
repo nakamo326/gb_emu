@@ -1112,8 +1112,7 @@ pub(crate) fn exec_pop<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
 // 制御・割り込み
 // ──────────────────────────────────────────────
 pub(crate) fn exec_halt<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
-    // IF に見えていれば、まだ受け付けられない割り込みでも HALT に入らない（gambatte の `late_m0irq_halt_dec` による推定）
-    let pending = bus.ie() & bus.read(0xFF0F) & 0x1F;
+    let pending = bus.ie() & bus.if_() & 0x1F;
     if cpu.ime && pending != 0 {
         // EI の直後だけ起こる。HALT に入る前に割り込みが受け付けられ、戻り先は HALT 自身になる
         cpu.regs.pc = cpu.regs.pc.wrapping_sub(1);
@@ -1190,9 +1189,8 @@ pub(crate) fn exec_interrupt<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
         }
         3 => {
             // どの割り込みに応じるかは PCH プッシュの後に決まる。プッシュが IE (0xFFFF) を書き換えて
-            // 要求がなくなった場合、実機は 0x0000 へ飛ぶ。IF に見えるだけの要求も、優先順位に従って選ばれる
-            // （gambatte の `late_m0irq_vs_tima` による推定）
-            let pending = bus.ie() & bus.read(0xFF0F) & 0x1F;
+            // 要求がなくなった場合、実機は 0x0000 へ飛ぶ
+            let pending = bus.ie() & bus.if_() & 0x1F;
             let ret = cpu.regs.pc.wrapping_sub(1);
             cpu.regs.sp = cpu.regs.sp.wrapping_sub(1);
             bus.write(cpu.regs.sp, ret as u8);
@@ -1207,9 +1205,6 @@ pub(crate) fn exec_interrupt<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
             false
         }
         4 => {
-            if cpu.wz != 0x0000 {
-                bus.finish_acknowledging_irq(((cpu.wz - 0x0040) / 0x08) as u8);
-            }
             cpu.regs.pc = cpu.wz;
             true
         }

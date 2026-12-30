@@ -101,7 +101,7 @@ impl WRam {
         self.write(addr, val as u8);
     }
 
-    /// 16 バイト境界の `addr` (`0xC000..=0xFDFF`) から始まる 16 バイト（HDMA の 1 ブロック）。
+    /// 16 バイト境界の `addr` (`0xC000` 以上) から始まる 16 バイト（HDMA の 1 ブロック）。
     #[inline(always)]
     pub fn block(&self, addr: u16) -> &[u8; 16] {
         let base = if (addr & 0x1000) == 0 { 0 } else { self.bank1_offset };

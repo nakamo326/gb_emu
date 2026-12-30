@@ -146,9 +146,6 @@ struct Channel1 {
     sweep_enabled: bool,
     sweep_shadow: u16, // 周波数シャドウレジスタ
     sweep_negate_used: bool,
-    /// Sweep クロックによるオーバーフロー無効化までの残り通常 M-cycle 数（0 = 待機なし）。
-    /// 実機では DIV-APU の Sweep クロックから 1 M-cycle 遅れてオーバーフローが反映される。
-    sweep_overflow_delay: u8,
 }
 
 impl Channel1 {
@@ -171,7 +168,6 @@ impl Channel1 {
             sweep_enabled: false,
             sweep_shadow: 0,
             sweep_negate_used: false,
-            sweep_overflow_delay: 0,
         }
     }
 
@@ -204,15 +200,6 @@ impl Channel1 {
         if !self.enabled {
             return false;
         }
-        if self.sweep_overflow_delay > 0 {
-            self.sweep_overflow_delay -= 1;
-            if self.sweep_overflow_delay == 0 {
-                self.enabled = false;
-                let changed = self.out != 0;
-                self.out = 0;
-                return changed;
-            }
-        }
         if self.freq_timer > 1 {
             self.freq_timer -= 1;
             return false;
@@ -234,9 +221,8 @@ impl Channel1 {
     }
 
     /// Trigger (NR14 bit7 書き込み)
-    fn trigger(&mut self, next_is_envelope: bool, sweep_clocked_soon: bool) {
+    fn trigger(&mut self, next_is_envelope: bool) {
         self.enabled = self.envelope.dac_enabled();
-        self.sweep_overflow_delay = 0;
         // 実機のトリガー後の初回ステップ遅延（+1 M-cycle）と、同一 M-cycle 末尾で tick が走る分（+1）を合わせて +2
         self.freq_timer = self.period + 2;
         self.envelope.reload(next_is_envelope);
@@ -244,22 +230,18 @@ impl Channel1 {
         self.sweep_shadow = self.freq_val();
         let sweep_pace = (self.nr10 >> 4) & 0x07;
         let sweep_step = self.nr10 & 0x07;
-        let base = if sweep_pace == 0 { 8 } else { sweep_pace };
-        // 実機では同じ M-cycle 前半の Sweep クロックより後に NR14 書き込みが走り、
-        // CGB ではさらに 1 M-cycle 前のトリガーでもリスタートホールドにより次エッジの減算が抑止される。
-        // 該当する Sweep クロック 1 回分の減算を +1 で相殺する。
-        self.sweep_timer = base + sweep_clocked_soon as u8;
+        self.sweep_timer = if sweep_pace == 0 { 8 } else { sweep_pace };
         self.sweep_enabled = sweep_pace > 0 || sweep_step > 0;
         self.sweep_negate_used = false;
         // Sweep step != 0 なら即座にオーバーフローチェック
         if sweep_step > 0 {
-            self.sweep_calc_and_check();
+            self.sweep_next_freq();
         }
         self.update_out();
     }
 
-    /// Sweep 計算。オーバーフロー（> 2047）なら false を返す。
-    fn sweep_calc_and_check(&mut self) -> bool {
+    /// Sweep で次に設定する周波数。オーバーフロー（> 2047）ならチャンネルを止めて `None` を返す。
+    fn sweep_next_freq(&mut self) -> Option<u16> {
         let step = self.nr10 & 0x07;
         let negate = self.nr10 & 0x08 != 0;
         let delta = self.sweep_shadow >> step;
@@ -272,9 +254,9 @@ impl Channel1 {
         if new_freq > 2047 {
             self.enabled = false;
             self.out = 0;
-            return false;
+            return None;
         }
-        true
+        Some(new_freq)
     }
 
     /// Sweep クロック（Frame Sequencer Step 2, 6 で呼ぶ）
@@ -286,36 +268,13 @@ impl Channel1 {
             let sweep_pace = (self.nr10 >> 4) & 0x07;
             self.sweep_timer = if sweep_pace == 0 { 8 } else { sweep_pace };
             if self.sweep_enabled && sweep_pace > 0 {
-                let step = self.nr10 & 0x07;
-                let negate = self.nr10 & 0x08 != 0;
-                let delta = self.sweep_shadow >> step;
-                let new_freq = if negate {
-                    self.sweep_negate_used = true;
-                    self.sweep_shadow.wrapping_sub(delta)
-                } else {
-                    self.sweep_shadow + delta
-                };
-                if new_freq > 2047 {
-                    // 実機の Sweep 計算遅延（+1 M-cycle）と同一 M-cycle 末尾の tick 分（+1）を合わせて 2
-                    if self.enabled && self.sweep_overflow_delay == 0 {
-                        self.sweep_overflow_delay = 2;
-                    }
-                    return;
-                }
-                if step > 0 {
+                if let Some(new_freq) = self.sweep_next_freq()
+                    && self.nr10 & 0x07 > 0
+                {
                     self.sweep_shadow = new_freq;
                     self.set_freq(new_freq);
-                    // 再オーバーフローチェック
-                    let delta2 = self.sweep_shadow >> step;
-                    let new_freq2 = if negate {
-                        self.sweep_negate_used = true;
-                        self.sweep_shadow.wrapping_sub(delta2)
-                    } else {
-                        self.sweep_shadow + delta2
-                    };
-                    if new_freq2 > 2047 && self.enabled && self.sweep_overflow_delay == 0 {
-                        self.sweep_overflow_delay = 2;
-                    }
+                    // 新しい周波数でも、オーバーフローだけを調べる
+                    self.sweep_next_freq();
                 }
             }
         }
@@ -325,25 +284,16 @@ impl Channel1 {
     fn clock_length(&mut self) {
         if self.length.clock() {
             self.enabled = false;
-            self.sweep_overflow_delay = 0;
             self.out = 0;
         }
     }
 
-    fn write(
-        &mut self,
-        addr: u16,
-        val: u8,
-        extra_length_clock: bool,
-        next_is_envelope: bool,
-        sweep_clocked_soon: bool,
-    ) {
+    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool, next_is_envelope: bool) {
         match addr {
             0xFF10 => {
                 // 減算スイープ計算後に negate ビットをクリアすると即座にチャンネル無効化（実機仕様）
                 if self.sweep_negate_used && (val & 0x08 == 0) {
                     self.enabled = false;
-                    self.sweep_overflow_delay = 0;
                 }
                 self.nr10 = val & 0x7F;
             }
@@ -359,7 +309,6 @@ impl Channel1 {
                 self.envelope.pace = val & 0x07;
                 if !self.envelope.dac_enabled() {
                     self.enabled = false;
-                    self.sweep_overflow_delay = 0;
                 }
             }
             0xFF13 => {
@@ -371,10 +320,9 @@ impl Channel1 {
                 self.period = 2048 - self.freq_val();
                 if self.length.write_control(val, extra_length_clock) {
                     self.enabled = false;
-                    self.sweep_overflow_delay = 0;
                 }
                 if val & 0x80 != 0 {
-                    self.trigger(next_is_envelope, sweep_clocked_soon);
+                    self.trigger(next_is_envelope);
                 }
             }
             _ => {}
@@ -402,7 +350,6 @@ impl Channel1 {
         self.envelope = VolumeEnvelope::new();
         self.sweep_timer = 0; self.sweep_enabled = false; self.sweep_shadow = 0;
         self.sweep_negate_used = false;
-        self.sweep_overflow_delay = 0;
     }
 }
 
@@ -554,9 +501,6 @@ struct Channel3 {
     nr34: u8,
     enabled: bool,
     wave_pos: u8, // 0-31
-    /// 直前の M-cycle 後半（実機の CPU アクセスと重なる 2 T-cycle）に Wave RAM を読んだか。
-    /// DMG では CH3 有効中の Wave RAM 読み書きがこのタイミングでのみ成立する。
-    wave_just_read: bool,
     vol_shift: u8, // 4=mute, 0=100%, 1=50%, 2=25%
     freq_timer: u16,
     period: u16,
@@ -571,7 +515,7 @@ impl Channel3 {
     fn new() -> Self {
         Self {
             nr30: 0, nr31: 0, nr32: 0, nr33: 0, nr34: 0,
-            enabled: false, wave_pos: 0, wave_just_read: false, vol_shift: 4,
+            enabled: false, wave_pos: 0, vol_shift: 4,
             freq_timer: 0, period: 2048, out: 0,
             length: LengthCounter::new(256),
             wave_ram: [0; 16],
@@ -610,7 +554,6 @@ impl Channel3 {
 
     #[inline(always)]
     fn tick(&mut self) -> bool {
-        self.wave_just_read = false;
         if !self.enabled {
             return false;
         }
@@ -622,7 +565,7 @@ impl Channel3 {
             return false;
         }
         let mut stepped = false;
-        for i in 0..2 {
+        for _ in 0..2 {
             if self.freq_timer > 0 {
                 self.freq_timer -= 1;
             }
@@ -630,9 +573,6 @@ impl Channel3 {
                 self.freq_timer = self.period;
                 self.wave_pos = (self.wave_pos + 1) & 31;
                 stepped = true;
-                if i == 1 {
-                    self.wave_just_read = true;
-                }
             }
         }
         if stepped {
@@ -668,7 +608,6 @@ impl Channel3 {
         // 実機ではトリガーから最初のサンプルを読むまでに 6 T-cycle 余分にかかる
         self.freq_timer = self.period + 3;
         self.wave_pos = 0;
-        self.wave_just_read = false;
         self.update_out();
     }
 
@@ -717,9 +656,9 @@ impl Channel3 {
             }
             0xFF30..=0xFF3F => {
                 // CH3 有効時: wave_pos/2 のバイトにアクセスが向く。
-                // DMG では CH3 が Wave RAM を読んだ直後のサイクルのみ書き込みが通り、それ以外は無視される。
+                // DMG では、CH3 が Wave RAM を読む瞬間を除いて無視される。その瞬間は再現しない。
                 let idx = if self.enabled {
-                    if !cgb_mode && !self.wave_just_read {
+                    if !cgb_mode {
                         return;
                     }
                     (self.wave_pos >> 1) as usize
@@ -745,7 +684,7 @@ impl Channel3 {
             0xFF1E => self.nr34 | 0xBF,
             0xFF30..=0xFF3F => {
                 if self.enabled {
-                    if cgb_mode || self.wave_just_read {
+                    if cgb_mode {
                         self.wave_ram[(self.wave_pos >> 1) as usize]
                     } else {
                         0xFF
@@ -760,7 +699,7 @@ impl Channel3 {
 
     fn reset(&mut self) {
         self.nr30 = 0; self.nr31 = 0; self.nr32 = 0; self.nr33 = 0; self.nr34 = 0;
-        self.enabled = false; self.wave_pos = 0; self.wave_just_read = false; self.vol_shift = 4;
+        self.enabled = false; self.wave_pos = 0; self.vol_shift = 4;
         self.freq_timer = 0; self.period = 2048; self.out = 0;
         self.length = LengthCounter::new(256);
         self.wave_out = [0; 32];
@@ -927,7 +866,7 @@ pub struct Apu {
     gain_lr: [u32; 4],
 
     powered: bool, // NR52 bit7
-    /// CGB として動作しているか（電源 OFF 時の Length カウンターの扱いが違う）
+    /// CGB として動作しているか（CH3 の動作中の Wave RAM の扱いが違う）
     pub cgb_mode: bool,
 
     // Frame Sequencer（DIV の bit 4 / 倍速 bit 5 立ち下がりエッジで外部から進める）
@@ -1069,7 +1008,6 @@ impl Apu {
     #[cold]
     #[inline(never)]
     fn advance_powered_off<A: AudioSink>(&mut self, mut n: u32, audio: &mut A) {
-        self.ch3.wave_just_read = false;
         self.acc_lr = 0;
         self.acc_n = 0;
         let sample_rem = self.sample_rem;
@@ -1088,7 +1026,6 @@ impl Apu {
     #[cold]
     #[inline(never)]
     fn advance_silent<A: AudioSink>(&mut self, mut n: u32, audio: &mut A) {
-        self.ch3.wave_just_read = false;
 
         let sample_rem = self.sample_rem;
         if n < sample_rem {
@@ -1118,22 +1055,10 @@ impl Apu {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn drain_sweep_delay<A: AudioSink>(&mut self, mut n: u32, audio: &mut A) -> u32 {
-        while self.ch1.sweep_overflow_delay > 0 && n > 0 {
-            if let Some((l, r, cnt)) = self.emulate_cycle_raw() {
-                audio.push_raw(l, r, cnt);
-            }
-            n -= 1;
-        }
-        n
-    }
-
     /// `n` 通常 M-cycle まとめて進め、生成されたサンプルを `audio` へ送出する。
     /// イベント（Frame Sequencer / 有効チャンネルのタイマー / サンプル境界）間を一括スキップすることで
     /// `emulate_cycle()` と 100% 同一の出力を保ちつつ呼び出しコストを大幅に削減する。
-    pub fn advance<A: AudioSink>(&mut self, mut n: u32, audio: &mut A) {
+    pub fn advance<A: AudioSink>(&mut self, n: u32, audio: &mut A) {
         if n == 0 {
             return;
         }
@@ -1148,14 +1073,6 @@ impl Apu {
             return;
         }
 
-        // CH1 Sweep オーバーフローの遅延無効化が進行中（最大 2 M-cycle）なら 1 サイクルずつ消化する
-        if self.ch1.sweep_overflow_delay > 0 {
-            n = self.drain_sweep_delay(n, audio);
-            if n == 0 {
-                return;
-            }
-        }
-
         let mut t = self.load_timers();
         let mut next_frac = self.sample_next_frac;
         let mut sample_rem = self.sample_rem;
@@ -1164,7 +1081,6 @@ impl Apu {
         let mut cur_lr = self.cur_lr;
         let end = n;
         let mut now = 0u32;
-        self.ch3.wave_just_read = false;
 
         loop {
             // 次の発火サイクルの手前まで出力は一定。絶対時刻 `now` を使うことで
@@ -1270,9 +1186,6 @@ impl Apu {
                 let ch = &mut self.ch3;
                 let period = ch.period as u32;
                 let odd = t.ch3_odd;
-                if end - now == 1 && (odd == 0 || period == 1) {
-                    ch.wave_just_read = true;
-                }
                 let half = if period > 1 {
                     ch.wave_pos = (ch.wave_pos + 1) & 31;
                     period - odd
@@ -1357,7 +1270,6 @@ impl Apu {
     #[inline(always)]
     fn emulate_cycle_raw(&mut self) -> Option<(u32, u32, u32)> {
         if !self.powered {
-            self.ch3.wave_just_read = false;
             // 無音サンプルでカウンタを回す
             self.acc_lr = 0;
             self.acc_n = 0;
@@ -1411,25 +1323,11 @@ impl Apu {
         Some((acc_l as f32 * inv, acc_r as f32 * inv))
     }
 
-    /// 電源 ON 時に DIV-APU ビットが 1 だった場合の「初回イベントスキップ待ち」フラグ。
-    const FS_SKIP: u8 = 0x80;
-    /// 初回イベントをスキップ済みで、次のイベントから step 0 を実行する待ちフラグ。
-    const FS_SKIPPED: u8 = 0x40;
-
     /// DIV-APU（DIV の bit 4、倍速時は bit 5 の立ち下がりエッジ）により Frame Sequencer を 1 ステップ進める。
     #[inline(never)]
     pub fn clock_frame_sequencer(&mut self) {
         if !self.powered {
             return;
-        }
-        if self.fs_step & Self::FS_SKIP != 0 {
-            // DIV-APU ビットが 1 のときに電源 ON した直後の最初のイベントはスキップされる
-            // （extra length clock 用の bit 0 は 1 のまま保つ）
-            self.fs_step = Self::FS_SKIPPED | 1;
-            return;
-        }
-        if self.fs_step & Self::FS_SKIPPED != 0 {
-            self.fs_step = 0;
         }
         match self.fs_step {
             0 | 4 => {
@@ -1505,36 +1403,23 @@ impl Apu {
         }
     }
 
-    fn length_counters(&mut self) -> [&mut LengthCounter; 4] {
-        [&mut self.ch1.length, &mut self.ch2.length, &mut self.ch3.length, &mut self.ch4.length]
-    }
-
-    /// NR52 (0xFF26) への書き込み。`div_apu_high` は現在の DIV-APU ビット（通常 DIV bit 4 / 倍速 bit 5）。
-    pub fn write_nr52(&mut self, val: u8, div_apu_high: bool) {
+    /// NR52 (0xFF26) への書き込み。
+    fn write_nr52(&mut self, val: u8) {
         let was_powered = self.powered;
         self.powered = val & 0x80 != 0;
         if was_powered && !self.powered {
             // 電源 OFF: 0xFF10-0xFF25 をリセット
-            let lengths = self.length_counters().map(|l| l.counter);
             self.ch1.reset();
             self.ch2.reset();
             self.ch3.reset();
             self.ch4.reset();
-            if !self.cgb_mode {
-                // DMG の Length カウンターは電源を切っても保持される
-                for (l, counter) in self.length_counters().into_iter().zip(lengths) {
-                    l.counter = counter;
-                }
-            }
             self.nr50 = 0;
             self.nr51 = 0;
             self.gain_lr = [0; 4];
             self.cur_lr = 0;
         } else if !was_powered && self.powered {
-            // 電源 ON: 次のステップが 0 になるよう Frame Sequencer をリセット（DIV 位相は保持）。
-            // ただし DIV-APU ビットが 1 の間に電源 ON すると最初のイベントがスキップされ、
-            // その間の extra length clock も有効になる。
-            self.fs_step = if div_apu_high { Self::FS_SKIP | 1 } else { 0 };
+            // 電源 ON: 次のステップが 0 になるよう Frame Sequencer をリセット（DIV 位相は保持）
+            self.fs_step = 0;
             self.update_gains();
             self.refresh_mix();
         }
@@ -1548,8 +1433,7 @@ impl Apu {
     /// この時点で CH1 は有効のまま音量が 0 まで減衰しており、CH2/CH3/CH4 は未使用のまま。
     pub fn apply_boot_state(&mut self, cgb_mode: bool) {
         self.cgb_mode = cgb_mode;
-        // Boot ROM 完了時点で既に電源 ON 済みなので初回 DIV-APU スキップは起こさない
-        self.write_nr52(0x80, false);
+        self.write_nr52(0x80);
         self.write(0xFF25, 0xF3); // NR51
         self.write(0xFF24, 0x77); // NR50
         self.write(0xFF10, 0x80); // NR10
@@ -1573,24 +1457,12 @@ impl Apu {
         self.refresh_mix();
     }
 
-    pub fn write(&mut self, addr: u16, val: u8) {
-        self.write_with_div_edge(addr, val, false, false);
-    }
-
     /// APU レジスタへの書き込み。
-    /// `div_apu_edge` はこの M-cycle 末尾、`div_apu_edge_next` は次の通常 M-cycle 末尾で
-    /// DIV-APU 立ち下がりエッジが起きるとき true。
-    pub fn write_with_div_edge(
-        &mut self,
-        addr: u16,
-        val: u8,
-        div_apu_edge: bool,
-        div_apu_edge_next: bool,
-    ) {
+    pub fn write(&mut self, addr: u16, val: u8) {
         // NR52 と Wave RAM は電源 OFF でも書き込み可
         match addr {
             0xFF26 => {
-                self.write_nr52(val, false);
+                self.write_nr52(val);
                 return;
             }
             0xFF30..=0xFF3F => {
@@ -1604,37 +1476,15 @@ impl Apu {
         }
 
         if !self.powered {
-            // 電源 OFF 中はほかへの書き込みを無視する。DMG だけは NRx1 の長さ設定が届く
-            if !self.cgb_mode {
-                match addr {
-                    0xFF11 => self.ch1.length.load(val & 0x3F),
-                    0xFF16 => self.ch2.length.load(val & 0x3F),
-                    0xFF1B => self.ch3.length.load(val),
-                    0xFF20 => self.ch4.length.load(val & 0x3F),
-                    _ => {}
-                }
-            }
+            // 電源 OFF 中はほかへの書き込みを無視する
             return;
         }
 
-        // Length をクロックするのは偶数ステップ、Envelope はステップ 7、Sweep はステップ 2・6。
-        // 実機では CPU の書き込みは M-cycle 後半に起きるため、同じ M-cycle で DIV-APU 立ち下がりエッジが
-        // 起きるときはエッジ処理後のステップでトリガーされたものとして扱う。
-        // さらに CGB では CH1 のリスタートホールドが 1 M-cycle 長く、次の通常 M-cycle 末尾の Sweep クロックも
-        // カウンタ減算が抑止される。
+        // Length をクロックするのは偶数ステップ、Envelope はステップ 7
         let extra_length_clock = self.fs_step & 1 != 0;
-        let next_is_envelope = self.fs_step == 7 || (div_apu_edge && self.fs_step == 6);
-        let sweep_clocked_soon =
-            (div_apu_edge || (self.cgb_mode && div_apu_edge_next))
-                && (self.fs_step == 2 || self.fs_step == 6);
+        let next_is_envelope = self.fs_step == 7;
         match addr {
-            0xFF10..=0xFF14 => self.ch1.write(
-                addr,
-                val,
-                extra_length_clock,
-                next_is_envelope,
-                sweep_clocked_soon,
-            ),
+            0xFF10..=0xFF14 => self.ch1.write(addr, val, extra_length_clock, next_is_envelope),
             0xFF15 => {}
             0xFF16..=0xFF19 => self.ch2.write(addr, val, extra_length_clock, next_is_envelope),
             0xFF1A..=0xFF1E => self.ch3.write(addr, val, extra_length_clock, self.cgb_mode),
@@ -2076,20 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn length_counters_survive_power_off_only_on_dmg() {
-        for (cgb_mode, expected) in [(false, 10), (true, 64)] {
-            let mut apu = Apu::new();
-            apu.cgb_mode = cgb_mode;
-            apu.write(0xFF26, 0x80);
-            apu.write(0xFF26, 0x00);
-            apu.write(0xFF16, 64 - 10); // 電源 OFF 中の書き込み
-            apu.write(0xFF26, 0x80);
-            assert_eq!(apu.ch2.length.counter, expected, "cgb={cgb_mode}");
-        }
-    }
-
-    #[test]
-    fn dmg_wave_ram_access_while_on_requires_same_cycle_read() {
+    fn wave_ram_access_while_on_is_blocked_on_dmg_and_redirected_on_cgb() {
         let setup = |cgb_mode: bool| {
             let mut apu = Apu::new();
             apu.cgb_mode = cgb_mode;
@@ -2098,7 +1935,7 @@ mod tests {
                 apu.write(0xFF30 + i, (i as u8) * 0x11 + 0x10);
             }
             // freq = 0x7FD -> period = 3 (6 T-cycles):
-            // trigger 後 M=0..2 で timer 6->4->2->(1->0: pos=1, 2nd half read!)
+            // trigger 後 M=0..2 で timer 6->4->2->(1->0: pos=1)、M=4 で pos=2 (byte 1)
             apu.write(0xFF1A, 0x80);
             apu.write(0xFF1D, 0xFD);
             apu.write(0xFF1E, 0x87);
@@ -2115,21 +1952,16 @@ mod tests {
             dmg_reads.push(dmg.read(0xFF30));
             cgb_reads.push(cgb.read(0xFF30));
         }
-        // M=2 終了時 (index 2): 2nd half で pos=1 (byte 0 = 0x10) を読む -> DMG=0x10
-        // M=3 終了時 (index 3): 読みなし -> DMG=0xFF, CGB=0x10
-        // M=4 終了時 (index 4): 1st half で pos=2 (byte 1 = 0x21) を読む -> DMG=0xFF, CGB=0x21
-        // M=5 終了時 (index 5): 2nd half で pos=3 (byte 1 = 0x21) を読む -> DMG=0x21, CGB=0x21
-        assert_eq!(dmg_reads, [0xFF, 0xFF, 0x10, 0xFF, 0xFF, 0x21]);
+        assert_eq!(dmg_reads, [0xFF; 6]);
         assert_eq!(cgb_reads, [0x10, 0x10, 0x10, 0x10, 0x21, 0x21]);
 
-        // 書き込み: DMG は wave_just_read でないとき無視、CGB は現在位置のバイトへ書く
+        // 書き込み: DMG は無視、CGB は現在位置のバイトへ書く
         let mut dmg_w = setup(false);
         let mut cgb_w = setup(true);
         for _ in 0..5 {
             dmg_w.emulate_cycle();
             cgb_w.emulate_cycle();
         }
-        // index 4 (1st half で pos=2 = byte 1): DMG は無視、CGB は byte 1 を上書き
         dmg_w.write(0xFF30, 0x99);
         cgb_w.write(0xFF30, 0x99);
         dmg_w.write(0xFF1A, 0x00);
@@ -2176,40 +2008,6 @@ mod tests {
     }
 
     #[test]
-    fn apu_advance_matches_emulate_cycle_for_dmg_wave_just_read() {
-        struct NullSink;
-        impl AudioSink for NullSink {
-            fn push(&mut self, _l: f32, _r: f32) {}
-        }
-        for nr33 in [0xFFu8, 0xFE, 0xFD, 0xFC, 0xFB] {
-            for step_chunk in [1u32, 2, 3, 5, 7] {
-                let mut slow = Apu::new();
-                let mut fast = Apu::new();
-                for a in [&mut slow, &mut fast] {
-                    a.write(0xFF26, 0x80);
-                    for i in 0u16..16 {
-                        a.write(0xFF30 + i, (i as u8) * 0x11 + 1);
-                    }
-                    a.write(0xFF1A, 0x80);
-                    a.write(0xFF1D, nr33);
-                    a.write(0xFF1E, 0x87);
-                }
-                for _ in 0..40 {
-                    for _ in 0..step_chunk {
-                        slow.emulate_cycle();
-                    }
-                    fast.advance(step_chunk, &mut NullSink);
-                    assert_eq!(
-                        (fast.read(0xFF30), fast.ch3.wave_pos, fast.ch3.freq_timer, fast.ch3.wave_just_read),
-                        (slow.read(0xFF30), slow.ch3.wave_pos, slow.ch3.freq_timer, slow.ch3.wave_just_read),
-                        "nr33={nr33:#x} chunk={step_chunk}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn pulse_duty_output_starts_low_after_power_on_and_latches_on_clock() {
         let mut apu = Apu::new();
         apu.write(0xFF26, 0x80);
@@ -2246,43 +2044,15 @@ mod tests {
     }
 
     #[test]
-    fn nr52_power_on_while_div_apu_high_skips_first_event() {
-        let mut apu = Apu::new();
-        // DIV-APU ビットが 1 の状態で電源 ON → extra_length_clock=true、最初のイベントはスキップ
-        apu.write_nr52(0x80, true);
-        apu.write(0xFF16, 61); // CH2 length = 3
-        apu.write(0xFF17, 0xF0);
-        apu.write(0xFF19, 0xC0); // extra clock で 3 -> 2
-        assert_eq!(apu.ch2.length.counter, 2);
-        assert_eq!(apu.read(0xFF26) & 0x02, 0x02);
-
-        // 1 回目の DIV-APU イベントはスキップされ length が減らない
-        apu.clock_frame_sequencer();
-        assert_eq!(apu.ch2.length.counter, 2);
-
-        // 2 回目で step 0 (Length: 2 -> 1)、3 回目は step 1 (なし)、4 回目で step 2 (Length: 1 -> 0)
-        apu.clock_frame_sequencer();
-        assert_eq!(apu.ch2.length.counter, 1);
-        apu.clock_frame_sequencer();
-        assert_eq!(apu.ch2.length.counter, 1);
-        apu.clock_frame_sequencer();
-        assert_eq!(apu.ch2.length.counter, 0);
-        assert_eq!(apu.read(0xFF26) & 0x02, 0x00);
-    }
-
-    #[test]
     fn envelope_trigger_before_step_7_adds_one_to_timer() {
-        let run = |advance_steps: u8, div_edge: bool| {
+        let run = |advance_steps: u8| {
             let mut apu = Apu::new();
-            apu.write_nr52(0x80, false);
+            apu.write(0xFF26, 0x80);
             for _ in 0..advance_steps {
                 apu.clock_frame_sequencer();
             }
             apu.write(0xFF17, 0x09); // vol=0, add=true, pace=1
-            apu.write_with_div_edge(0xFF19, 0x87, div_edge, false);
-            if div_edge {
-                apu.clock_frame_sequencer();
-            }
+            apu.write(0xFF19, 0x87);
             // 次の step 7 まで進める
             while apu.fs_step != 7 {
                 apu.clock_frame_sequencer();
@@ -2296,53 +2066,10 @@ mod tests {
             (after_first, after_second)
         };
 
-        // step 6 (非エッジ) のトリガーは通常どおり 1 回目の step 7 で音量が増える
-        assert_eq!(run(6, false), (1, 2));
+        // step 6 のトリガーは通常どおり 1 回目の step 7 で音量が増える
+        assert_eq!(run(6), (1, 2));
         // step 7 直前でのトリガーは timer = pace + 1 となり、2 回目の step 7 で初めて音量が増える
-        assert_eq!(run(7, false), (0, 1));
-        // 同一 M-cycle 末尾に step 6 エッジが来るトリガーも実機どおり +1 となる
-        assert_eq!(run(6, true), (0, 1));
-    }
-
-    #[test]
-    fn ch1_trigger_on_sweep_div_edge_and_overflow_delay() {
-        let run = |cgb_mode: bool, div_edge: bool, div_edge_next: bool| {
-            let mut apu = Apu::new();
-            apu.cgb_mode = cgb_mode;
-            apu.write_nr52(0x80, false);
-            // step 2 (Sweep) の手前まで進める
-            apu.clock_frame_sequencer(); // 0 -> 1
-            apu.clock_frame_sequencer(); // 1 -> 2
-            apu.write(0xFF10, 0x20); // pace=2, shift=0
-            apu.write(0xFF12, 0xF0);
-            apu.write(0xFF13, 0x00);
-            apu.write_with_div_edge(0xFF14, 0x87, div_edge, div_edge_next);
-            apu.clock_frame_sequencer(); // step 2
-            for _ in 0..4 {
-                apu.clock_frame_sequencer(); // step 6
-            }
-            let active_at_step6_end = {
-                apu.emulate_cycle();
-                apu.emulate_cycle();
-                apu.ch1.enabled
-            };
-            for _ in 0..4 {
-                apu.clock_frame_sequencer(); // 次の step 2
-            }
-            // Sweep クロック直後と 1 tick 目（同一 M-cycle 末尾）はまだ有効、2 tick 目（1 M-cycle 後）で無効化
-            let active_immediately = apu.ch1.enabled;
-            apu.emulate_cycle();
-            let active_after_1 = apu.ch1.enabled;
-            apu.emulate_cycle();
-            let active_after_2 = apu.ch1.enabled;
-            (active_at_step6_end, active_immediately, active_after_1, active_after_2)
-        };
-
-        // DMG/CGB ともに同一 M-cycle エッジは次エッジへ送られ、2 回目の Sweep の 1 M-cycle 後に無効化
-        assert_eq!(run(false, true, false), (true, true, true, false));
-        // CGB は 1 M-cycle 前のエッジでも同様にホールドされ、DMG はそのまま step 6 で無効化される
-        assert_eq!(run(true, false, true), (true, true, true, false));
-        assert_eq!(run(false, false, true).0, false);
+        assert_eq!(run(7), (0, 1));
     }
 
     #[test]

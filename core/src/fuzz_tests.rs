@@ -337,7 +337,7 @@ fn build_hdma_halt_rom(rng: &mut Rng) -> Vec<u8> {
         code.extend(std::iter::repeat_n(0, rng.below(40) as usize));
         match rng.below(9) {
             0..=1 => {
-                let src = rng.pick(&[0xC0u8, 0x40, 0xFF]);
+                let src = rng.pick(&[0xC0u8, 0x40]);
                 code.extend(ldh(0x51, src));
                 code.extend(ldh(0x52, rng.byte()));
                 code.extend(ldh(0x55, 0x80 | rng.byte()));
@@ -354,7 +354,7 @@ fn build_hdma_halt_rom(rng: &mut Rng) -> Vec<u8> {
             }
             5 => code.extend([0x3C, 0xE0, rng.pick(&[0x11u8, 0x13, 0x14, 0x23, 0x30])]),
             6 => code.extend([0xF0, rng.pick(&[0x04u8, 0x05, 0x26, 0x41, 0x44, 0x55]), 0xE0, 0x90 + rng.below(16) as u8]),
-            // 要求されたブロックが送られる前に、転送先・長さ・VRAM バンクが変わるか、取り消される
+            // HBlank DMA の途中で、転送先・長さ・VRAM バンクが変わるか、取り消される
             7 => {
                 let (reg, val) = rng.pick(&[(0x54u8, 0xFFu8), (0x55, 0x03), (0x55, 0x83), (0x4F, 0x01)]);
                 code.extend(ldh(reg, rng.byte() & val | val & 0x80));
@@ -444,7 +444,6 @@ fn run_frame_matches_step_with_window_changes() {
 }
 
 /// OAM DMA の転送中に、HRAM のプログラムから読み書き・HALT・転送のやり直し・バンクの切り替えをするプログラム。
-/// 乱数の命令列は ROM で動くため、ROM や WRAM からの転送が始まると、競合で命令が化けて長く続かない。
 fn build_oam_dma_rom(rng: &mut Rng) -> Vec<u8> {
     const ROUTINES: usize = 0x1000;
     const ROUTINE_LEN: usize = 0x58;
@@ -589,7 +588,7 @@ fn hdma_block_copy_matches_bytewise_transfer() {
 
         let lcd_cycles = rng.below(114); // LCD OFF / Mode 2 / Mode 3 / Mode 0 のいずれかで転送する
         let (vbk, svbk) = (rng.byte(), rng.byte());
-        // 転送元は全アドレス空間、転送先は VRAM 末尾を超える場合も含む
+        // 転送元は 0xE000 以上（WRAM のエコー）、転送先は VRAM 末尾を超える場合も含む
         let (src, dst) = (rng.next() as u16 & 0xFFF0, rng.next() as u16 & 0x1FF0);
         let blocks = 1 + if rng.below(4) == 0 { rng.below(128) } else { rng.below(8) } as u16;
         let seed = rng.next() as u64 | 1;
@@ -613,7 +612,8 @@ fn hdma_block_copy_matches_bytewise_transfer() {
         }
 
         for i in 0..blocks * 16 {
-            let byte = expected.read(src.wrapping_add(i));
+            let addr = src.wrapping_add(i);
+            let byte = expected.read(if addr >= 0xE000 { addr - 0x2000 } else { addr });
             expected.ppu.write(0x8000 | (dst + i), byte);
         }
         for (reg, val) in [(0xFF51, src >> 8), (0xFF52, src), (0xFF53, dst >> 8), (0xFF54, dst)] {
