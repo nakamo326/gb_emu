@@ -25,22 +25,18 @@ use crate::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
 #[cfg(all(not(feature = "alloc"), not(feature = "scanline-only")))]
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::ppu::Ppu;
+use crate::save::{Backup, SaveBuf};
 use crate::timer::Timers;
 
 pub const BIOS_SIZE: usize = 0x4000;
 pub const EWRAM_SIZE: usize = 0x4_0000;
 pub const IWRAM_SIZE: usize = 0x8000;
-pub const SRAM_SIZE: usize = 0x1_0000;
+pub use crate::save::SRAM_SIZE;
 
 #[cfg(feature = "alloc")]
 type RamBuf<const N: usize> = Box<[u8; N]>;
 #[cfg(not(feature = "alloc"))]
 type RamBuf<const N: usize> = &'static mut [u8; N];
-
-#[cfg(feature = "alloc")]
-type SramBuf = Box<[u8]>;
-#[cfg(not(feature = "alloc"))]
-type SramBuf = &'static mut [u8; SRAM_SIZE];
 
 #[cfg(feature = "alloc")]
 type RomBuf = Vec<u8>;
@@ -82,9 +78,7 @@ pub struct Bus {
     ewram: RamBuf<EWRAM_SIZE>,
     iwram: RamBuf<IWRAM_SIZE>,
     pub rom: RomBuf,
-    pub sram: SramBuf,
-    /// SRAM に書き込みがあった（ホストのセーブファイル永続化判定用）
-    pub sram_dirty: bool,
+    pub backup: Backup,
 
     pub ppu: Ppu,
     pub dma: Dma,
@@ -165,7 +159,7 @@ impl Bus {
         bios: Option<BiosBuf>,
         ewram: RamBuf<EWRAM_SIZE>,
         iwram: RamBuf<IWRAM_SIZE>,
-        sram: SramBuf,
+        sram: SaveBuf,
         ppu: Ppu,
     ) -> Self {
         Self {
@@ -173,8 +167,7 @@ impl Bus {
             ewram,
             iwram,
             rom,
-            sram,
-            sram_dirty: false,
+            backup: Backup::new(sram),
             ppu,
             dma: Dma::new(),
             timers: Timers::new(),
@@ -321,7 +314,7 @@ impl Bus {
             0x5 => self.ppu.palette[addr as usize & 0x3FF],
             0x6 => self.ppu.vram[vram_index(addr)],
             0x7 => self.ppu.oam[addr as usize & 0x3FF],
-            0xE | 0xF => self.sram[addr as usize & (SRAM_SIZE - 1)],
+            0xE | 0xF => self.backup.read(addr),
             _ => 0,
         }
     }
@@ -372,7 +365,7 @@ impl Bus {
             0x7 => read_le16(&*self.ppu.oam, addr as usize & 0x3FE),
             // SRAM は 8bit バス: 1 バイトを読み 2 バイトに複製して返す
             0xE | 0xF => {
-                let b = self.sram[raw_addr as usize & (SRAM_SIZE - 1)] as u16;
+                let b = self.backup.read(raw_addr) as u16;
                 b | (b << 8)
             }
             _ => 0,
@@ -434,7 +427,7 @@ impl Bus {
             0x6 => read_le32(&*self.ppu.vram, vram_index(addr)),
             0x7 => read_le32(&*self.ppu.oam, addr as usize & 0x3FC),
             // SRAM は 8bit バス: 1 バイトを読み 4 バイトに複製して返す
-            0xE | 0xF => (self.sram[raw_addr as usize & (SRAM_SIZE - 1)] as u32) * 0x0101_0101,
+            0xE | 0xF => (self.backup.read(raw_addr) as u32) * 0x0101_0101,
             _ => 0,
         }
     }
@@ -471,10 +464,7 @@ impl Bus {
             }
             // OAM へのバイト書き込みは無視される
             0x7 => {}
-            0xE | 0xF => {
-                self.sram[addr as usize & (SRAM_SIZE - 1)] = val;
-                self.sram_dirty = true;
-            }
+            0xE | 0xF => self.backup.write(addr, val),
             _ => {}
         }
     }
@@ -507,10 +497,7 @@ impl Bus {
             0x6 => write_le16(&mut *self.ppu.vram, vram_index(addr), val),
             0x7 => write_le16(&mut *self.ppu.oam, addr as usize & 0x3FE, val),
             // SRAM は 8bit バス: raw_addr の下位 1bit で選択した 1 バイトだけを非アラインアドレスへ書く
-            0xE | 0xF => {
-                self.sram[raw_addr as usize & (SRAM_SIZE - 1)] = (val >> ((raw_addr & 1) * 8)) as u8;
-                self.sram_dirty = true;
-            }
+            0xE | 0xF => self.backup.write(raw_addr, (val >> ((raw_addr & 1) * 8)) as u8),
             _ => {}
         }
     }
@@ -550,10 +537,7 @@ impl Bus {
             0x6 => write_le32(&mut *self.ppu.vram, vram_index(addr), val),
             0x7 => write_le32(&mut *self.ppu.oam, addr as usize & 0x3FC, val),
             // SRAM は 8bit バス: raw_addr の下位 2bit で選択した 1 バイトだけを非アラインアドレスへ書く
-            0xE | 0xF => {
-                self.sram[raw_addr as usize & (SRAM_SIZE - 1)] = (val >> ((raw_addr & 3) * 8)) as u8;
-                self.sram_dirty = true;
-            }
+            0xE | 0xF => self.backup.write(raw_addr, (val >> ((raw_addr & 3) * 8)) as u8),
             _ => {}
         }
     }
