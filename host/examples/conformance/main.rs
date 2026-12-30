@@ -5,6 +5,7 @@
 //! 通常は `tools/conformance.sh` から使う。画面でしか合否が分からない ROM は対象にしない。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gb_core::bootrom::Bootrom;
 use gb_core::gameboy::GameBoy;
@@ -74,6 +75,29 @@ fn passes(rom: &Path) -> bool {
     false
 }
 
+/// `items` を全コアに分けて `f` に渡し、結果を元の順で返す。
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = vec![];
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { return done };
+                        done.push((i, f(item)));
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+    });
+    results.sort_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, r)| r).collect()
+}
+
 fn main() {
     let root = PathBuf::from(std::env::args().nth(1).expect("usage: conformance <dir>"));
     let mut summary = String::new();
@@ -83,7 +107,8 @@ fn main() {
         let mut roms = vec![];
         collect_roms(&root.join(suite), &mut roms);
         roms.sort();
-        let failed: Vec<_> = roms.iter().filter(|rom| !passes(rom)).collect();
+        let results = parallel_map(&roms, |rom| passes(rom));
+        let failed: Vec<_> = roms.iter().zip(results).filter(|(_, ok)| !ok).map(|(rom, _)| rom).collect();
         let passed = roms.len() - failed.len();
         summary += &format!("| `{suite}` | {passed} / {} |\n", roms.len());
         for rom in failed {
