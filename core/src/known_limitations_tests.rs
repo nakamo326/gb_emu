@@ -33,6 +33,7 @@
 //! | DMG では、APU の電源を切っても Length カウンターが残り、切っている間も NRx1 の長さを書ける | blargg `dmg_sound` の 08・11 |
 //! | シリアルのクロックは DIV と同じカウンタで動き、転送中の SB は 1 bit ずつずれる。相手がいないので、書いてから一定の時間で終わるものとして扱う | mooneye `boot_sclk_align-dmgABCmgb`、gambatte `serial` |
 //! | HALT の間は OAM DMA の転送が止まる | gambatte `oamdma` の `oamdmasrc80_halt_*` |
+//! | OAM DMA は 1 M-cycle に 1 バイトずつ転送し、その間に同じバスへアクセスした CPU とは競合する。最初のバイトを転送するときに、まとめてコピーする | gambatte `oamdma` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!

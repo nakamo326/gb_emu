@@ -1965,7 +1965,6 @@ impl Ppu {
         self.mode == Mode::HBlank
     }
 
-    /// OAM DMA が VRAM から読む値。CPU と違い、モード 3 は LY に合わせた時刻に始まる。
     /// OAM DMA の転送が始まるか終わったことを知らせる。
     /// `half_cycles` は、PPU が最後に進んでからその時刻までの長さ（0.5 M-cycle 単位）。
     #[cold]
@@ -1987,14 +1986,15 @@ impl Ppu {
         }
     }
 
+    /// OAM DMA が VRAM から読む値。まとめてコピーする時点のモードで全体が決まらないよう、モード 3 でも読めるものとする。
     pub fn oam_dma_read_vram(&self, addr: u16) -> u8 {
-        if self.mode == Mode::Drawing { 0xFF } else { self.vram[(self.vbk & 1) as usize][addr as usize & 0x1FFF] }
+        self.vram[(self.vbk & 1) as usize][addr as usize & 0x1FFF]
     }
 
-    /// OAM DMA (0xFF46) の転送先への書き込み。CPU からの書き込みと違い PPU のモードに制限されない。
+    /// OAM DMA (0xFF46) 用に 160 バイトを一括コピーする。CPU からの書き込みと違い PPU のモードに制限されない。
     #[inline(always)]
-    pub fn oam_dma_write(&mut self, position: u8, bytes: &[u8]) {
-        self.oam[position as usize..][..bytes.len()].copy_from_slice(bytes);
+    pub fn oam_dma_copy_from(&mut self, src: &[u8]) {
+        self.oam.copy_from_slice(&src[..0xA0]);
         self.sprite_dots_fine_x = u8::MAX;
         self.oam_y_dirty = true;
     }
@@ -2515,11 +2515,11 @@ mod tests {
                     ppu.set_oam_dma_transferring(transferring, 2);
                     if transferring {
                         // 前に調べたスプライトは、転送で書き換わる前の値で描かれる
-                        ppu.oam_dma_write(0, &[0; 160]);
+                        ppu.oam_dma_copy_from(&[0; 160]);
                     } else {
-                        for i in 0..40 {
-                            ppu.oam_dma_write(i * 4, &[21, i, i, 0]);
-                        }
+                        ppu.oam_dma_copy_from(&core::array::from_fn::<u8, 160, _>(|i| {
+                            [21, i as u8 / 4, i as u8 / 4, 0][i % 4]
+                        }));
                     }
                 }
                 ppu.emulate_cycle();
@@ -2580,7 +2580,7 @@ mod tests {
         dma_src[0..4].copy_from_slice(&[16, 20, 1, 0]);  // ly 0..8
         dma_src[4..8].copy_from_slice(&[44, 30, 2, 0]);  // ly 28..36 
         dma_src[8..12].copy_from_slice(&[156, 40, 3, 0]); // ly 140..144
-        ppu.oam_dma_write(0, &dma_src);
+        ppu.oam_dma_copy_from(&dma_src);
 
         for ly in 0u8..144 {
             ppu.ly = ly;
