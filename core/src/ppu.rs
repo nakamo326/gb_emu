@@ -664,10 +664,10 @@ impl Ppu {
                 _ => 0x00,
             },
             0xFF40 => self.lcdc,
-            0xFF41 => {
-                let stat = if self.lyc_released() { self.stat & !LYC_EQ_LY } else { self.stat };
-                0x80 | stat | self.visible_mode() as u8
+            0xFF41 if self.cycle == 1 && self.lyc_released() => {
+                0x80 | self.stat & !LYC_EQ_LY | self.visible_mode() as u8
             }
+            0xFF41 => 0x80 | self.stat | self.visible_mode() as u8,
             0xFF42 => self.scy,
             0xFF43 => self.scx,
             0xFF44 => self.visible_ly(),
@@ -716,7 +716,12 @@ impl Ppu {
             }
             0xFF40 => self.write_lcdc(val),
             0xFF41 | 0xFF45 if self.write_misses_line_event() => {
-                self.stat_irq |= addr == 0xFF41 && self.late_mode2_enable_raises_irq(val);
+                if addr == 0xFF41 {
+                    self.stat_irq |= self.late_mode2_enable_raises_irq(val);
+                    // モード 1 と 2 の割り込みの有効・無効だけは間に合う（gambatte の `m1irq_disable` と `late_enable_ly0` による推定）
+                    const IN_TIME: u8 = VBLANK_INT | OAM_SCAN_INT;
+                    self.stat = (self.stat & !IN_TIME) | (val & IN_TIME);
+                }
                 self.late_write = Some((addr, val));
             }
             0xFF41 => {
@@ -730,7 +735,7 @@ impl Ppu {
                 if self.ly_is_changing() {
                     self.mode2_line = val & OAM_SCAN_INT != 0;
                 }
-                self.stat_line = self.stat_level(self.stat, self.lyc);
+                self.stat_line = self.stat_level(self.stat, self.matches_lyc(self.lyc));
             }
             0xFF42 => self.scy = val,
             0xFF43 => {
@@ -747,7 +752,7 @@ impl Ppu {
                 self.lyc = val;
                 if self.lcdc & PPU_ENABLE != 0 {
                     self.compare_lyc();
-                    self.stat_line = self.stat_level(self.stat, self.lyc);
+                    self.stat_line = self.stat_level(self.stat, self.matches_lyc(self.lyc));
                 }
             }
             0xFF47 => {
@@ -1366,9 +1371,9 @@ impl Ppu {
     /// VBlank の最後の 1 M-cycle か。STAT にはモード 0 が見える（gambatte の `ly0stat` と `m2stat_count` による推定）。
     #[inline(always)]
     fn ends_vblank(&self) -> bool {
-        self.mode == Mode::VBlank
+        self.cycle == 1
+            && self.mode == Mode::VBlank
             && self.ly == 0
-            && self.cycle == 1
             && !self.lyc_compare_delay
             && !self.double_speed
     }
@@ -1524,7 +1529,7 @@ impl Ppu {
 
     /// STAT 割り込み線のレベル。
     /// モード 2 の要因は行頭の一瞬だけ立つパルスなので含めない（[`Self::update_stat_line`] で扱う）。
-    fn stat_level(&self, stat: u8, lyc: u8) -> bool {
+    fn stat_level(&self, stat: u8, matches_lyc: bool) -> bool {
         if self.lcdc & PPU_ENABLE == 0 {
             return false;
         }
@@ -1534,7 +1539,7 @@ impl Ppu {
             Mode::VBlank => VBLANK_INT,
             Mode::OAMScan | Mode::Drawing => 0,
         };
-        stat & mode_int != 0 || (stat & LYC_EQ_LY_INT != 0 && self.matches_lyc(lyc))
+        stat & mode_int != 0 || (stat & LYC_EQ_LY_INT != 0 && matches_lyc)
     }
 
     /// 行の境目の直前に、LY=LYC と、0–142 行目ではモード 0 の要因が外れる（[`Self::lyc_released`]）。
@@ -1553,8 +1558,10 @@ impl Ppu {
 
     /// モードか LY が変わった後に呼び、割り込み線の立ち上がりを検出する。`pulse` は一瞬だけ立つ要因。
     fn update_stat_line(&mut self, pulse: u8) {
-        self.compare_lyc();
-        let level = self.stat_level(self.stat, self.lyc);
+        // 行の境目の後なので、[`Self::lyc_released`] ではない
+        let matches = self.ly == self.lyc && !self.lyc_compare_delay;
+        self.stat = self.stat & !LYC_EQ_LY | if matches { LYC_EQ_LY } else { 0 };
+        let level = self.stat_level(self.stat, matches);
         if !self.stat_line && (level || self.stat & pulse != 0) {
             self.irqs_visible |= STAT_IRQ;
         }
@@ -1573,7 +1580,7 @@ impl Ppu {
     /// DMG には、書き込みの瞬間だけ全要因が有効になるハードウェアの不具合がある。
     fn stat_write_raises_irq(&self, val: u8) -> bool {
         let enables = if self.cgb_mode { val } else { 0xFF };
-        !self.stat_line && self.stat_level(enables, self.lyc)
+        !self.stat_line && self.stat_level(enables, self.matches_lyc(self.lyc))
     }
 
     /// STAT か LYC への書き込みが、同じ M-cycle にある行の境目の判定に間に合わず、割り込みも起こさないか。
@@ -1588,7 +1595,7 @@ impl Ppu {
         val & !self.stat & OAM_SCAN_INT != 0
             && self.mode == Mode::HBlank
             && self.ly < 143
-            && !self.stat_level(val, self.lyc)
+            && !self.stat_level(val, self.matches_lyc(self.lyc))
     }
 
     /// 行の境目の後で、待たせていた書き込みを反映する。`was_high` は、境目の前の割り込み線。
@@ -1606,13 +1613,16 @@ impl Ppu {
 
     /// LYC へ `val` を書くと割り込み線が立ち上がるか。
     pub fn lyc_write_raises_irq(&self, val: u8) -> bool {
-        !self.stat_line && self.stat_level(self.stat, val)
+        !self.stat_line && self.stat_level(self.stat, self.matches_lyc(val))
     }
 
     /// CPU が受け付けるようになった割り込みを、IF のビットで取り出す。
     /// HALT 中の CPU は、モード 2 の割り込みを 1 M-cycle 遅れて受け付ける（mooneye と gambatte の期待値による）。
     #[inline(always)]
     pub fn take_irqs(&mut self, halted: bool) -> u8 {
+        if !self.vblank_irq && !self.stat_irq {
+            return 0;
+        }
         if halted && self.stat_irq && self.starts_line() {
             self.stat_irq = false;
             self.irqs_visible |= STAT_IRQ;
@@ -1716,11 +1726,6 @@ impl Ppu {
         }
         let mut is_vsync = false;
         let mut pulse = 0;
-        if let Some((0xFF41, val)) = self.late_write {
-            // モード 1 と 2 の割り込みの有効・無効だけは間に合う（gambatte の `m1irq_disable` と `late_enable_ly0` による推定）
-            const IN_TIME: u8 = VBLANK_INT | OAM_SCAN_INT;
-            self.stat = (self.stat & !IN_TIME) | (val & IN_TIME);
-        }
         let mut hblank_irq = false;
 
         match self.mode {
@@ -1813,7 +1818,7 @@ impl Ppu {
         if let Some((addr, val)) = self.late_write {
             self.apply_late_write(addr, val, was_high);
         }
-        if self.double_speed || hblank_irq {
+        if self.irqs_visible != 0 && (self.double_speed || hblank_irq) {
             // 倍速では、IF に見える時刻と受け付ける時刻をまだ分けていない
             self.accept_visible_irqs();
         }
