@@ -133,8 +133,8 @@ Pixels that differ from the reference image, out of 23,040.
 | `speedchange` | 2 / 2 | 169 / 242 |
 | `sprites` | 72 / 96 | 292 / 380 |
 | `tima` | 64 / 113 | 66 / 119 |
-| `undef_ops` | 0 / 10 | 0 / 10 |
+| `undef_ops` | 10 / 10 | 10 / 10 |
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 185 / 203 | 236 / 273 |
-| **Total** | **1506 / 1873** | **2337 / 3349** |
+| **Total** | **1516 / 1873** | **2347 / 3349** |

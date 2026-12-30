@@ -67,6 +67,8 @@ pub enum Op {
     Di,
     Ei,
     Interrupt,
+    /// 未定義命令。終わらないので、次の命令にも割り込みにも進まない
+    Lock,
 }
 
 impl Op {
@@ -132,6 +134,7 @@ impl Op {
             Op::Di => exec::exec_di(cpu, bus),
             Op::Ei => exec::exec_ei(cpu, bus),
             Op::Interrupt => exec::exec_interrupt(cpu, bus),
+            Op::Lock => false,
         }
     }
 }
