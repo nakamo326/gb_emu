@@ -8,8 +8,9 @@
 //! |---|---|
 //! | モード 3 の長さは M-cycle 単位で、行の途中で SCX やスプライトを変えても変わらない | mooneye `hblank_ly_scx_timing` |
 //! | 行の途中のレジスタ変更は M-cycle (4 画素) 単位で反映し、タイル取得の途中の状態は再現しない | mealybug-tearoom-tests、cgb-acid-hell |
-//! | 割り込みを受け付けるまでの遅れは、タイマーとシリアルだけで再現する。PPU の割り込みは、遅れの分を要求の時刻に含めている | gambatte `halt` / `irq_precedence` |
-//! | 倍速では、モード 2 とその割り込みが LY=LYC と同時に始まる。実機では 1 M-cycle（倍速）早いとみられる | gambatte の `_ds` 系 |
+//! | HBlank 割り込みを IF に見えてから受け付けるまでの遅れを、M-cycle 単位でしか再現しない。SCX の端数で遅れが変わる | gambatte `halt` / `irq_precedence` / `m2int_m0irq` |
+//! | CGB で、行の境目の 1 M-cycle 前に書いた LYC が、その境目の割り込みにもう反映される。実機ではさらに 1 M-cycle 遅いとみられる | gambatte `lycEnable` の `late_ff45_enable` |
+//! | 倍速では、LY の変化とモード 2 の割り込みが LY=LYC と同時で、PPU の割り込みが IF に見えると同時に受け付けられる。実機では、どちらも 1 M-cycle（倍速）ずれるとみられる | gambatte の `_ds` 系 |
 //! | DMG で WX=166 のとき、次の行全体が Window になる不具合がない | gambatte `window` の `wxA6` |
 //! | 始まった Window の WX をもう一度通ると 1 画素ずれる不具合がない | mealybug-tearoom-tests `m3_wx_4_change` / `m3_wx_5_change` |
 //! | APU は M-cycle 単位（倍速の半 M-cycle 境界や Sweep 計算の遅延などは未再現） | SameSuite `apu`、gambatte `sound` |
