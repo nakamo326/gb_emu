@@ -271,10 +271,9 @@ impl<C: CartridgeBus> Mmu<C> {
         self.key1 & 0x01 != 0
     }
 
-    /// DIV を 0 に戻す。同じカウンタで動くタイマー・シリアル・APU Frame Sequencer も進むことがある。
+    /// DIV を 0 に戻す。同じカウンタで動くタイマーと APU Frame Sequencer も進むことがある。
     fn reset_div(&mut self, div_apu_ds: bool) {
         let div_apu_falling = self.timer.div_apu_bit(div_apu_ds);
-        self.serial.on_div_reset(self.timer.counter());
         self.timer.write(0xFF04, 0);
         if div_apu_falling {
             self.apu.clock_frame_sequencer();
@@ -720,7 +719,7 @@ impl<C: CartridgeBus> Mmu<C> {
                 if val & 0x80 != 0 {
                     self.test.on_serial(self.serial.read(0xFF01, self.cgb_mode));
                 }
-                self.serial.write_control(val, self.cgb_mode, self.timer.counter());
+                self.serial.write_control(val, self.cgb_mode);
             }
             0xFF04 => self.reset_div(self.double_speed()),
             0xFF05..=0xFF07 => self.timer.write(addr, val),

@@ -31,6 +31,7 @@
 //! | DMG で CH3 の動作中に Wave RAM を読み書きできるのは、CH3 が読むのと同じ瞬間だけ。いつも読み書きできないものとして扱う | blargg `dmg_sound` の 09・12、gambatte `sound` の `ch3_reset_nr4init` |
 //! | DIV-APU の bit が 1 の間に APU の電源を入れると、最初の Frame Sequencer のステップが飛ぶ | gambatte `sound` の `init_reset` / `late_reset_nr52` |
 //! | DMG では、APU の電源を切っても Length カウンターが残り、切っている間も NRx1 の長さを書ける | blargg `dmg_sound` の 08・11 |
+//! | シリアルのクロックは DIV と同じカウンタで動き、転送中の SB は 1 bit ずつずれる。相手がいないので、書いてから一定の時間で終わるものとして扱う | mooneye `boot_sclk_align-dmgABCmgb`、gambatte `serial` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!
