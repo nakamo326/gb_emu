@@ -4,7 +4,7 @@
 //! [`Gba::new_static`] + [`GbaMemory`] + [`ScanlineSink`] の動作・サイズを検証する。
 #![cfg(not(feature = "alloc"))]
 
-use gba_core::bus::{Bus, EWRAM_SIZE, GbaMemory, IWRAM_SIZE, SRAM_SIZE};
+use gba_core::bus::{Bus, EWRAM_SIZE, GbaMemory, IWRAM_SIZE, SAVE_SIZE};
 use gba_core::cpu::Cpu;
 use gba_core::gba::Gba;
 use gba_core::ppu::{HEIGHT, OAM_SIZE, PALETTE_SIZE, Ppu, ScanlineSink, VRAM_SIZE, WIDTH, encode_color};
@@ -45,7 +45,7 @@ fn static_memory_layout_and_scanline_execution() {
         palette: Box::leak(vec![0u8; PALETTE_SIZE].into_boxed_slice().try_into().unwrap()),
         oam: Box::leak(vec![0u8; OAM_SIZE].into_boxed_slice().try_into().unwrap()),
         ewram: Box::leak(vec![0u8; EWRAM_SIZE].into_boxed_slice().try_into().unwrap()),
-        sram: Box::leak(vec![0xFFu8; SRAM_SIZE].into_boxed_slice().try_into().unwrap()),
+        save: Box::leak(vec![0xFFu8; SAVE_SIZE].into_boxed_slice().try_into().unwrap()),
         #[cfg(not(feature = "scanline-only"))]
         framebuffer: Box::leak(
             vec![0u16; WIDTH * HEIGHT].into_boxed_slice().try_into().unwrap(),

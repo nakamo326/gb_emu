@@ -19,7 +19,7 @@ use cortex_m_rt::{entry, exception};
 use cortex_m_semihosting::{debug, hprintln};
 use panic_semihosting as _;
 
-use gba_core::bus::{EWRAM_SIZE, GbaMemory, IWRAM_SIZE, SRAM_SIZE};
+use gba_core::bus::{EWRAM_SIZE, GbaMemory, IWRAM_SIZE, SAVE_SIZE};
 use gba_core::gba::Gba;
 use gba_core::ppu::{OAM_SIZE, PALETTE_SIZE, Ppu, ScanlineSink, VRAM_SIZE, WIDTH};
 
@@ -32,7 +32,7 @@ static mut VRAM: [u8; VRAM_SIZE] = [0; VRAM_SIZE];
 static mut PALETTE: [u8; PALETTE_SIZE] = [0; PALETTE_SIZE];
 static mut OAM: [u8; OAM_SIZE] = [0; OAM_SIZE];
 static mut EWRAM: [u8; EWRAM_SIZE] = [0; EWRAM_SIZE];
-static mut SRAM: [u8; SRAM_SIZE] = [0xFF; SRAM_SIZE];
+static mut SAVE: [u8; SAVE_SIZE] = [0xFF; SAVE_SIZE];
 static mut ROM: [u8; ROM_CAP] = [0; ROM_CAP];
 
 static mut SYST_WRAPS: u32 = 0;
@@ -387,14 +387,14 @@ unsafe fn fresh_gba(rom: &'static [u8]) -> Gba {
         (*addr_of_mut!(PALETTE)).fill(0);
         (*addr_of_mut!(OAM)).fill(0);
         (*addr_of_mut!(EWRAM)).fill(0);
-        (*addr_of_mut!(SRAM)).fill(0xFF);
+        (*addr_of_mut!(SAVE)).fill(0xFF);
         let mem = GbaMemory {
             iwram: black_box(&mut *addr_of_mut!(IWRAM)),
             vram: black_box(&mut *addr_of_mut!(VRAM)),
             palette: black_box(&mut *addr_of_mut!(PALETTE)),
             oam: black_box(&mut *addr_of_mut!(OAM)),
             ewram: black_box(&mut *addr_of_mut!(EWRAM)),
-            sram: black_box(&mut *addr_of_mut!(SRAM)),
+            save: black_box(&mut *addr_of_mut!(SAVE)),
         };
         Gba::new_static(black_box(rom), None, mem)
     }

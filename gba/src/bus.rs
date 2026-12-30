@@ -10,7 +10,8 @@
 //! | 0x06000000- | VRAM 96KB (ミラー) |
 //! | 0x07000000- | OAM 1KB (ミラー) |
 //! | 0x08000000-0x0DFFFFFF | ROM (最大 32MB) |
-//! | 0x0E000000- | SRAM 64KB (8bit バス) |
+//! | 0x0D000000- | EEPROM (1bit シリアル、ROM の末尾と重なる) |
+//! | 0x0E000000- | SRAM / Flash (8bit バス) |
 
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
@@ -25,13 +26,15 @@ use crate::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
 #[cfg(all(not(feature = "alloc"), not(feature = "scanline-only")))]
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::ppu::Ppu;
-use crate::save::{Backup, SaveBuf};
+use crate::save::{Backup, SaveBuf, SaveKind};
 use crate::timer::Timers;
 
 pub const BIOS_SIZE: usize = 0x4000;
 pub const EWRAM_SIZE: usize = 0x4_0000;
 pub const IWRAM_SIZE: usize = 0x8000;
-pub use crate::save::SRAM_SIZE;
+/// 16MB を超える ROM で、EEPROM が見え始めるオフセット
+const EEPROM_TOP: usize = 0x1FF_FF00;
+pub use crate::save::SAVE_SIZE;
 
 #[cfg(feature = "alloc")]
 type RamBuf<const N: usize> = Box<[u8; N]>;
@@ -52,7 +55,7 @@ type BiosBuf = &'static [u8];
 ///
 /// Teensy 4.1 等のマルチ階層 SRAM を想定し、領域ごとに異なるリンカセクションへ配置できる:
 /// - **DTCM (ゼロウェイト, 計 130 KB)**: `iwram` (32KB) + `vram` (96KB) + `palette` (1KB) + `oam` (1KB)
-/// - **OCRAM2 (`.dmamem`, 計 320 KB)**: `ewram` (256KB) + `sram` (64KB)
+/// - **OCRAM2 (`.dmamem`, 計 384 KB)**: `ewram` (256KB) + `save` (128KB)
 /// - **PSRAM / Flash (`&'static [u8]`)**: `rom` (最大 32MB)
 #[cfg(not(feature = "alloc"))]
 pub struct GbaMemory {
@@ -66,8 +69,8 @@ pub struct GbaMemory {
     pub oam: &'static mut [u8; OAM_SIZE],
     /// 256KB External Work RAM（OCRAM2 配置推奨）
     pub ewram: &'static mut [u8; EWRAM_SIZE],
-    /// 64KB セーブ SRAM（OCRAM2 配置推奨、初期値 0xFF 推奨）
-    pub sram: &'static mut [u8; SRAM_SIZE],
+    /// セーブメモリ（OCRAM2 配置推奨）。初期値は 0xFF
+    pub save: &'static mut [u8; SAVE_SIZE],
     /// 240x160 フレームバッファ（`scanline-only` 無効時のみ必要、76.8KB）
     #[cfg(not(feature = "scanline-only"))]
     pub framebuffer: &'static mut [u16; WIDTH * HEIGHT],
@@ -136,7 +139,7 @@ impl Bus {
             bios,
             vec![0u8; EWRAM_SIZE].into_boxed_slice().try_into().unwrap(),
             vec![0u8; IWRAM_SIZE].into_boxed_slice().try_into().unwrap(),
-            vec![0xFFu8; SRAM_SIZE].into_boxed_slice(),
+            vec![0xFFu8; SAVE_SIZE].into_boxed_slice(),
             Ppu::new(),
         )
     }
@@ -151,23 +154,34 @@ impl Bus {
             #[cfg(not(feature = "scanline-only"))]
             mem.framebuffer,
         );
-        Self::from_parts(rom, bios, mem.ewram, mem.iwram, mem.sram, ppu)
+        Self::from_parts(rom, bios, mem.ewram, mem.iwram, mem.save, ppu)
     }
 
     fn from_parts(
-        rom: RomBuf,
+        mut rom: RomBuf,
         bios: Option<BiosBuf>,
         ewram: RamBuf<EWRAM_SIZE>,
         iwram: RamBuf<IWRAM_SIZE>,
-        sram: SaveBuf,
+        save: SaveBuf,
         ppu: Ppu,
     ) -> Self {
+        let kind = SaveKind::detect(&rom);
+        if kind == SaveKind::Eeprom && rom.len() > EEPROM_TOP {
+            // 32MB の ROM の末尾は EEPROM に隠れる。切り詰めておけば、ROM の読み出しは範囲の
+            // 判定だけで済む
+            #[cfg(feature = "alloc")]
+            rom.truncate(EEPROM_TOP);
+            #[cfg(not(feature = "alloc"))]
+            {
+                rom = &rom[..EEPROM_TOP];
+            }
+        }
         Self {
             bios,
             ewram,
             iwram,
             rom,
-            backup: Backup::new(sram),
+            backup: Backup::new(save, kind),
             ppu,
             dma: Dma::new(),
             timers: Timers::new(),
@@ -291,6 +305,13 @@ impl Bus {
         }
     }
 
+    /// 16MB 以下の ROM では 0x0D000000 から、それより大きければ末尾の 256 バイトに EEPROM が見える。
+    fn is_eeprom(&self, addr: u32) -> bool {
+        self.backup.kind() == SaveKind::Eeprom
+            && addr >> 24 == 0x0D
+            && (self.rom.len() <= 0x100_0000 || addr as usize & 0x1FF_FFFF >= EEPROM_TOP)
+    }
+
     #[cold]
     fn read_rom_oob8(&self, addr: u32) -> u8 {
         // ROM 範囲外はオープンバス: アドレスの半語値が読める
@@ -344,6 +365,9 @@ impl Bus {
 
     #[cold]
     fn read_rom_oob16(&mut self, addr: u32) -> u16 {
+        if self.is_eeprom(addr) {
+            return self.backup.eeprom_read();
+        }
         self.read8(addr) as u16 | (self.read8(addr + 1) as u16) << 8
     }
 
@@ -496,6 +520,7 @@ impl Bus {
             0x5 => self.ppu.write_palette16(addr as usize, val),
             0x6 => write_le16(&mut *self.ppu.vram, vram_index(addr), val),
             0x7 => write_le16(&mut *self.ppu.oam, addr as usize & 0x3FE, val),
+            0x8..=0xD if self.is_eeprom(addr) => self.backup.eeprom_write(val),
             // SRAM は 8bit バス: raw_addr の下位 1bit で選択した 1 バイトだけを非アラインアドレスへ書く
             0xE | 0xF => self.backup.write(raw_addr, (val >> ((raw_addr & 1) * 8)) as u8),
             _ => {}
@@ -651,6 +676,9 @@ impl Bus {
             let mut src = ch.src & !(unit - 1);
             let mut dst = ch.dst & !(unit - 1);
             let bytes = ch.remaining as usize * unit as usize;
+            if self.is_eeprom(dst) {
+                self.backup.eeprom_begin(ch.remaining);
+            }
 
             if src_step == unit as i32
                 && dst_step == unit as i32

@@ -8,7 +8,7 @@
 //! - **DTCM (384 KB, ゼロウェイト)**:
 //!   `IWRAM` (32 KB) + `VRAM` (96 KB) + `PALETTE` (1 KB) + `OAM` (1 KB) + `LINE_BUF` (960 B) + `Gba` (2.7 KB) + スタック (160 KB)
 //! - **OCRAM2 (512 KB, `.uninit`)**:
-//!   `EWRAM` (256 KB) + `SRAM` (64 KB)
+//!   `EWRAM` (256 KB) + セーブメモリ (128 KB)
 //! - **Flash XIP (7.9 MB)**:
 //!   埋め込み ROM (`include_bytes!`, 最大 ~7 MB; 8〜16 MB 級 ROM は将来の PSRAM + SD ロードで拡張予定)
 #![no_std]
@@ -32,7 +32,7 @@ use bsp::board;
 use bsp::interrupt;
 
 use gb_core::input::InputSource;
-use gba_core::bus::{EWRAM_SIZE, GbaMemory, IWRAM_SIZE, SRAM_SIZE};
+use gba_core::bus::{EWRAM_SIZE, GbaMemory, IWRAM_SIZE, SAVE_SIZE};
 use gba_core::gba::Gba;
 use gba_core::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
 
@@ -61,11 +61,11 @@ static mut GBA_VRAM: [u8; VRAM_SIZE] = [0; VRAM_SIZE];
 static mut GBA_PALETTE: [u8; PALETTE_SIZE] = [0; PALETTE_SIZE];
 static mut GBA_OAM: [u8; OAM_SIZE] = [0; OAM_SIZE];
 
-// OCRAM2 (.uninit セクション, 計 320 KB): 容量の大きい EWRAM・SRAM
+// OCRAM2 (.uninit セクション, 計 384 KB): 容量の大きい EWRAM・セーブメモリ
 #[unsafe(link_section = ".uninit")]
 static mut GBA_EWRAM: MaybeUninit<[u8; EWRAM_SIZE]> = MaybeUninit::uninit();
 #[unsafe(link_section = ".uninit")]
-static mut GBA_SRAM: MaybeUninit<[u8; SRAM_SIZE]> = MaybeUninit::uninit();
+static mut GBA_SAVE: MaybeUninit<[u8; SAVE_SIZE]> = MaybeUninit::uninit();
 
 // 埋め込み GBA ROM (Flash XIP, 最大 ~7 MB)
 static ROM: &[u8] = include_bytes!(env!("GBA_ROM_PATH"));
@@ -164,19 +164,19 @@ fn main() -> ! {
         pins.p31, pins.p32,
     );
 
-    // OCRAM2 (.uninit) の EWRAM (0 初期化) / SRAM (0xFF 初期化) を起動時に確定させる
+    // OCRAM2 (.uninit) の EWRAM (0 初期化) / セーブメモリ (0xFF 初期化) を起動時に確定させる
     let mem = unsafe {
         let ewram_ptr = (*addr_of_mut!(GBA_EWRAM)).as_mut_ptr();
         core::ptr::write_bytes(ewram_ptr, 0, 1);
-        let sram_ptr = (*addr_of_mut!(GBA_SRAM)).as_mut_ptr();
-        core::ptr::write_bytes(sram_ptr, 0xFF, 1);
+        let save_ptr = (*addr_of_mut!(GBA_SAVE)).as_mut_ptr();
+        core::ptr::write_bytes(save_ptr, 0xFF, 1);
         GbaMemory {
             iwram: &mut *addr_of_mut!(GBA_IWRAM),
             vram: &mut *addr_of_mut!(GBA_VRAM),
             palette: &mut *addr_of_mut!(GBA_PALETTE),
             oam: &mut *addr_of_mut!(GBA_OAM),
             ewram: &mut *ewram_ptr,
-            sram: &mut *sram_ptr,
+            save: &mut *save_ptr,
         }
     };
 

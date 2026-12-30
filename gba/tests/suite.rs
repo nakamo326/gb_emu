@@ -5,6 +5,7 @@
 //! - `thumb.gba`: ARM7TDMI Thumb 命令全般（論理・シフト・算術・分岐・メモリ・LDM/STM）
 //! - `memory.gba`: メモリミラー・VRAM/Palette/OAM バイト書込仕様
 //! - `sram.gba`: SRAM 8bit バス（未初期化 0xFF・ミラー・16/32bit 読出複製・回転単一バイト書込）
+//! - `flash64.gba` / `flash128.gba`: Flash セーブ（ID・書き込み・消去・バンク切り替え）
 //! - `ppu_hello.gba`: Mode 4 テキスト描画 ("Hello world!")
 //! - `ppu_shades.gba`: Mode 0 4bpp タイル＋パレット 16 階調青グラデーション（全 38,400 px 厳密比較）
 //! - `ppu_stripes.gba`: Mode 0 4bpp タイル 8px 縦ストライプ（全 38,400 px 厳密比較）
@@ -115,6 +116,16 @@ fn jsmolka_memory() {
 #[test]
 fn jsmolka_sram() {
     assert_jsmolka_pass("sram", include_bytes!("../testdata/jsmolka/sram.gba"), 12);
+}
+
+#[test]
+fn jsmolka_flash64() {
+    assert_jsmolka_pass("flash64", include_bytes!("../testdata/jsmolka/flash64.gba"), 12);
+}
+
+#[test]
+fn jsmolka_flash128() {
+    assert_jsmolka_pass("flash128", include_bytes!("../testdata/jsmolka/flash128.gba"), 12);
 }
 
 #[test]
