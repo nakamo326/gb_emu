@@ -5,11 +5,6 @@ use core::ops::Range;
 const LEN: u8 = 160;
 /// 0xFF46 へ書いてから、最初のバイトを転送するまでの遅れ。
 const START_DELAY: u8 = 2;
-/// CPU が HALT に入った M-cycle から数えて、転送が止まるまでの M-cycle 数。
-///
-/// 資料に記述がなく、gambatte の `oamdmasrc80_halt_*` と `oamdmasrcC0_speedchange_readC000` から推定した。
-const CYCLES_BEFORE_PAUSE: u8 = 2;
-const NOT_PAUSING: u8 = u8::MAX;
 
 /// OAM DMA (0xFF46) の時間経過。転送中は CPU から OAM を読み書きできない。
 ///
@@ -21,8 +16,6 @@ pub struct OamDma {
     position: u8,
     /// 転送を始めるまでの残り M-cycle 数。待っていなければ 0。前の転送はその間も続く
     start_delay: u8,
-    /// CPU の HALT で止まるまでの残り M-cycle 数。HALT 中でなければ [`NOT_PAUSING`]
-    pause_delay: u8,
     /// 最後に指定された転送元の上位バイト。転送中に変えると、続きのバイトから反映される
     page: u8,
     /// CPU のアクセスと競合したために、この M-cycle で転送元の代わりに OAM へ書かれる値。
@@ -36,7 +29,6 @@ impl OamDma {
             busy: false,
             position: LEN,
             start_delay: 0,
-            pause_delay: NOT_PAUSING,
             page: 0xFF,
             replaced: Cell::new(None),
         }
@@ -46,7 +38,7 @@ impl OamDma {
         self.page
     }
 
-    /// この M-cycle にバスを使って転送するか。HALT で止まっている間も含む。
+    /// この M-cycle にバスを使って転送するか。
     #[inline(always)]
     pub fn is_transferring(&self) -> bool {
         self.position < LEN
@@ -77,14 +69,6 @@ impl OamDma {
         self.replaced.take()
     }
 
-    pub fn on_halt(&mut self) {
-        self.pause_delay = CYCLES_BEFORE_PAUSE;
-    }
-
-    pub fn on_unhalt(&mut self) {
-        self.pause_delay = NOT_PAUSING;
-    }
-
     /// 次に状態が変わるまでの M-cycle 数。変わる予定がなければ `u32::MAX`。
     #[inline(always)]
     pub fn cycles_to_next_event(&self) -> u32 {
@@ -93,10 +77,7 @@ impl OamDma {
 
     #[inline(never)]
     fn busy_cycles_to_next_event(&self) -> u32 {
-        if self.pause_delay == 0 {
-            return u32::MAX;
-        }
-        [LEN - self.position, self.start_delay, self.pause_delay]
+        [LEN - self.position, self.start_delay]
             .into_iter()
             .filter(|&cycles| cycles != 0)
             .min()
@@ -121,9 +102,6 @@ impl OamDma {
             if self.start_delay == 0 {
                 self.position = 0;
             }
-        }
-        if self.pause_delay != NOT_PAUSING {
-            self.pause_delay -= cycles;
         }
         self.busy = self.is_transferring() || self.start_delay != 0;
         (n, transferred)
@@ -157,43 +135,20 @@ mod tests {
         assert_eq!(transferred(&mut dma, 4), [(0, 100), (1, 101), (2, 0), (3, 1)]);
     }
 
-    #[test]
-    fn halt_pauses_the_transfer() {
-        let mut dma = OamDma::new();
-        dma.start(0xC0);
-        transferred(&mut dma, 12);
-        dma.on_halt();
-        assert_eq!(transferred(&mut dma, 400), [(0, 10), (1, 11)]);
-        assert!(dma.is_transferring());
-        assert_eq!(dma.cycles_to_next_event(), u32::MAX);
-        dma.on_unhalt();
-        assert_eq!(transferred(&mut dma, 1), [(0, 12)]);
-    }
-
     /// まとめて進めても、1 M-cycle ずつ進めたときと同じになること。
     #[test]
     fn bulk_advance_matches_single_cycles() {
-        for halt_at in 0..170u32 {
-            for step in [1, 3, 50, 400] {
-                let mut dma = OamDma::new();
-                dma.start(0xC0);
-                let mut positions = vec![];
-                let mut run = |dma: &mut OamDma, mut cycles: u32| {
-                    while cycles > 0 {
-                        let (n, range) = dma.advance(cycles.min(step));
-                        positions.extend(range);
-                        cycles -= n;
-                    }
-                };
-                run(&mut dma, halt_at);
-                dma.on_halt();
-                run(&mut dma, 100);
-                let paused_at = dma.position;
-                dma.on_unhalt();
-                run(&mut dma, 200);
-                assert_eq!(positions, (0..160).collect::<Vec<_>>());
-                assert_eq!(paused_at as u32, halt_at.min(160));
+        for step in [1, 3, 50, 400] {
+            let mut dma = OamDma::new();
+            dma.start(0xC0);
+            let mut positions = vec![];
+            let mut cycles = 400;
+            while cycles > 0 {
+                let (n, range) = dma.advance(cycles.min(step));
+                positions.extend(range);
+                cycles -= n;
             }
+            assert_eq!(positions, (0..160).collect::<Vec<_>>());
         }
     }
 }

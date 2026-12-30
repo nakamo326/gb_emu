@@ -291,7 +291,6 @@ impl<C: CartridgeBus> Mmu<C> {
     fn on_halt(&mut self) {
         let hblank_dma_started = self.ppu.in_hblank() && !self.ppu.hblank_dma_is_scheduled();
         self.halt = if hblank_dma_started { Halt::InHblank } else { Halt::OutsideHblank };
-        self.oam_dma.on_halt();
     }
 
     /// HALT 中に HBlank に入り、まだ HBlank にいれば、止めていた HBlank DMA を 1 ブロック送る。
@@ -299,7 +298,6 @@ impl<C: CartridgeBus> Mmu<C> {
     fn on_unhalt(&mut self) {
         let entered_hblank = self.halt == Halt::OutsideHblank && self.ppu.in_hblank();
         self.halt = Halt::No;
-        self.oam_dma.on_unhalt();
         if entered_hblank {
             self.request_hblank_dma();
             self.run_requested_hblank_dma();
