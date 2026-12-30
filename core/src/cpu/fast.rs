@@ -37,10 +37,10 @@ fn is_wram_pair(sp: u16) -> bool {
     sp.wrapping_sub(0xC000) < 0x3DFF
 }
 
-/// 命令オペランド読出 (最大 +2 バイト) と次 fetch がすべて非 I/O 域に収まる PC か。
+/// 命令オペランド読出 (最大 +2 バイト) と次 fetch が、すべて PPU のモードに影響されない番地に収まる PC か。
 #[inline(always)]
 fn is_safe_pc(pc: u32) -> bool {
-    pc < 0xFEFD || pc.wrapping_sub(0xFF80) <= 0x7B
+    pc < 0x7FFD || pc.wrapping_sub(0xA000) < 0x5DFD || pc.wrapping_sub(0xFF80) <= 0x7B
 }
 
 /// ROM 直通域 (`pc < rom_end`) の外からのフェッチ／即値読み出し。
@@ -733,7 +733,7 @@ impl Cpu {
                 }
                 0xE9 => {
                     let target = self.regs.hl();
-                    if !is_non_io(target) {
+                    if !is_ppu_independent_read(target) {
                         break;
                     }
                     pc = target as u32;

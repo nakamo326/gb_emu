@@ -17,11 +17,11 @@
 //! | 制限 | 不合格になる主な ROM |
 //! |---|---|
 //! | 割り込みの受付を命令の最後の 1 M-cycle まで遅らせていない | gambatte `halt` / `irq_precedence` |
-//! | モード 2 の割り込みが LY=LYC の割り込みと同時に起きる。実機では 1 M-cycle 早い | gambatte `m2int_m3stat` / `window` / `sprites` |
+//! | 倍速では、モード 2 とその割り込みが LY=LYC と同時に始まる。実機では 1 M-cycle（倍速）早いとみられる | gambatte の `_ds` 系 |
 //! | DMG で WX=166 のとき、次の行全体が Window になる不具合がない | gambatte `window` の `wxA6` |
 //! | 始まった Window の WX をもう一度通ると 1 画素ずれる不具合がない | mealybug-tearoom-tests `m3_wx_4_change` / `m3_wx_5_change` |
 //! | APU は M-cycle 単位。Frame Sequencer は DIV と連動しない | SameSuite `apu`、blargg `dmg_sound` 09・10・12 |
-//! | CPU・PPU・APU の間の 1 M-cycle 未満のずれを再現しない。倍速を切り替えるたびに変わる | gambatte `speedchange` / `lcd_offset` |
+//! | CPU・PPU・APU の間の 1 M-cycle 未満のずれを再現しない。倍速を切り替えるたびに変わる | gambatte `speedchange` / `lcd_offset` / `enable_display` / `display_startstate` |
 //! | TAC の下位 2bit が 0 でないとき、倍速の切り替えで TIMA が 1 M-cycle 進まない | gambatte `speedchange` の `tima01`–`tima03` |
 //! | HALT と HBlank が同時に始まったとき、その回の HBlank DMA を送らない | gambatte `dma` の `hdma_late_m0halt` |
 //! | DMG の OAM 破壊バグがない | blargg `oam_bug` |
