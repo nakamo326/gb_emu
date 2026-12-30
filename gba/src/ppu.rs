@@ -609,7 +609,9 @@ impl PpuRenderView<'_> {
                                 vram, pal_out, bgcnt[n], bgpa[i], bgpc[i], bgx_int[i], bgy_int[i], fb_row,
                             );
                         }
-                        3..=5 => render_bitmap_raw::<true>(vram, pal_out, dispcnt, mode, ly, fb_row),
+                        3..=5 => render_bitmap_raw::<true>(
+                            vram, pal_out, dispcnt, bgpa[0], bgpc[0], bgx_int[0], bgy_int[0], fb_row,
+                        ),
                         _ => {}
                     }
                 }
@@ -681,7 +683,10 @@ impl PpuRenderView<'_> {
             }
             3..=5 => {
                 if bg_on(2) {
-                    render_bitmap_raw::<false>(vram, pal_u16, dispcnt, mode, ly, &mut bg[2]);
+                    render_bitmap_raw::<false>(
+                        vram, pal_u16, dispcnt, self.bgpa[0], self.bgpc[0], self.bgx_int[0], self.bgy_int[0],
+                        &mut bg[2],
+                    );
                 }
             }
             _ => {}
@@ -1227,43 +1232,50 @@ fn render_affine_bg_raw(
     }
 }
 
+/// ビットマップ BG (モード 3-5) も BG2 として回転拡縮できる。画面外にはみ出した部分は透明になる。
+#[allow(clippy::too_many_arguments)]
 fn render_bitmap_raw<const ENCODE: bool>(
     vram: &[u8],
     pal_u16: &[u16; 512],
     dispcnt: u16,
-    mode: u16,
-    ly: usize,
+    pa: i16,
+    pc: i16,
+    mut fx: i32,
+    mut fy: i32,
     buf: &mut [u16; WIDTH],
 ) {
+    let mode = dispcnt & 7;
+    let (w, h) = if mode == 5 { (160, 128) } else { (WIDTH, HEIGHT) };
+    let bytes = if mode == 4 { 1 } else { 2 };
     // モード 4/5 は DISPCNT bit4 でページフリップ
-    let page = if dispcnt & 0x10 != 0 { 0xA000 } else { 0 };
-    match mode {
-        3 => {
-            let src = &vram[ly * WIDTH * 2..][..WIDTH * 2];
-            for (dst, px) in buf.iter_mut().zip(src.chunks_exact(2)) {
-                let c = u16::from_le_bytes([px[0], px[1]]) & 0x7FFF;
-                *dst = if ENCODE { encode_color(c) } else { c };
+    let page = if mode != 3 && dispcnt & 0x10 != 0 { 0xA000 } else { 0 };
+    let put = |dst: &mut u16, px: &[u8]| {
+        if bytes == 2 {
+            let c = u16::from_le_bytes([px[0], px[1]]) & 0x7FFF;
+            *dst = if ENCODE { encode_color(c) } else { c };
+        } else if px[0] != 0 {
+            *dst = pal_u16[px[0] as usize];
+        }
+    };
+
+    if pa == 0x100 && pc == 0 && fx >> 8 == 0 {
+        // 等倍で横にずれていない行は、VRAM の並びのまま写せる
+        let y = (fy >> 8) as usize;
+        if y < h {
+            let row = &vram[page + y * w * bytes..][..w * bytes];
+            for (dst, px) in buf[..w].iter_mut().zip(row.chunks_exact(bytes)) {
+                put(dst, px);
             }
         }
-        4 => {
-            let src = &vram[page + ly * WIDTH..][..WIDTH];
-            for (dst, &idx) in buf.iter_mut().zip(src.iter()) {
-                if idx != 0 {
-                    *dst = pal_u16[idx as usize];
-                }
-            }
+        return;
+    }
+    for dst in buf.iter_mut() {
+        let (x, y) = ((fx >> 8) as usize, (fy >> 8) as usize);
+        fx += pa as i32;
+        fy += pc as i32;
+        if x < w && y < h {
+            put(dst, &vram[page + (y * w + x) * bytes..][..bytes]);
         }
-        5 => {
-            // 160x128 の縮小フレーム
-            if ly < 128 {
-                let src = &vram[page + ly * 160 * 2..][..160 * 2];
-                for (dst, px) in buf[..160].iter_mut().zip(src.chunks_exact(2)) {
-                    let c = u16::from_le_bytes([px[0], px[1]]) & 0x7FFF;
-                    *dst = if ENCODE { encode_color(c) } else { c };
-                }
-            }
-        }
-        _ => {}
     }
 }
 
