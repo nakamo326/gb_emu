@@ -313,22 +313,21 @@ impl<C: CartridgeBus> Mmu<C> {
     }
 
     /// OAM DMA を `n` M-cycle 進める。CPU が同じ M-cycle に行うアクセスより後、PPU を進める前に呼ぶ。
-    /// `ppu_half_cycles` は、PPU が最後に進んでから `n` M-cycle 後までの長さ（通常速度の 0.5 M-cycle 単位）。
     #[inline(always)]
-    pub fn advance_oam_dma(&mut self, n: u32, ppu_half_cycles: u32) {
+    pub fn advance_oam_dma(&mut self, n: u32) {
         if self.oam_dma.is_busy() {
-            self.run_oam_dma(n, ppu_half_cycles);
+            self.run_oam_dma(n);
         }
     }
 
     #[inline(never)]
-    fn run_oam_dma(&mut self, mut cycles: u32, ppu_half_cycles: u32) {
+    fn run_oam_dma(&mut self, mut cycles: u32) {
         while cycles > 0 {
             let blocked = self.oam_dma.blocks_oam();
             let n = cycles.min(self.oam_dma.cycles_to_next_event());
             let started = self.oam_dma.advance(n);
             if self.oam_dma.blocks_oam() != blocked {
-                self.ppu.set_oam_dma_transferring(!blocked, ppu_half_cycles);
+                self.ppu.set_oam_dma_transferring(!blocked);
             }
             if started {
                 self.copy_oam_dma();
@@ -1041,10 +1040,10 @@ mod tests {
             assert_eq!(read(&mmu), expected);
 
             mmu.write(0xFF46, 0xC0);
-            mmu.advance_oam_dma(2, 0);
+            mmu.advance_oam_dma(2);
             mmu.write(0xFEA0, 0x56);
             assert_eq!(read(&mmu), [0xFF, 0xFF]);
-            mmu.advance_oam_dma(160, 0);
+            mmu.advance_oam_dma(160);
             assert_eq!(read(&mmu), expected);
 
             mmu.write(0xFF40, 0x80);

@@ -318,65 +318,6 @@ struct SpriteData {
     flags: u8,
 }
 
-/// OAM DMA の転送中に順番が来て、PPU が走査 (モード 2) で見つけられないスプライト。
-struct OamScanBlock {
-    transferring: bool,
-    /// 転送中のとき、次の走査で見つけられない最初のスプライトの OAM 番号
-    since: u8,
-    /// 転送が始まるまでに調べたスプライトを、もう集めたか
-    collected: bool,
-    /// 次の走査のうち、すでに終わった転送が隠したスプライト（OAM 番号 n = MSB から n 番目）
-    ended: u64,
-    /// 直前の走査で隠れたスプライト。`Ppu::oam_lines` の要素と同じ並び
-    hidden: [u32; 2],
-}
-
-impl OamScanBlock {
-    const fn new() -> Self {
-        Self { transferring: false, since: 0, collected: false, ended: 0, hidden: [0; 2] }
-    }
-
-    /// OAM 番号が `n` 以上のスプライト
-    fn sprites_from(n: u8) -> u64 {
-        u64::MAX >> n
-    }
-
-    /// `next_sprite` は次に調べるスプライトの OAM 番号。走査が始まっていなければ 0、終わる直前なら 40。
-    fn set(&mut self, transferring: bool, next_sprite: u8) {
-        if self.transferring {
-            self.ended |= Self::sprites_from(self.since) & !Self::sprites_from(next_sprite);
-        }
-        self.transferring = transferring;
-        self.since = next_sprite;
-    }
-
-    fn hidden(&self) -> [u32; 2] {
-        let current = if self.transferring { Self::sprites_from(self.since) } else { 0 };
-        let hidden = self.ended | current;
-        [(hidden >> 32) as u32, hidden as u32]
-    }
-
-    /// 次の行の走査に備える。転送は前の行から続いているものとして扱う。
-    fn start_line(&mut self) {
-        self.since = 0;
-        self.collected = false;
-        self.ended = 0;
-    }
-
-    /// 走査を終える。スプライトをもう集めてあれば true を返す。
-    #[inline(always)]
-    fn finish_scan(&mut self) -> bool {
-        if !self.transferring && self.ended == 0 {
-            self.hidden = [0; 2];
-            return false;
-        }
-        self.hidden = self.hidden();
-        let collected = self.collected;
-        self.start_line();
-        collected
-    }
-}
-
 /// CGB の STAT と LYC への書き込みのうち、まだ効いていないもの。
 #[derive(Clone, Copy)]
 enum LateWrite {
@@ -415,8 +356,10 @@ pub struct Ppu {
     sprite_buffer: heapless::Vec<SpriteData, 10>,
     /// `sprite_buffer` を集めたときのスプライトの集合（`oam_lines` と同じ並び）
     sprite_set: [u32; 2],
-    /// OAM DMA のために走査で見つけられないスプライト
-    oam_scan_block: OamScanBlock,
+    /// OAM DMA が転送中か
+    oam_dma_transferring: bool,
+    /// 走査が終わるときに OAM DMA が転送中だったため、この行のスプライトを見つけられなかったか
+    sprites_hidden: bool,
     /// ウィンドウ内部 Y カウンタ（VBlank でリセット）
     window_line_counter: u8,
     /// このフレームで LY=WY になったか。以後 WY を変えても、次の VBlank まで Window は出続ける
@@ -556,7 +499,8 @@ impl Ppu {
             buffer: [0; LCD_WIDTH * LCD_HEIGHT + 2 * LINE_PAD],
             sprite_buffer: heapless::Vec::new(),
             sprite_set: [0; 2],
-            oam_scan_block: OamScanBlock::new(),
+            oam_dma_transferring: false,
+            sprites_hidden: false,
             window_line_counter: 0,
             window_triggered: false,
             drawn: 0,
@@ -868,18 +812,17 @@ impl Ppu {
         self.oam_y_dirty = false;
     }
 
-    /// `ly` 行目にかかるスプライトを、`hidden` を除いて集める。
-    fn collect_sprites(&mut self, ly: u8, hidden: [u32; 2]) {
+    /// `ly` 行目にかかるスプライトを集める。
+    fn collect_sprites(&mut self, ly: u8) {
         self.sprite_buffer.clear();
-        if self.lcdc & SPRITE_ENABLE == 0 {
+        if self.lcdc & SPRITE_ENABLE == 0 || self.sprites_hidden {
             return;
         }
         let sprite_height: u8 = if self.lcdc & SPRITE_SIZE != 0 { 16 } else { 8 };
         if self.oam_y_dirty || self.oam_cached_height != sprite_height {
             self.rebuild_oam_lines(sprite_height);
         }
-        let line = self.oam_lines[ly as usize];
-        self.sprite_set = [line[0] & !hidden[0], line[1] & !hidden[1]];
+        self.sprite_set = self.oam_lines[ly as usize];
         'words: for (word, &line) in self.sprite_set.iter().enumerate() {
             let mut rest = line;
             while rest != 0 {
@@ -1332,7 +1275,7 @@ impl Ppu {
         if !toggled {
             if sprites_enabled && self.mode == Mode::Drawing {
                 // 走査のときに無効だったため、まだ集めていない
-                self.collect_sprites(self.ly, self.oam_scan_block.hidden);
+                self.collect_sprites(self.ly);
             }
             return;
         }
@@ -1356,7 +1299,6 @@ impl Ppu {
             self.stat_line = self.stat & LYC_EQ_LY != 0 && self.stat & LYC_EQ_LY_INT != 0;
         } else {
             self.first_line = true;
-            self.oam_scan_block.start_line();
             self.mode = Mode::OAMScan;
             self.cycle = OAM_SCAN_CYCLES;
             // 行末を通らない 0 行目の比較は、ON にした瞬間に行われる
@@ -1891,9 +1833,8 @@ impl Ppu {
                 }
             },
             Mode::OAMScan => {
-                if !self.oam_scan_block.finish_scan() {
-                    self.collect_sprites(self.ly, self.oam_scan_block.hidden);
-                }
+                self.sprites_hidden = self.oam_dma_transferring;
+                self.collect_sprites(self.ly);
                 self.mode = Mode::Drawing;
                 self.fetch_dots = self.count_fetch_dots();
                 self.drawing_base = MIN_DRAWING_CYCLES - self.first_line_lead();
@@ -1966,24 +1907,11 @@ impl Ppu {
     }
 
     /// OAM DMA の転送が始まるか終わったことを知らせる。
-    /// `half_cycles` は、PPU が最後に進んでからその時刻までの長さ（0.5 M-cycle 単位）。
-    #[cold]
-    pub fn set_oam_dma_transferring(&mut self, transferring: bool, half_cycles: u32) {
-        // 走査する行と、その走査が始まってから PPU が進んだ M-cycle 数（始まる前は負）
-        let (line, position) = match self.mode {
-            Mode::OAMScan => (self.ly, OAM_SCAN_CYCLES as i32 - self.cycle as i32),
-            Mode::HBlank if !self.hblank_irq_delay && self.ly < 143 => (self.ly + 1, -(self.hblank_remaining() as i32)),
-            Mode::VBlank if self.ly == 0 && !self.lyc_compare_delay => (0, -(self.cycle as i32)),
-            _ => return self.oam_scan_block.set(transferring, 0),
-        };
-        // 0.5 M-cycle に 1 個ずつ調べる。始まる時刻は gambatte の `oamdma/late_sp*` による
-        let next_sprite = 2 * (position + self.first_line_lead() as i32) + 1 + half_cycles as i32;
-        self.oam_scan_block.set(transferring, next_sprite.clamp(0, 40) as u8);
-        if transferring && next_sprite > 0 {
-            // 転送が OAM を書き換える前に、もう調べ終えたスプライトを集めておく
-            self.collect_sprites(line, self.oam_scan_block.hidden());
-            self.oam_scan_block.collected = true;
-        }
+    ///
+    /// 転送中の PPU からは、スプライトが画面の外にあるように見える（Pan Docs "OAM DMA Transfer"）。実機では走査で順番が
+    /// 来たスプライトごとに決まるが、走査が終わるときに転送中なら、その行のスプライトを全部消す。
+    pub fn set_oam_dma_transferring(&mut self, transferring: bool) {
+        self.oam_dma_transferring = transferring;
     }
 
     /// OAM DMA が VRAM から読む値。まとめてコピーする時点のモードで全体が決まらないよう、モード 3 でも読めるものとする。
@@ -2237,7 +2165,7 @@ mod tests {
     /// `ppu` の現在行を実際に描画し、参照レンダラと比較する。
     /// 行の前後の画素を壊していないことも同時に確認する。
     fn assert_line_matches_reference(ppu: &mut Ppu, ctx: &str) {
-        ppu.collect_sprites(ppu.ly, [0; 2]);
+        ppu.collect_sprites(ppu.ly);
         ppu.window_line_counter = 0;
         ppu.window_triggered = true;
         let at = ppu.ly as usize * LCD_WIDTH;
@@ -2455,7 +2383,7 @@ mod tests {
             ppu.oam[i * 4..i * 4 + 4].copy_from_slice(&[y, x, tile, 0]);
         }
         ppu.ly = 0;
-        ppu.collect_sprites(ppu.ly, [0; 2]);
+        ppu.collect_sprites(ppu.ly);
 
         let got: Vec<(u8, u8)> = ppu.sprite_buffer.iter().map(|s| (s.x, s.tile_num)).collect();
         assert_eq!(
@@ -2476,7 +2404,7 @@ mod tests {
 
         // SPRITE_ENABLE=0 では即座に空になること
         ppu.write(0xFF40, PPU_ENABLE);
-        ppu.collect_sprites(ppu.ly, [0; 2]);
+        ppu.collect_sprites(ppu.ly);
         assert!(ppu.sprite_buffer.is_empty());
 
         // WRAM からの OAM DMA (0xFF46) 一括転送検証（HBlank 状態で実施）
@@ -2489,58 +2417,28 @@ mod tests {
             mmu.write(0xC200 + i, (i as u8).wrapping_mul(3).wrapping_add(7));
         }
         mmu.write(0xFF46, 0xC2);
-        mmu.advance_oam_dma(162, 0);
+        mmu.advance_oam_dma(162);
         for i in 0..0xA0u16 {
             assert_eq!(mmu.read(0xFE00 + i), (i as u8).wrapping_mul(3).wrapping_add(7));
         }
     }
 
-    /// 走査の途中で OAM DMA が始まるか終わると、転送中に順番が来たスプライトだけが消える。
-    /// 時刻と番号の対応は gambatte の `oamdma/late_sp*` と同じ。
+    /// 走査が終わるときに OAM DMA が転送中なら、その行のスプライトだけが消えること。
     #[test]
-    fn oam_dma_hides_only_sprites_scanned_during_the_transfer() {
-        // 全スプライトを 5 行目に置き、その行の走査で見つかった番号を返す
-        let visible = |events: &[(i32, bool)]| -> Vec<u8> {
-            let mut ppu = Ppu::new();
-            for i in 0..40 {
-                ppu.oam[i * 4..][..4].copy_from_slice(&[21, i as u8, i as u8, 0]);
-            }
-            ppu.write(0xFF40, PPU_ENABLE | SPRITE_ENABLE);
-            while (ppu.mode, ppu.ly, ppu.cycle) != (Mode::HBlank, 4, 9) {
-                ppu.emulate_cycle();
-            }
-            // 時刻は、モード 2 が始まってからの M-cycle 数
-            for time in -9..=20 {
-                for &(_, transferring) in events.iter().filter(|&&(at, _)| at == time) {
-                    ppu.set_oam_dma_transferring(transferring, 2);
-                    if transferring {
-                        // 前に調べたスプライトは、転送で書き換わる前の値で描かれる
-                        ppu.oam_dma_copy_from(&[0; 160]);
-                    } else {
-                        ppu.oam_dma_copy_from(&core::array::from_fn::<u8, 160, _>(|i| {
-                            [21, i as u8 / 4, i as u8 / 4, 0][i % 4]
-                        }));
-                    }
+    fn oam_dma_hides_sprites_of_lines_scanned_during_the_transfer() {
+        let mut ppu = Ppu::new();
+        ppu.oam[..4].copy_from_slice(&[16, 8, 0, 0]);
+        ppu.write(0xFF40, PPU_ENABLE | SPRITE_ENABLE);
+        let visible: Vec<bool> = (0..6)
+            .map(|line| {
+                ppu.set_oam_dma_transferring((2..4).contains(&line));
+                while !(ppu.mode == Mode::Drawing && ppu.ly == line) {
+                    ppu.emulate_cycle();
                 }
-                ppu.emulate_cycle();
-            }
-            assert!(ppu.mode == Mode::Drawing && ppu.ly == 5);
-            ppu.sprite_buffer.iter().map(|s| s.tile_num).collect()
-        };
-        let first_ten = |from: u8| (from..40).take(10).collect::<Vec<_>>();
-        assert_eq!(visible(&[]), first_ten(0));
-
-        assert_eq!(visible(&[(-9, true)]), []);
-        assert_eq!(visible(&[(-2, true)]), []);
-        assert_eq!(visible(&[(-1, true)]), [0]);
-        assert_eq!(visible(&[(0, true)]), [0, 1, 2]);
-        assert_eq!(visible(&[(18, true)]), first_ten(0));
-
-        assert_eq!(visible(&[(-9, true), (-2, false)]), first_ten(0));
-        assert_eq!(visible(&[(-9, true), (-1, false)]), first_ten(1));
-        assert_eq!(visible(&[(-9, true), (18, false)]), [39]);
-        assert_eq!(visible(&[(-9, true), (19, false)]), []);
-        assert_eq!(visible(&[(-9, true), (0, false), (3, true)]), [3, 4, 5, 6, 7, 8]);
+                !ppu.sprite_buffer.is_empty()
+            })
+            .collect();
+        assert_eq!(visible, [true, true, false, false, true, true]);
     }
 
     /// 行別スプライト集合 `oam_lines` が、全 `y ∈ 0..=255` × `ly ∈ 0..144` × 高さ {8, 16}、
@@ -2560,7 +2458,7 @@ mod tests {
                 ppu.write(0xFE03, 0);
                 for ly in 0u8..144 {
                     ppu.ly = ly;
-                    ppu.collect_sprites(ppu.ly, [0; 2]);
+                    ppu.collect_sprites(ppu.ly);
                     let ly_plus16 = ly.wrapping_add(16);
                     let expected = y != 0 && ly_plus16.wrapping_sub(y) < sprite_height && y <= ly_plus16;
                     assert_eq!(
@@ -2584,7 +2482,7 @@ mod tests {
 
         for ly in 0u8..144 {
             ppu.ly = ly;
-            ppu.collect_sprites(ppu.ly, [0; 2]);
+            ppu.collect_sprites(ppu.ly);
             let exp_visible = (ly < 8) || (28..36).contains(&ly) || (140..144).contains(&ly);
             assert_eq!(!ppu.sprite_buffer.is_empty(), exp_visible, "8x8 ly={ly}");
         }
@@ -2593,7 +2491,7 @@ mod tests {
         ppu.write(0xFF40, PPU_ENABLE | SPRITE_ENABLE | SPRITE_SIZE);
         for ly in 0u8..144 {
             ppu.ly = ly;
-            ppu.collect_sprites(ppu.ly, [0; 2]);
+            ppu.collect_sprites(ppu.ly);
             let exp_visible = (ly < 16) || (28..44).contains(&ly) || (140..144).contains(&ly);
             assert_eq!(!ppu.sprite_buffer.is_empty(), exp_visible, "8x16 ly={ly}");
         }
@@ -3176,7 +3074,7 @@ mod tests {
                 mmu.write(0xFF40, PPU_ENABLE);
                 count_stat_irqs(&mut mmu.ppu, cycles);
                 mmu.write(0xFF46, page);
-                mmu.advance_oam_dma(162, 0);
+                mmu.advance_oam_dma(162);
                 assert!(mmu.ppu.oam.iter().enumerate().all(|(i, &b)| b == i as u8 ^ page));
                 assert_eq!(mmu.read(0xFF46), page);
             }

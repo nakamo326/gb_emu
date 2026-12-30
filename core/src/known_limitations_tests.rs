@@ -34,6 +34,7 @@
 //! | シリアルのクロックは DIV と同じカウンタで動き、転送中の SB は 1 bit ずつずれる。相手がいないので、書いてから一定の時間で終わるものとして扱う | mooneye `boot_sclk_align-dmgABCmgb`、gambatte `serial` |
 //! | HALT の間は OAM DMA の転送が止まる | gambatte `oamdma` の `oamdmasrc80_halt_*` |
 //! | OAM DMA は 1 M-cycle に 1 バイトずつ転送し、その間に同じバスへアクセスした CPU とは競合する。最初のバイトを転送するときに、まとめてコピーする | gambatte `oamdma` |
+//! | 走査 (モード 2) の途中で OAM DMA が始まるか終わると、転送中に順番が来たスプライトだけが消える。走査が終わるときに転送中かどうかで、行ごとに決める | gambatte `oamdma` の `late_sp*` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!

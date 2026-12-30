@@ -151,7 +151,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             (cpu_cycles, 0x7FFu32)
         };
 
-        self.mmu.advance_oam_dma(cpu_cycles, 2 * av_cycles + self.mmu.ppu.half_elapsed as u32);
+        self.mmu.advance_oam_dma(cpu_cycles);
 
         // cpu_cycles <= 2048 なので、DIV-APU 周期 (2048 / 倍速 4096) 境界の通過は余り比較 1 回で判定できる
         let div_rem = self.mmu.timer.counter() & div_mask;
@@ -297,7 +297,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             }
 
             self.mmu.ppu.half_elapsed = ds && !self.mmu.ppu.half_elapsed;
-            self.mmu.advance_oam_dma(1, 2 - self.mmu.ppu.half_elapsed as u32);
+            self.mmu.advance_oam_dma(1);
             if !self.mmu.ppu.half_elapsed {
                 *pending_apu += 1;
                 self.mmu.cart.advance_clock(1);
@@ -502,7 +502,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         // PPU/APU のクロックは実機ではダブルスピード切替の影響を受けない。
         // ダブルスピード時の 1 step は実時間で半 M-cycle 相当なので、1 step おきに進める。
         self.mmu.ppu.half_elapsed = ds && !self.mmu.ppu.half_elapsed;
-        self.mmu.advance_oam_dma(1, 2 - self.mmu.ppu.half_elapsed as u32);
+        self.mmu.advance_oam_dma(1);
         if self.mmu.ppu.half_elapsed {
             result.double_speed = true;
             return result;
