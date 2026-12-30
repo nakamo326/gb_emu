@@ -123,10 +123,22 @@ impl Cpu {
             && !(self.ime && pending_irq != 0)
     }
 
+    /// HALT から割り込みに移るまでに、もう 1 M-cycle かかるか（gambatte の `tima` による推定）。
+    /// VBlank と STAT は、この遅れを含めた時刻に PPU が要求するので、ここでは待たない。
+    #[inline(always)]
+    fn waits_after_halt(pending_irq: u8) -> bool {
+        pending_irq != 0 && pending_irq & 0x03 == 0
+    }
+
     /// 割り込みディスパッチ (5 M-cycle) を一括高速実行できる状態か
     #[inline(always)]
     pub fn can_dispatch_interrupt_fast(&self, pending_irq: u8) -> bool {
-        self.done && !self.ei_delay && !self.halt_bug && self.ime && pending_irq != 0
+        self.done
+            && !self.ei_delay
+            && !self.halt_bug
+            && self.ime
+            && pending_irq != 0
+            && !(self.halted && Self::waits_after_halt(pending_irq))
     }
 
     /// デバッグ用: 現在の PC・HALT 状態・IME。
@@ -176,6 +188,9 @@ impl Cpu {
             if self.halted {
                 if pending != 0 || self.halt_remaining == 0 {
                     self.leave_halt(bus);
+                    if self.ime && Self::waits_after_halt(pending) {
+                        return;
+                    }
                 } else {
                     // まだ HALT 中: 命令境界を維持して待機
                     self.advance_halt(1);
@@ -453,6 +468,25 @@ mod tests {
         assert!(!c.ime);
         run(&mut c, &mut m, 1); // NOP 完了。境界で IME 有効化されるが直後割り込みは次境界
         assert!(c.ime);
+    }
+
+    /// HALT からの割り込みは、VBlank と STAT 以外では 1 M-cycle 余分にかかる。IME=0 なら待たずに続ける。
+    #[test]
+    fn halt_takes_one_more_cycle_before_timer_and_serial_interrupts() {
+        for (irq, ime, cycles) in [(0x01, true, 5), (0x02, true, 5), (0x04, true, 6), (0x08, true, 6), (0x04, false, 1)] {
+            let (mut c, mut m) = setup(&[0x76, 0x3C]); // HALT; INC A
+            c.ime = ime;
+            m.ie = 0x1F;
+            run(&mut c, &mut m, 10);
+            assert!(c.halted);
+            m.if_ = irq;
+            let started = c.snapshot();
+            run(&mut c, &mut m, cycles - 1);
+            assert!(!c.done || c.snapshot() == started, "irq={irq:#04x}");
+            run(&mut c, &mut m, 1);
+            let expected = if ime { 0x0041 + 8 * irq.trailing_zeros() as u16 } else { PROG + 3 };
+            assert_eq!((c.regs.pc, c.done), (expected, true), "irq={irq:#04x} ime={ime}");
+        }
     }
 
     #[test]

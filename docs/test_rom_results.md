@@ -26,11 +26,11 @@ CI fails if they stop matching this file or [gambatte_failures.txt](gambatte_fai
 | `blargg/dmg_sound/rom_singles` | 12 / 12 |
 | `blargg/cgb_sound/rom_singles` | 12 / 12 |
 | `blargg/oam_bug/rom_singles` | 2 / 8 |
-| `mooneye-test-suite/acceptance` | 62 / 66 |
+| `mooneye-test-suite/acceptance` | 63 / 66 |
 | `mooneye-test-suite/emulator-only/mbc1` | 13 / 13 |
 | `mooneye-test-suite/emulator-only/mbc2` | 7 / 7 |
 | `mooneye-test-suite/emulator-only/mbc5` | 8 / 8 |
-| **Total** | **136 / 146** |
+| **Total** | **137 / 146** |
 
 ### Failing ROMs
 
@@ -43,7 +43,6 @@ CI fails if they stop matching this file or [gambatte_failures.txt](gambatte_fai
 - `mooneye-test-suite/acceptance/ppu/hblank_ly_scx_timing-GS.gb`
 - `mooneye-test-suite/acceptance/ppu/lcdon_timing-GS.gb`
 - `mooneye-test-suite/acceptance/ppu/lcdon_write_timing-GS.gb`
-- `mooneye-test-suite/acceptance/serial/boot_sclk_align-dmgABCmgb.gb`
 
 ## mealybug-tearoom-tests (DMG)
 
@@ -95,7 +94,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `cgbpal_m3` | – | 16 / 44 |
 | `display_startstate` | 3 / 4 | 6 / 10 |
 | `div` | 2 / 2 | 6 / 6 |
-| `dma` | – | 118 / 229 |
+| `dma` | – | 119 / 229 |
 | `dmgpalette_during_m3` | 14 / 17 | – |
 | `enable_display` | 47 / 68 | 79 / 116 |
 | `halt` | 54 / 75 | 48 / 83 |
@@ -128,13 +127,13 @@ Pixels that differ from the reference image, out of 23,040.
 | `oamdma` | 388 / 393 | 406 / 418 |
 | `scx_during_m3` | 17 / 44 | 21 / 97 |
 | `scy` | 1 / 24 | 2 / 43 |
-| `serial` | 21 / 36 | 24 / 46 |
+| `serial` | 30 / 36 | 37 / 46 |
 | `sound` | 106 / 139 | 120 / 161 |
-| `speedchange` | 2 / 2 | 169 / 242 |
+| `speedchange` | 2 / 2 | 175 / 242 |
 | `sprites` | 72 / 96 | 292 / 380 |
-| `tima` | 64 / 113 | 66 / 119 |
+| `tima` | 112 / 113 | 116 / 119 |
 | `undef_ops` | 10 / 10 | 10 / 10 |
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 185 / 203 | 236 / 273 |
-| **Total** | **1516 / 1873** | **2347 / 3349** |
+| **Total** | **1573 / 1873** | **2417 / 3349** |
