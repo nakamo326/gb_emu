@@ -518,7 +518,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "1. Thumb+Mode0 (HALT+IRQ+DMA, 2BG)",
             &mut gba,
-            Expected { max_insns: 3_370_000, video: 0x1e36_1e04, cpu: 0xc4c0_fe56, audio: SILENCE },
+            Expected { max_insns: 3_250_000, video: 0x1e36_1e04, cpu: 0xc4c0_fe56, audio: SILENCE },
         );
     }
 
@@ -549,7 +549,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "2. Thumb+Mode0 (HALT, 4BG+Win+Bld)",
             &mut gba,
-            Expected { max_insns: 7_750_000, video: 0xdfc9_0ab8, cpu: 0xc4c0_fe56, audio: SILENCE },
+            Expected { max_insns: 6_220_000, video: 0xdfc9_0ab8, cpu: 0xc4c0_fe56, audio: SILENCE },
         );
     }
 
@@ -567,7 +567,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "3. Thumb+Mode0 (100% busy CPU)",
             &mut gba,
-            Expected { max_insns: 8_610_000, video: 0xc59e_c433, cpu: 0xe5ac_cc0d, audio: SILENCE },
+            Expected { max_insns: 8_560_000, video: 0xc59e_c433, cpu: 0xe5ac_cc0d, audio: SILENCE },
         );
     }
 
@@ -592,7 +592,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "4. ARM+Mode2 Affine (100% busy CPU)",
             &mut gba,
-            Expected { max_insns: 9_150_000, video: 0x48e7_06e5, cpu: 0x326d_d25e, audio: SILENCE },
+            Expected { max_insns: 9_140_000, video: 0x48e7_06e5, cpu: 0x326d_d25e, audio: SILENCE },
         );
     }
 
@@ -639,7 +639,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "5. Thumb+Mode0 (HALT, 4PSG+2FIFO)",
             &mut gba,
-            Expected { max_insns: 3_830_000, video: 0x1e36_1e04, cpu: 0xc4c0_fe56, audio: 0x2e4e_eb1d },
+            Expected { max_insns: 3_730_000, video: 0x1e36_1e04, cpu: 0xc4c0_fe56, audio: 0x2e4e_eb1d },
         );
     }
 
@@ -672,7 +672,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "6. ARM+Mode0 (busy-wait for VBlank)",
             &mut gba,
-            Expected { max_insns: 3_690_000, video: 0xa32e_f73d, cpu: 0x2281_9ca5, audio: SILENCE },
+            Expected { max_insns: 3_560_000, video: 0xa32e_f73d, cpu: 0x2281_9ca5, audio: SILENCE },
         );
     }
 

@@ -8,6 +8,7 @@
 use alloc::boxed::Box;
 #[cfg(feature = "alloc")]
 use alloc::vec;
+use core::ops::Range;
 
 pub const WIDTH: usize = 240;
 pub const HEIGHT: usize = 160;
@@ -516,320 +517,227 @@ impl PpuRenderView<'_> {
     }
 
     fn render_scanline(&self, ly: usize, out: &mut [u16; WIDTH]) {
-        let dispcnt = self.dispcnt;
-
-        if dispcnt & 0x80 != 0 {
+        if self.dispcnt & 0x80 != 0 {
             // forced blank は白
             out.fill(encode_color(0x7FFF));
             return;
         }
 
-        let mode = dispcnt & 7;
-        let windows_active = dispcnt & 0xE000 != 0;
-        let bld_mode = (self.bldcnt >> 6) & 3;
-        let obj_on = dispcnt & 0x1000 != 0;
-
-        // BG のモザイクはレイヤーごとに掛けるので、レイヤーを分けて描く合成パスが要る
-        let bg_mosaic =
-            self.mosaic & 0xFF != 0 && (0..4).any(|n| dispcnt & (0x100 << n) != 0 && self.bgcnt[n] & 0x40 != 0);
-
-        // ウィンドウなし & 色特殊効果なしの場合、半透明 OBJ が無ければ Painter's algorithm で
-        // 中間 BG バッファ (1.9KB) とコンポジット探索を完全にスキップできる
-        if !windows_active && bld_mode == 0 && !bg_mosaic {
-            if !obj_on {
-                self.render_scanline_painter(ly, mode, None, out);
-                return;
-            }
-            let mut obj_color = [TRANSPARENT; WIDTH];
-            let mut obj_prio = [4u8; WIDTH];
-            let mut obj_semi = [false; WIDTH];
-            let mut obj_win = [false; WIDTH];
-            let meta = self.render_objs(
-                ly,
-                &mut obj_color,
-                &mut obj_prio,
-                &mut obj_semi,
-                &mut obj_win,
-            );
-            if !meta.has_semi || (self.bldcnt & 0x3F00) == 0 {
-                self.render_scanline_painter(ly, mode, Some((&obj_color, &obj_prio, meta)), out);
-                return;
-            }
-            self.render_scanline_full(ly, mode, &obj_color, &obj_prio, &obj_semi, &obj_win, out);
-            return;
+        let mut objs = ObjLine {
+            color: [TRANSPARENT; WIDTH],
+            prio: [4; WIDTH],
+            semi: [false; WIDTH],
+            window: [false; WIDTH],
+            has_semi: false,
+            prio_mask: 0,
+            min_x: WIDTH,
+            max_x: 0,
+        };
+        if self.dispcnt & 0x1000 != 0 {
+            self.render_objs(ly, &mut objs);
         }
 
-        let mut obj_color = [TRANSPARENT; WIDTH];
-        let mut obj_prio = [4u8; WIDTH];
-        let mut obj_semi = [false; WIDTH];
-        let mut obj_win = [false; WIDTH];
-        if obj_on {
-            self.render_objs(ly, &mut obj_color, &mut obj_prio, &mut obj_semi, &mut obj_win);
+        let mut spans = [Span::default(); WIDTH];
+        let count = self.window_spans(&objs, &mut spans);
+        let spans = &spans[..count];
+
+        if self.has_effects(objs.has_semi) {
+            let backdrop = self.pal_u16[0] as u32 | self.layer_tag(5);
+            let mut line = [[backdrop; 2]; WIDTH];
+            self.paint_layers(ly, self.pal_u16, &objs, spans, &mut line);
+            self.resolve_effects(spans, &line, out);
+        } else {
+            out.fill(self.pal_painter[0]);
+            self.paint_layers(ly, self.pal_painter, &objs, spans, out);
         }
-        self.render_scanline_full(ly, mode, &obj_color, &obj_prio, &obj_semi, &obj_win, out);
     }
 
-    /// ウィンドウ・色特殊効果なし時の高速パス（Painter's algorithm）。
-    /// バックドロップで塗った後、優先度 3→0 の降順（同一優先度では BG3→BG0→OBJ）で直接上書きする。
-    fn render_scanline_painter(
+    /// 色特殊効果で色が変わる画素がありうるか。BLDCNT を設定したまま、係数だけ 0 にして効果を
+    /// 止めるゲームが多いので、係数まで見る
+    fn has_effects(&self, has_semi: bool) -> bool {
+        let first = self.bldcnt & 0x3F != 0;
+        let second = self.bldcnt & 0x3F00 != 0;
+        // 係数 16 と 0 の αブレンドでは、手前の色がそのまま残る
+        let alpha = self.bldalpha & 0x1F < 16 || self.bldalpha & 0x1F00 != 0;
+        let blended = second && alpha && (has_semi || first && self.bldcnt >> 6 & 3 == 1);
+        blended || first && self.bldcnt & 0x80 != 0 && self.bldy != 0
+    }
+
+    /// レイヤー `n` (0-3: BG、4: OBJ、5: バックドロップ) が BLDCNT の対象かを画素に添える印
+    fn layer_tag(&self, n: usize) -> u32 {
+        let bldcnt = self.bldcnt as u32 >> n;
+        (bldcnt & 1) * TAG_FIRST | (bldcnt >> 8 & 1) * TAG_SECOND
+    }
+
+    /// ウィンドウの制御値が同じ区間に 1 ラインを分ける。区間の数を返す。
+    fn window_spans(&self, objs: &ObjLine, spans: &mut [Span; WIDTH]) -> usize {
+        let dispcnt = self.dispcnt;
+        if dispcnt & 0xE000 == 0 {
+            spans[0] = Span { start: 0, end: WIDTH as u8, ctl: 0x3F };
+            return 1;
+        }
+        let mut ctl = [(self.winout & 0x3F) as u8; WIDTH];
+        if dispcnt & 0x8000 != 0 {
+            let inside = (self.winout >> 8 & 0x3F) as u8;
+            for (ctl, &hit) in ctl.iter_mut().zip(&objs.window) {
+                if hit {
+                    *ctl = inside;
+                }
+            }
+        }
+        if dispcnt & 0x4000 != 0 && self.win1_in_v {
+            fill_window_h(&mut ctl, self.win1h, (self.winin >> 8 & 0x3F) as u8);
+        }
+        if dispcnt & 0x2000 != 0 && self.win0_in_v {
+            fill_window_h(&mut ctl, self.win0h, (self.winin & 0x3F) as u8);
+        }
+
+        let mut count = 0;
+        let mut start = 0;
+        while start < WIDTH {
+            let value = ctl[start];
+            let mut end = start + 1;
+            while end < WIDTH && ctl[end] == value {
+                end += 1;
+            }
+            spans[count] = Span { start: start as u8, end: end as u8, ctl: value };
+            count += 1;
+            start = end;
+        }
+        count
+    }
+
+    /// 優先度 3→0 の順（同じ優先度では BG3→BG0→OBJ）に、奥から手前へ塗り重ねる。
+    fn paint_layers<P: Pixel>(
         &self,
         ly: usize,
-        mode: u16,
-        objs: Option<(&[u16; WIDTH], &[u8; WIDTH], ObjLineMeta)>,
-        fb_row: &mut [u16; WIDTH],
+        pal: &[u16; 512],
+        objs: &ObjLine,
+        spans: &[Span],
+        line: &mut [P; WIDTH],
     ) {
-        let dispcnt = self.dispcnt;
-        let pal_out = self.pal_painter;
-        let backdrop = pal_out[0];
-        let bgcnt = self.bgcnt;
-        let bghofs = self.bghofs;
-        let bgvofs = self.bgvofs;
-        let bgpa = self.bgpa;
-        let bgpc = self.bgpc;
-        let bgx_int = self.bgx_int;
-        let bgy_int = self.bgy_int;
-        let vram = self.vram;
-
-        fb_row.fill(backdrop);
-
         // 各モードで有効になり得る BG（同一優先度は BG0 > BG1 > BG2 > BG3 のため奥から降順に描画）
-        let bg_order: &[usize] = match mode {
+        let bg_order: &[usize] = match self.dispcnt & 7 {
             0 => &[3, 2, 1, 0],
             1 => &[2, 1, 0],
             2 => &[3, 2],
             3..=5 => &[2],
             _ => &[],
         };
-
+        let obj_tag = self.layer_tag(4);
         for prio in (0..4u8).rev() {
             for &n in bg_order {
-                if dispcnt & (0x100 << n) != 0 && (bgcnt[n] & 3) as u8 == prio {
-                    match mode {
-                        0 => render_text_bg_raw(vram, pal_out, bgcnt[n], bghofs[n], bgvofs[n], ly, fb_row),
-                        1 => {
-                            if n < 2 {
-                                render_text_bg_raw(vram, pal_out, bgcnt[n], bghofs[n], bgvofs[n], ly, fb_row);
-                            } else {
-                                render_affine_bg_raw(
-                                    vram, pal_out, bgcnt[2], bgpa[0], bgpc[0], bgx_int[0], bgy_int[0], fb_row,
-                                );
-                            }
-                        }
-                        2 => {
-                            let i = n - 2;
-                            render_affine_bg_raw(
-                                vram, pal_out, bgcnt[n], bgpa[i], bgpc[i], bgx_int[i], bgy_int[i], fb_row,
-                            );
-                        }
-                        3..=5 => render_bitmap_raw::<true>(
-                            vram, pal_out, dispcnt, bgpa[0], bgpc[0], bgx_int[0], bgy_int[0], fb_row,
-                        ),
-                        _ => {}
-                    }
+                if self.dispcnt & (0x100 << n) == 0 || (self.bgcnt[n] & 3) as u8 != prio {
+                    continue;
                 }
+                let tag = self.layer_tag(n);
+                if self.bgcnt[n] & 0x40 != 0 && self.mosaic & 0xFF != 0 {
+                    self.paint_mosaic_bg(n, ly, tag, spans, line);
+                    continue;
+                }
+                for_each_range(spans, 1 << n, 0..WIDTH, |range| self.paint_bg(n, ly, 0, pal, tag, range, line));
             }
-            if let Some((obj_color, obj_prio, meta)) = objs {
-                if meta.prio_mask & (1 << prio) != 0 {
-                    for x in meta.min_x..meta.max_x {
-                        if obj_prio[x] == prio {
-                            fb_row[x] = encode_color(obj_color[x]);
+            if objs.prio_mask & (1 << prio) != 0 {
+                for_each_range(spans, 0x10, objs.min_x..objs.max_x, |range| {
+                    for x in range {
+                        if objs.prio[x] == prio {
+                            let c = objs.color[x];
+                            let semi = if objs.semi[x] { TAG_SEMI } else { 0 };
+                            line[x].put(if P::ENCODED { encode_color(c) } else { c }, obj_tag | semi);
                         }
                     }
-                }
+                });
             }
         }
     }
 
-    /// ウィンドウ・ブレンディング・半透明 OBJ 対応のフル合成パス（RGB555 空間で厳密合成し最後に出力形式へ変換）。
+    /// BG `n` の `range` だけを塗る。`back` は、モザイクで何ライン前の行を使うか。
     #[allow(clippy::too_many_arguments)]
-    fn render_scanline_full(
+    fn paint_bg<P: Pixel>(
         &self,
+        n: usize,
         ly: usize,
-        mode: u16,
-        obj_color: &[u16; WIDTH],
-        obj_prio: &[u8; WIDTH],
-        obj_semi: &[bool; WIDTH],
-        obj_win: &[bool; WIDTH],
-        fb_row: &mut [u16; WIDTH],
+        back: usize,
+        pal: &[u16; 512],
+        tag: u32,
+        range: Range<usize>,
+        line: &mut [P; WIDTH],
     ) {
-        let dispcnt = self.dispcnt;
-        let mut bg = [[TRANSPARENT; WIDTH]; 4];
-        let bg_on = |n: usize| dispcnt & (0x100 << n) != 0;
         let vram = self.vram;
-        let pal_u16 = self.pal_u16;
-        // モザイクの縦: ブロックの先頭の行をくり返し描く
-        let mosaic_h = (self.mosaic & 0xF) as usize + 1;
-        let mosaic_v = (self.mosaic >> 4 & 0xF) as usize + 1;
-        let mosaic_on = |n: usize| self.bgcnt[n] & 0x40 != 0;
-        let text_line = |n: usize| if mosaic_on(n) { ly - ly % mosaic_v } else { ly };
-        let affine_ref = |n: usize| {
-            let i = n - 2;
-            let back = if mosaic_on(n) { (ly % mosaic_v) as i32 } else { 0 };
-            (self.bgx_int[i] - self.bgpb[i] as i32 * back, self.bgy_int[i] - self.bgpd[i] as i32 * back)
-        };
-        for (n, line) in bg.iter_mut().enumerate() {
-            if !bg_on(n) {
-                continue;
-            }
-            match (mode, n) {
-                (0, _) | (1, 0 | 1) => render_text_bg_raw(
-                    vram, pal_u16, self.bgcnt[n], self.bghofs[n], self.bgvofs[n], text_line(n), line,
-                ),
-                (1, 2) | (2, 2 | 3) => {
-                    let (fx, fy) = affine_ref(n);
-                    render_affine_bg_raw(
-                        vram, pal_u16, self.bgcnt[n], self.bgpa[n - 2], self.bgpc[n - 2], fx, fy, line,
-                    );
-                }
-                (3..=5, 2) => {
-                    let (fx, fy) = affine_ref(n);
-                    render_bitmap_raw::<false>(
-                        vram, pal_u16, dispcnt, self.bgpa[0], self.bgpc[0], fx, fy, line,
-                    );
-                }
-                _ => continue,
-            }
-            if mosaic_on(n) && mosaic_h > 1 {
-                for block in line.chunks_mut(mosaic_h) {
-                    block.fill(block[0]);
-                }
-            }
+        let mode = self.dispcnt & 7;
+        if mode == 0 || mode == 1 && n < 2 {
+            render_text_bg(vram, pal, self.bgcnt[n], self.bghofs[n], self.bgvofs[n], ly - back, tag, range, line);
+            return;
         }
+        let i = n - 2;
+        let (pa, pc) = (self.bgpa[i] as i32, self.bgpc[i] as i32);
+        let (back, skip) = (back as i32, range.start as i32);
+        let fx = self.bgx_int[i] - self.bgpb[i] as i32 * back + pa * skip;
+        let fy = self.bgy_int[i] - self.bgpd[i] as i32 * back + pc * skip;
+        let line = &mut line[range];
+        if mode < 3 {
+            render_affine_bg(vram, pal, self.bgcnt[n], pa, pc, fx, fy, tag, line);
+        } else {
+            render_bitmap(vram, pal, self.dispcnt, pa, pc, fx, fy, tag, line);
+        }
+    }
 
-        let backdrop = self.pal_u16[0];
-        // 有効かつこのモードで描画される BG だけを (prio_key = (prio << 3) | (n + 1)) 昇順に事前ソート
-        let bg_avail: &[usize] = match mode {
-            0 => &[0, 1, 2, 3],
-            1 => &[0, 1, 2],
-            2 => &[2, 3],
-            _ => &[2],
-        };
-        let mut sorted_bgs = [(0u8, 0usize); 4];
-        let mut bg_count = 0usize;
-        for &n in bg_avail {
-            if bg_on(n) {
-                let key = ((self.bgcnt[n] & 3) as u8) << 3 | (n as u8 + 1);
-                sorted_bgs[bg_count] = (key, n);
-                bg_count += 1;
-            }
-        }
-        // 最大 4 要素の挿入ソート
-        for i in 1..bg_count {
-            let item = sorted_bgs[i];
-            let mut j = i;
-            while j > 0 && sorted_bgs[j - 1].0 > item.0 {
-                sorted_bgs[j] = sorted_bgs[j - 1];
-                j -= 1;
-            }
-            sorted_bgs[j] = item;
-        }
-
-        let windows_active = dispcnt & 0xE000 != 0;
-        let mut win_ctl = [0x3Fu8; WIDTH];
-        if windows_active {
-            win_ctl.fill((self.winout & 0x3F) as u8);
-            if dispcnt & 0x8000 != 0 {
-                let ow = ((self.winout >> 8) & 0x3F) as u8;
-                for x in 0..WIDTH {
-                    if obj_win[x] {
-                        win_ctl[x] = ow;
-                    }
+    /// モザイクの縦はブロックの先頭の行をくり返し描き、横は描いた後の行をブロックごとに揃える。
+    fn paint_mosaic_bg<P: Pixel>(
+        &self,
+        n: usize,
+        ly: usize,
+        tag: u32,
+        spans: &[Span],
+        line: &mut [P; WIDTH],
+    ) {
+        let width = (self.mosaic & 0xF) as usize + 1;
+        let height = (self.mosaic >> 4 & 0xF) as usize + 1;
+        // 透明な画素には、`put` が必ず消す TAG_NONE を残す
+        let mut raw = [[TAG_NONE; 2]; WIDTH];
+        self.paint_bg(n, ly, ly % height, self.pal_u16, 0, 0..WIDTH, &mut raw);
+        for_each_range(spans, 1 << n, 0..WIDTH, |range| {
+            for x in range {
+                let [c, _] = raw[x - x % width];
+                if c != TAG_NONE {
+                    let c = c as u16;
+                    line[x].put(if P::ENCODED { encode_color(c) } else { c }, tag);
                 }
             }
-            if dispcnt & 0x4000 != 0 && self.win1_in_v {
-                fill_window_h(&mut win_ctl, self.win1h, ((self.winin >> 8) & 0x3F) as u8);
-            }
-            if dispcnt & 0x2000 != 0 && self.win0_in_v {
-                fill_window_h(&mut win_ctl, self.win0h, (self.winin & 0x3F) as u8);
-            }
-        }
+        });
+    }
 
-        let bldcnt = self.bldcnt;
-        let bld_mode = (bldcnt >> 6) & 3;
+    /// 塗り重ねた上位 2 層から、αブレンドと明暗の効果を掛けた色を決める。
+    fn resolve_effects(&self, spans: &[Span], line: &[[u32; 2]; WIDTH], out: &mut [u16; WIDTH]) {
         let eva = (self.bldalpha & 0x1F).min(16) as u32;
         let evb = (self.bldalpha >> 8 & 0x1F).min(16) as u32;
-        let bldy = (self.bldy as u32).min(16);
-        let active_bgs = &sorted_bgs[..bg_count];
-
-        for x in 0..WIDTH {
-            let ctl = if windows_active { win_ctl[x] } else { 0x3F };
-            let enable = ctl & 0x1F;
-            let blend_ok = ctl & 0x20 != 0;
-
-            // 事前ソート済み BG から最前面・2 番目を取得し、最後に OBJ を優先度キーで挿入する
-            let mut top_color = backdrop;
-            let mut top_layer = 5usize;
-            let mut top_key = 255u8;
-            let mut bot_color = backdrop;
-            let mut bot_layer = 5usize;
-            let mut bot_key = 255u8;
-
-            for &(key, n) in active_bgs {
-                if enable & (1 << n) != 0 {
-                    let c = bg[n][x];
-                    if c != TRANSPARENT {
-                        if top_layer == 5 {
-                            top_color = c;
-                            top_layer = n;
-                            top_key = key;
-                        } else {
-                            bot_color = c;
-                            bot_layer = n;
-                            bot_key = key;
-                            break;
-                        }
-                    }
-                }
+        let evy = self.bldy.min(16) as u32;
+        let mode = self.bldcnt >> 6 & 3;
+        // 明暗は、画素ごとに変わらない色を足すブレンドになる。暗くするときの 15 は切り上げのため
+        let fade_to = if mode == 2 { spread(0x7FFF) * evy } else { spread(0x3DEF) };
+        for span in spans {
+            let range = span.start as usize..span.end as usize;
+            let pixels = out[range.clone()].iter_mut().zip(&line[range]);
+            if span.ctl & 0x20 == 0 {
+                pixels.for_each(|(out, &[top, _])| *out = encode_color(top as u16));
+                continue;
             }
-
-            let op = obj_prio[x];
-            if enable & 0x10 != 0 && op < 4 {
-                let obj_key = op << 3; // 同一優先度では常に BG0 (= prio<<3 | 1) より小さい
-                let oc = obj_color[x];
-                if obj_key < top_key {
-                    bot_color = top_color;
-                    bot_layer = top_layer;
-                    top_color = oc;
-                    top_layer = 4;
-                } else if obj_key < bot_key {
-                    bot_color = oc;
-                    bot_layer = 4;
+            for (out, &[top, bottom]) in pixels {
+                let first = top & TAG_FIRST != 0;
+                let mut color = top as u16;
+                // 半透明 OBJ は、BLDCNT のモードによらず αブレンドになる
+                if (top & TAG_SEMI != 0 || first && mode == 1) && bottom & TAG_SECOND != 0 {
+                    color = pack(spread(color) * eva + spread(bottom as u16) * evb);
+                } else if first && mode >= 2 {
+                    color = pack(spread(color) * (16 - evy) + fade_to);
                 }
+                *out = encode_color(color);
             }
-
-            let mut color = top_color;
-            if blend_ok {
-                let bot_sel = bldcnt & (0x100 << bot_layer) != 0;
-                if top_layer == 4 && obj_semi[x] && bot_sel {
-                    // 半透明 OBJ は BLDCNT のモードに関係なく αブレンド
-                    color = alpha_blend(top_color, bot_color, eva, evb);
-                } else if bldcnt & (1 << top_layer) != 0 {
-                    match bld_mode {
-                        1 if bot_sel => color = alpha_blend(top_color, bot_color, eva, evb),
-                        2 => color = fade(top_color, bldy, true),
-                        3 => color = fade(top_color, bldy, false),
-                        _ => {}
-                    }
-                }
-            }
-            fb_row[x] = encode_color(color);
         }
     }
 
-    fn render_objs(
-        &self,
-        ly: usize,
-        color: &mut [u16; WIDTH],
-        prio: &mut [u8; WIDTH],
-        semi: &mut [bool; WIDTH],
-        obj_win: &mut [bool; WIDTH],
-    ) -> ObjLineMeta {
-        let mut meta = ObjLineMeta {
-            has_semi: false,
-            prio_mask: 0,
-            min_x: WIDTH,
-            max_x: 0,
-        };
+    fn render_objs(&self, ly: usize, line: &mut ObjLine) {
+        let ObjLine { color, prio, semi, window: obj_win, has_semi, prio_mask, min_x, max_x } = line;
         let oam = self.oam;
         let vram = self.vram;
         let pal_u16 = self.pal_u16;
@@ -1028,38 +936,119 @@ impl PpuRenderView<'_> {
             }
 
             if drew_any {
-                meta.prio_mask |= 1 << obj_prio;
-                if is_semi {
-                    meta.has_semi = true;
-                }
-                if sx_start < meta.min_x {
-                    meta.min_x = sx_start;
-                }
-                if sx_end > meta.max_x {
-                    meta.max_x = sx_end;
-                }
+                *prio_mask |= 1 << obj_prio;
+                *has_semi |= is_semi;
+                *min_x = sx_start.min(*min_x);
+                *max_x = sx_end.max(*max_x);
             }
         }
-        meta
     }
 }
 
-#[derive(Clone, Copy)]
-struct ObjLineMeta {
+/// 1 ラインに描いた OBJ
+struct ObjLine {
+    color: [u16; WIDTH],
+    /// 4 なら OBJ の画素がない
+    prio: [u8; WIDTH],
+    semi: [bool; WIDTH],
+    /// OBJ ウィンドウの内側
+    window: [bool; WIDTH],
     has_semi: bool,
+    /// 使われている優先度のビットマスク
     prio_mask: u8,
+    /// 画素がある範囲
     min_x: usize,
     max_x: usize,
 }
 
-fn render_text_bg_raw(
+/// ウィンドウの制御値 (bit0-3: BG、bit4: OBJ、bit5: 色特殊効果) が同じ区間
+#[derive(Clone, Copy, Default)]
+struct Span {
+    start: u8,
+    end: u8,
+    ctl: u8,
+}
+
+/// `bit` の立つ区間を、隣り合うものはつないで、`within` の中だけ順に渡す。
+#[inline(always)]
+fn for_each_range(spans: &[Span], bit: u8, within: Range<usize>, mut f: impl FnMut(Range<usize>)) {
+    let mut i = 0;
+    while i < spans.len() {
+        if spans[i].ctl & bit == 0 {
+            i += 1;
+            continue;
+        }
+        let start = (spans[i].start as usize).max(within.start);
+        while i < spans.len() && spans[i].ctl & bit != 0 {
+            i += 1;
+        }
+        let end = (spans[i - 1].end as usize).min(within.end);
+        if start < end {
+            f(start..end);
+        }
+    }
+}
+
+/// BLDCNT の第 1 対象
+const TAG_FIRST: u32 = 1 << 16;
+/// BLDCNT の第 2 対象
+const TAG_SECOND: u32 = 1 << 17;
+/// 半透明 OBJ
+const TAG_SEMI: u32 = 1 << 18;
+/// 何も塗っていない
+const TAG_NONE: u32 = 1 << 19;
+
+/// 奥から塗り重ねる先の画素
+trait Pixel: Copy {
+    /// 色を [`encode_color`] で変換してから渡すか
+    const ENCODED: bool;
+    fn put(&mut self, color: u16, tag: u32);
+}
+
+/// 手前の色だけを残す。色特殊効果がないとき用で、出力の行へ直接塗る
+impl Pixel for u16 {
+    const ENCODED: bool = true;
+    #[inline(always)]
+    fn put(&mut self, color: u16, _tag: u32) {
+        *self = color;
+    }
+}
+
+/// `[手前, 2 番目]`。色 (RGB555) に `TAG_*` を添える
+impl Pixel for [u32; 2] {
+    const ENCODED: bool = false;
+    #[inline(always)]
+    fn put(&mut self, color: u16, tag: u32) {
+        *self = [color as u32 | tag, self[0]];
+    }
+}
+
+/// RGB555 の 3 色を離して置き、1 回の乗算で係数 (0-16) を掛けられるようにする
+#[inline(always)]
+const fn spread(color: u16) -> u32 {
+    (color as u32 | (color as u32) << 16) & 0x03E0_7C1F
+}
+
+/// [`spread`] した色に係数を掛けて足した値を 16 で割り、31 で頭打ちにして RGB555 へ戻す
+#[inline(always)]
+const fn pack(sum: u32) -> u16 {
+    let v = sum >> 4 & 0x07E0_FC3F;
+    let over = v & 0x0400_8020;
+    let v = (v | (over - (over >> 5))) & 0x03E0_7C1F;
+    (v | v >> 16) as u16
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_text_bg<P: Pixel>(
     vram: &[u8],
     pal_u16: &[u16; 512],
     cnt: u16,
     hofs: u16,
     vofs: u16,
     ly: usize,
-    buf: &mut [u16; WIDTH],
+    tag: u32,
+    range: Range<usize>,
+    buf: &mut [P; WIDTH],
 ) {
     let char_base = ((cnt >> 2 & 3) as usize) * 0x4000;
     let screen_base = ((cnt >> 8 & 0x1F) as usize) * 0x800;
@@ -1077,11 +1066,11 @@ fn render_text_bg_raw(
     let hofs = hofs as usize;
 
     if !bpp8 {
-        let mut x = 0usize;
-        while x < WIDTH {
+        let mut x = range.start;
+        while x < range.end {
             let px = (x + hofs) & w_mask;
             let sub_x = px & 7;
-            let count = (8 - sub_x).min(WIDTH - x);
+            let count = (8 - sub_x).min(range.end - x);
             let map_base = if px < 256 { map_base0 } else { map_base1 };
             let entry_off = map_base + ((px & 255) >> 3) * 2;
             let entry = u16::from_le_bytes([vram[entry_off], vram[entry_off + 1]]);
@@ -1102,45 +1091,45 @@ fn render_text_bg_raw(
                         let dst = &mut buf[x..x + 8];
                         if !h_flip {
                             let p0 = (row_word & 0xF) as usize;
-                            if p0 != 0 { dst[0] = pal[p0]; }
+                            if p0 != 0 { dst[0].put(pal[p0], tag); }
                             let p1 = ((row_word >> 4) & 0xF) as usize;
-                            if p1 != 0 { dst[1] = pal[p1]; }
+                            if p1 != 0 { dst[1].put(pal[p1], tag); }
                             let p2 = ((row_word >> 8) & 0xF) as usize;
-                            if p2 != 0 { dst[2] = pal[p2]; }
+                            if p2 != 0 { dst[2].put(pal[p2], tag); }
                             let p3 = ((row_word >> 12) & 0xF) as usize;
-                            if p3 != 0 { dst[3] = pal[p3]; }
+                            if p3 != 0 { dst[3].put(pal[p3], tag); }
                             let p4 = ((row_word >> 16) & 0xF) as usize;
-                            if p4 != 0 { dst[4] = pal[p4]; }
+                            if p4 != 0 { dst[4].put(pal[p4], tag); }
                             let p5 = ((row_word >> 20) & 0xF) as usize;
-                            if p5 != 0 { dst[5] = pal[p5]; }
+                            if p5 != 0 { dst[5].put(pal[p5], tag); }
                             let p6 = ((row_word >> 24) & 0xF) as usize;
-                            if p6 != 0 { dst[6] = pal[p6]; }
+                            if p6 != 0 { dst[6].put(pal[p6], tag); }
                             let p7 = (row_word >> 28) as usize;
-                            if p7 != 0 { dst[7] = pal[p7]; }
+                            if p7 != 0 { dst[7].put(pal[p7], tag); }
                         } else {
                             let p0 = (row_word & 0xF) as usize;
-                            if p0 != 0 { dst[7] = pal[p0]; }
+                            if p0 != 0 { dst[7].put(pal[p0], tag); }
                             let p1 = ((row_word >> 4) & 0xF) as usize;
-                            if p1 != 0 { dst[6] = pal[p1]; }
+                            if p1 != 0 { dst[6].put(pal[p1], tag); }
                             let p2 = ((row_word >> 8) & 0xF) as usize;
-                            if p2 != 0 { dst[5] = pal[p2]; }
+                            if p2 != 0 { dst[5].put(pal[p2], tag); }
                             let p3 = ((row_word >> 12) & 0xF) as usize;
-                            if p3 != 0 { dst[4] = pal[p3]; }
+                            if p3 != 0 { dst[4].put(pal[p3], tag); }
                             let p4 = ((row_word >> 16) & 0xF) as usize;
-                            if p4 != 0 { dst[3] = pal[p4]; }
+                            if p4 != 0 { dst[3].put(pal[p4], tag); }
                             let p5 = ((row_word >> 20) & 0xF) as usize;
-                            if p5 != 0 { dst[2] = pal[p5]; }
+                            if p5 != 0 { dst[2].put(pal[p5], tag); }
                             let p6 = ((row_word >> 24) & 0xF) as usize;
-                            if p6 != 0 { dst[1] = pal[p6]; }
+                            if p6 != 0 { dst[1].put(pal[p6], tag); }
                             let p7 = (row_word >> 28) as usize;
-                            if p7 != 0 { dst[0] = pal[p7]; }
+                            if p7 != 0 { dst[0].put(pal[p7], tag); }
                         }
                     } else {
                         for i in 0..count {
                             let tx = if h_flip { 7 - (sub_x + i) } else { sub_x + i };
                             let nib = ((row_word >> (tx * 4)) & 0xF) as usize;
                             if nib != 0 {
-                                buf[x + i] = pal[nib];
+                                buf[x + i].put(pal[nib], tag);
                             }
                         }
                     }
@@ -1149,11 +1138,11 @@ fn render_text_bg_raw(
             x += count;
         }
     } else {
-        let mut x = 0usize;
-        while x < WIDTH {
+        let mut x = range.start;
+        while x < range.end {
             let px = (x + hofs) & w_mask;
             let sub_x = px & 7;
-            let count = (8 - sub_x).min(WIDTH - x);
+            let count = (8 - sub_x).min(range.end - x);
             let map_base = if px < 256 { map_base0 } else { map_base1 };
             let entry_off = map_base + ((px & 255) >> 3) * 2;
             let entry = u16::from_le_bytes([vram[entry_off], vram[entry_off + 1]]);
@@ -1173,14 +1162,14 @@ fn render_text_bg_raw(
                             for i in 0..8 {
                                 let idx = row[i] as usize;
                                 if idx != 0 {
-                                    dst[i] = pal_u16[idx];
+                                    dst[i].put(pal_u16[idx], tag);
                                 }
                             }
                         } else {
                             for i in 0..8 {
                                 let idx = row[7 - i] as usize;
                                 if idx != 0 {
-                                    dst[i] = pal_u16[idx];
+                                    dst[i].put(pal_u16[idx], tag);
                                 }
                             }
                         }
@@ -1189,7 +1178,7 @@ fn render_text_bg_raw(
                             let tx = if h_flip { 7 - (sub_x + i) } else { sub_x + i };
                             let idx = row[tx] as usize;
                             if idx != 0 {
-                                buf[x + i] = pal_u16[idx];
+                                buf[x + i].put(pal_u16[idx], tag);
                             }
                         }
                     }
@@ -1201,15 +1190,16 @@ fn render_text_bg_raw(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_affine_bg_raw(
+fn render_affine_bg<P: Pixel>(
     vram: &[u8],
     pal_u16: &[u16; 512],
     cnt: u16,
-    pa: i16,
-    pc: i16,
+    pa: i32,
+    pc: i32,
     mut fx: i32,
     mut fy: i32,
-    buf: &mut [u16; WIDTH],
+    tag: u32,
+    buf: &mut [P],
 ) {
     let char_base = ((cnt >> 2 & 3) as usize) * 0x4000;
     let screen_base = ((cnt >> 8 & 0x1F) as usize) * 0x800;
@@ -1217,8 +1207,6 @@ fn render_affine_bg_raw(
     let size = 1i32 << size_shift;
     let size_mask = size - 1;
     let map_stride_shift = size_shift - 3;
-    let pa = pa as i32;
-    let pc = pc as i32;
     // char_base <= 0xC000, tile <= 255 なので char_base + tile*64 + 63 <= 0xFFFF < 0x10000 が常に保証される
     let tile_map = &vram[screen_base..];
     let char_mem = &vram[char_base..];
@@ -1232,7 +1220,7 @@ fn render_affine_bg_raw(
             let tile = tile_map[((py >> 3) << map_stride_shift) + (px >> 3)] as usize;
             let idx = char_mem[(tile << 6) + ((py & 7) << 3) + (px & 7)] as usize;
             if idx != 0 {
-                *dst = pal_u16[idx];
+                dst.put(pal_u16[idx], tag);
             }
         }
     } else {
@@ -1250,7 +1238,7 @@ fn render_affine_bg_raw(
             let tile = tile_map[((py >> 3) << map_stride_shift) + (px >> 3)] as usize;
             let idx = char_mem[(tile << 6) + ((py & 7) << 3) + (px & 7)] as usize;
             if idx != 0 {
-                *dst = pal_u16[idx];
+                dst.put(pal_u16[idx], tag);
             }
         }
     }
@@ -1258,36 +1246,37 @@ fn render_affine_bg_raw(
 
 /// ビットマップ BG (モード 3-5) も BG2 として回転拡縮できる。画面外にはみ出した部分は透明になる。
 #[allow(clippy::too_many_arguments)]
-fn render_bitmap_raw<const ENCODE: bool>(
+fn render_bitmap<P: Pixel>(
     vram: &[u8],
     pal_u16: &[u16; 512],
     dispcnt: u16,
-    pa: i16,
-    pc: i16,
+    pa: i32,
+    pc: i32,
     mut fx: i32,
     mut fy: i32,
-    buf: &mut [u16; WIDTH],
+    tag: u32,
+    buf: &mut [P],
 ) {
     let mode = dispcnt & 7;
     let (w, h) = if mode == 5 { (160, 128) } else { (WIDTH, HEIGHT) };
     let bytes = if mode == 4 { 1 } else { 2 };
     // モード 4/5 は DISPCNT bit4 でページフリップ
     let page = if mode != 3 && dispcnt & 0x10 != 0 { 0xA000 } else { 0 };
-    let put = |dst: &mut u16, px: &[u8]| {
+    let put = |dst: &mut P, px: &[u8]| {
         if bytes == 2 {
             let c = u16::from_le_bytes([px[0], px[1]]) & 0x7FFF;
-            *dst = if ENCODE { encode_color(c) } else { c };
+            dst.put(if P::ENCODED { encode_color(c) } else { c }, tag);
         } else if px[0] != 0 {
-            *dst = pal_u16[px[0] as usize];
+            dst.put(pal_u16[px[0] as usize], tag);
         }
     };
 
-    if pa == 0x100 && pc == 0 && fx >> 8 == 0 {
-        // 等倍で横にずれていない行は、VRAM の並びのまま写せる
-        let y = (fy >> 8) as usize;
-        if y < h {
-            let row = &vram[page + y * w * bytes..][..w * bytes];
-            for (dst, px) in buf[..w].iter_mut().zip(row.chunks_exact(bytes)) {
+    if pa == 0x100 && pc == 0 && fx >= 0 {
+        // 等倍の行は、VRAM の並びのまま写せる
+        let (x, y) = ((fx >> 8) as usize, (fy >> 8) as usize);
+        if x < w && y < h {
+            let row = &vram[page + (y * w + x) * bytes..][..(w - x) * bytes];
+            for (dst, px) in buf.iter_mut().zip(row.chunks_exact(bytes)) {
                 put(dst, px);
             }
         }
@@ -1295,8 +1284,8 @@ fn render_bitmap_raw<const ENCODE: bool>(
     }
     for dst in buf.iter_mut() {
         let (x, y) = ((fx >> 8) as usize, (fy >> 8) as usize);
-        fx += pa as i32;
-        fy += pc as i32;
+        fx += pa;
+        fy += pc;
         if x < w && y < h {
             put(dst, &vram[page + (y * w + x) * bytes..][..bytes]);
         }
@@ -1328,36 +1317,6 @@ fn fill_window_h(buf: &mut [u8; WIDTH], h: u16, ctl: u8) {
         buf[..x2.min(WIDTH)].fill(ctl);
         buf[x1.min(WIDTH)..].fill(ctl);
     }
-}
-
-#[inline(always)]
-fn alpha_blend(top: u16, bot: u16, eva: u32, evb: u32) -> u16 {
-    let r = ((((top & 0x1F) as u32) * eva + ((bot & 0x1F) as u32) * evb) >> 4).min(31);
-    let g = (((((top >> 5) & 0x1F) as u32) * eva + (((bot >> 5) & 0x1F) as u32) * evb) >> 4).min(31);
-    let b = (((((top >> 10) & 0x1F) as u32) * eva + (((bot >> 10) & 0x1F) as u32) * evb) >> 4).min(31);
-    (r | (g << 5) | (b << 10)) as u16
-}
-
-/// evy による白フェード（to_white=true）/ 黒フェード
-#[inline(always)]
-fn fade(color: u16, evy: u32, to_white: bool) -> u16 {
-    let r = (color & 0x1F) as u32;
-    let g = ((color >> 5) & 0x1F) as u32;
-    let b = ((color >> 10) & 0x1F) as u32;
-    let (nr, ng, nb) = if to_white {
-        (
-            (r + (((31 - r) * evy) >> 4)).min(31),
-            (g + (((31 - g) * evy) >> 4)).min(31),
-            (b + (((31 - b) * evy) >> 4)).min(31),
-        )
-    } else {
-        (
-            r - ((r * evy) >> 4),
-            g - ((g * evy) >> 4),
-            b - ((b * evy) >> 4),
-        )
-    };
-    (nr | (ng << 5) | (nb << 10)) as u16
 }
 
 /// BG リファレンスレジスタ（28bit 符号付き固定小数点）の半語書き込みマージ
