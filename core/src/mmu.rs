@@ -570,8 +570,8 @@ impl<C: CartridgeBus> Mmu<C> {
     fn read_slow(&self, addr: u16) -> u8 {
         match addr {
             0xA000..=0xBFFF => self.cart.read(addr),
-            0xFE00..=0xFE9F if self.oam_dma.is_transferring() => 0xFF,
-            0x8000..=0x9FFF | 0xFE00..=0xFE9F => self.ppu.read(addr),
+            0xFE00..=0xFEFF if self.oam_dma.is_transferring() => 0xFF,
+            0x8000..=0x9FFF | 0xFE00..=0xFEFF => self.ppu.read(addr),
             0xFF00 => self.joypad.read(),
             0xFF01 | 0xFF02 => self.serial.read(addr, self.cgb_mode),
             0xFF04..=0xFF07 => self.timer.read(addr),
@@ -666,8 +666,8 @@ impl<C: CartridgeBus> Mmu<C> {
                 self.test.on_cart_write(addr, val);
             }
             0x8000..=0x9FFF => self.ppu.write(addr, val),
-            0xFE00..=0xFE9F if self.oam_dma.is_transferring() => {}
-            0xFE00..=0xFE9F => self.ppu.write(addr, val),
+            0xFE00..=0xFEFF if self.oam_dma.is_transferring() => {}
+            0xFE00..=0xFEFF => self.ppu.write(addr, val),
             0xFF00 => self.joypad.write(val),
             0xFF01 => self.serial.write_data(val),
             0xFF02 => {
@@ -1103,5 +1103,33 @@ mod tests {
         mmu.write(0xFF70, 2);
         mmu.advance_oam_dma(2);
         assert_eq!((oam(&mmu, 10), oam(&mmu, 11)), (0x87, 0x00));
+    }
+
+    /// OAM の後ろは、DMG では 0、CGB では RAM で、どちらも OAM と同じ間だけ塞がれる。
+    #[test]
+    fn area_after_oam_is_ram_on_cgb_and_zero_on_dmg() {
+        for (cgb, expected) in [(false, [0x00, 0x00]), (true, [0x12, 0x34])] {
+            let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
+            mmu.set_cgb_mode(cgb);
+            let read = |mmu: &Mmu<NullCartridge>| [mmu.read(0xFEA0), mmu.read(0xFEFF)];
+            mmu.write(0xFEA0, 0x12);
+            mmu.write(0xFEFF, 0x34);
+            assert_eq!(read(&mmu), expected);
+
+            mmu.write(0xFF46, 0xC0);
+            mmu.advance_oam_dma(2);
+            mmu.write(0xFEA0, 0x56);
+            assert_eq!(read(&mmu), [0xFF, 0xFF]);
+            mmu.advance_oam_dma(160);
+            assert_eq!(read(&mmu), expected);
+
+            mmu.write(0xFF40, 0x80);
+            (0..40).for_each(|_| _ = mmu.ppu.emulate_cycle());
+            assert_eq!(mmu.read(0xFF41) & 3, 3);
+            mmu.write(0xFEA0, 0x56);
+            assert_eq!(read(&mmu), [0xFF, 0xFF]);
+            mmu.write(0xFF40, 0x00);
+            assert_eq!(read(&mmu), expected);
+        }
     }
 }
