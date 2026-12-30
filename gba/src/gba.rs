@@ -94,6 +94,12 @@ impl Gba {
         self.bus.dma_service();
         self.bus.if_ |= self.bus.timers.step(cycles);
         let ev = step_ppu(&mut self.bus.ppu, cycles);
+        self.apply_ppu_events(ev)
+    }
+
+    /// PPU のイベントを割り込みと DMA へつなぐ。フレーム完成で true を返す。
+    #[inline(always)]
+    fn apply_ppu_events(&mut self, ev: PpuEvents) -> bool {
         self.bus.if_ |= ev.irq;
         if ev.vblank_dma {
             self.bus.dma_trigger(1);
@@ -165,15 +171,7 @@ impl Gba {
                 // 境界を踏む 1 ステップ（16 サイクル）
                 self.bus.if_ |= self.bus.timers.step(16);
                 let ev = step_ppu(&mut self.bus.ppu, 16);
-                self.bus.if_ |= ev.irq;
-                if ev.vblank_dma {
-                    self.bus.dma_trigger(1);
-                }
-                if ev.hblank_dma {
-                    self.bus.dma_trigger(2);
-                }
-                self.bus.dma_service();
-                if ev.frame_done {
+                if self.apply_ppu_events(ev) {
                     return;
                 }
                 continue;
@@ -189,15 +187,7 @@ impl Gba {
                 self.bus.dma_service();
                 self.bus.if_ |= self.bus.timers.step(cycles);
                 let ev = step_ppu(&mut self.bus.ppu, cycles);
-                self.bus.if_ |= ev.irq;
-                if ev.vblank_dma {
-                    self.bus.dma_trigger(1);
-                }
-                if ev.hblank_dma {
-                    self.bus.dma_trigger(2);
-                }
-                self.bus.dma_service();
-                if ev.frame_done {
+                if self.apply_ppu_events(ev) {
                     return;
                 }
                 continue;
@@ -218,15 +208,7 @@ impl Gba {
             self.bus.dma_service();
             self.bus.flush_timers();
             let ev = step_ppu(&mut self.bus.ppu, elapsed);
-            self.bus.if_ |= ev.irq;
-            if ev.vblank_dma {
-                self.bus.dma_trigger(1);
-            }
-            if ev.hblank_dma {
-                self.bus.dma_trigger(2);
-            }
-            self.bus.dma_service();
-            if ev.frame_done {
+            if self.apply_ppu_events(ev) {
                 return;
             }
         }
