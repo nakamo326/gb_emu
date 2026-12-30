@@ -10,15 +10,17 @@ with no FPGA, and drives an SPI LCD and I2S audio. The repository also contains 
 | Part | State |
 |---|---|
 | GB / GBC core (`core/`) | Works. `no_std`, no heap allocation |
-| Teensy 4.1 with the ROM embedded in flash | DMG and CGB games were confirmed running on real hardware in July 2026; the core has changed since. Saves are lost at power-off |
+| Teensy 4.1 with the ROM embedded in flash | DMG and CGB games were confirmed running on real hardware in July 2026; the core has changed since. Saves are lost and the MBC3 clock restarts at power-off |
 | Teensy 4.1 reading a physical cartridge | Implemented. The current version has **not been fully verified on real hardware**; see the [open checks](docs/hardware_verification.md) (Japanese) |
 | Handheld PCB and shell (`pcb/`, `shell/`) | Designed. The pre-order checklist is not finished |
 | GBA core (`gba/`) | **Experimental**. No sound, simplified timing |
 
 ## Accuracy
 
-The CPU and its memory accesses are timed to the M-cycle. The PPU draws a whole line at a time with a fixed mode 3
-length, so effects that change registers in the middle of a line are not reproduced.
+The CPU and its memory accesses are timed to the M-cycle. The length of mode 3
+follows the scroll position, the window, and the sprites, rounded to the M-cycle. The PPU draws a whole line at a time;
+if the scroll, a palette, or another drawing register changes in the middle of a line, it draws the part before the
+change first, so such effects are accurate to about 4 pixels.
 
 The core has two ways to run: `step()` advances one M-cycle at a time, and `run_frame()` executes whole instructions
 between hardware events so that it is fast enough for the Teensy. Tests run thousands of random programs on both and

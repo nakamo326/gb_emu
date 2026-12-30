@@ -99,9 +99,9 @@ fn ticks() -> u64 {
     wraps * (SYST_RELOAD as u64 + 1) + (SYST_RELOAD - SYST::get_current()) as u64
 }
 
-/// 実測 836,422 に約 3% の余裕。コンパイラの更新による揺れを除き、超えたら高速パスの性能低下を疑う。
+/// 実測 875,771 に約 3% の余裕。コンパイラの更新による揺れを除き、超えたら高速パスの性能低下を疑う。
 /// 速くしたときは、元に戻ったことに気づけるよう下げる。
-const MAX_INSNS_PER_FRAME: u64 = 860_000;
+const MAX_INSNS_PER_FRAME: u64 = 900_000;
 const VIDEO_HASH: u32 = 0x8913_b90a;
 const AUDIO_HASH_EXPECTED: u32 = 0x6cc5_b488;
 

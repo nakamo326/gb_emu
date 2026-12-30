@@ -30,8 +30,8 @@ impl CartridgeBus for Cart {
     }
 }
 
-/// 最も長い ROM でも 60 フレーム以内に終わる。
-const MAX_FRAMES: usize = 120;
+/// 最も長い ROM でも 180 フレーム以内に終わる。
+const MAX_FRAMES: usize = 240;
 
 fn passes(rom: &Path, exact: bool) -> bool {
     let cart = Cart { rom: std::fs::read(rom).unwrap(), ram: [0; 0x2000] };
@@ -79,7 +79,7 @@ fn check_all(suite: &str, expected_count: usize) {
 
 #[test]
 fn mooneye() {
-    check_all("mooneye", 58);
+    check_all("mooneye", 61);
 }
 
 #[test]

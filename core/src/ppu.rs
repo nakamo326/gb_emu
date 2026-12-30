@@ -67,6 +67,15 @@ const EXPAND_2BPP: [u16; 256] = {
     lut
 };
 
+/// 1 行の M-cycle 数と、そのうちモード 2 の分
+const LINE_CYCLES: u8 = 114;
+const OAM_SCAN_CYCLES: u8 = 20;
+
+/// モード 3 の開始から左端の画素が出るまでのドット数（SCX の端数を除く）。
+/// CPU の書き込みは M-cycle 単位でしか位置が決まらないため、[`Ppu::draw_before_write`] の補正値と合わせて、
+/// mealybug-tearoom-tests の実機画像との不一致が最も少なくなる値を選んでいる。
+const FIRST_PIXEL_DOTS: i32 = 11;
+
 /// DMG グリーン 4 色パレット
 const DMG_PALETTE: [u16; 4] = [
     encode_color(rgb555(0xE0, 0xF8, 0xD0)),
@@ -233,6 +242,36 @@ fn draw_tiles<const CGB: bool, const MASK: bool, const PALETTES: usize>(
     }
 }
 
+/// Window の開始時に、タイルを読み直す間だけ画素の出力が止まるドット数。
+const WINDOW_START_DOTS: u32 = 6;
+
+/// スプライトのタイルを読む間に、画素の出力が止まるドット数の計算。
+struct SpriteDelays {
+    fine_x: u8,
+    /// BG の各タイルについて、読み終わりを待ったドット数。同じタイルでは 1 度しか待たない
+    waited: [u8; 22],
+}
+
+impl SpriteDelays {
+    fn new(fine_x: u8) -> Self {
+        Self { fine_x, waited: [0; 22] }
+    }
+
+    /// OAM の X 座標が `x` のスプライトで増える分。
+    #[inline(always)]
+    fn add(&mut self, x: u8) -> u32 {
+        if x >= 168 {
+            return 0;
+        }
+        let pos = x + self.fine_x;
+        let wait = 5u8.saturating_sub(pos & 7);
+        let waited = &mut self.waited[(pos >> 3) as usize];
+        let extra = wait.saturating_sub(*waited);
+        *waited += extra;
+        6 + extra as u32
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SpriteData {
     x: u8,
@@ -267,6 +306,24 @@ pub struct Ppu {
     window_line_counter: u8,
     /// このフレームで LY=WY になったか。以後 WY を変えても、次の VBlank まで Window は出続ける
     window_triggered: bool,
+    /// この行で描き終えた画素数。行の途中でレジスタが変わったときだけ、描画の終わりを待たずに進む
+    drawn: u8,
+    /// この行でモード 3 が最短より延びる M-cycle 数
+    drawing_extra: u8,
+    /// `sprite_dots` を計算したときの SCX の端数。OAM が変わったら無効値 `u8::MAX` にする
+    sprite_dots_fine_x: u8,
+    /// `sprite_dots` を計算したときのスプライトの集合（`oam_lines` の要素）
+    sprite_dots_set: [u32; 2],
+    /// スプライトでモード 3 が延びるドット数。同じスプライトが続く行で使い回す
+    sprite_dots: u32,
+    /// HBlank に入ってから割り込みが起きるまでの 1 M-cycle の間か
+    hblank_irq_delay: bool,
+    /// 途中まで描いた行の、左端で捨てる画素数。実機は行の最初にしか SCX の下位 3bit を見ない
+    line_fine_x: u8,
+    /// 途中まで描いた行で、すでに始まっている Window の WX
+    line_wx: Option<u8>,
+    /// この行で Window を描いたか
+    line_has_window: bool,
     cycle: u8,
     /// VBlank 割り込み要求フラグ
     pub vblank_irq: bool,
@@ -345,6 +402,15 @@ impl Ppu {
             sprite_buffer: heapless::Vec::new(),
             window_line_counter: 0,
             window_triggered: false,
+            drawn: 0,
+            drawing_extra: 0,
+            sprite_dots_fine_x: u8::MAX,
+            sprite_dots_set: [0; 2],
+            sprite_dots: 0,
+            hblank_irq_delay: false,
+            line_fine_x: 0,
+            line_wx: None,
+            line_has_window: false,
             vblank_irq: false,
             stat_irq: false,
             stat_line: false,
@@ -380,6 +446,8 @@ impl Ppu {
         unsafe {
             core::ptr::write_bytes(dst, 0, 1);
             core::ptr::addr_of_mut!((*dst).mode).write(Mode::HBlank);
+            core::ptr::addr_of_mut!((*dst).sprite_dots_fine_x).write(u8::MAX);
+            core::ptr::addr_of_mut!((*dst).line_wx).write(None);
             core::ptr::addr_of_mut!((*dst).cycle).write(114);
             core::ptr::addr_of_mut!((*dst).sprite_buffer).write(heapless::Vec::new());
             core::ptr::addr_of_mut!((*dst).dmg_bgp_cache).write(dmg0);
@@ -477,12 +545,16 @@ impl Ppu {
     }
 
     pub fn write(&mut self, addr: u16, val: u8) {
+        if self.write_splits_line(addr, val) {
+            self.draw_before_write(addr, val);
+        }
         match addr {
             0x8000..=0x9FFF => self.write_vram(addr, val),
             0xFE00..=0xFE9F => {
                 if !matches!(self.visible_mode(), Mode::Drawing | Mode::OAMScan) {
                     let off = addr as usize & 0xFF;
                     self.oam[off] = val;
+                    self.sprite_dots_fine_x = u8::MAX;
                     if (off & 3) == 0 {
                         self.oam_y_dirty = true;
                     }
@@ -632,36 +704,203 @@ impl Ppu {
         }
     }
 
-    /// 現在の走査線を描画する。
-    fn render_line(&mut self) {
+    /// 描画中に `addr` へ `val` を書くと、画面の残りの部分が変わるか。
+    /// 真になる書き込みは、実行位置を正確に合わせてから [`Self::write`] へ渡すこと。
+    #[inline(always)]
+    pub fn write_splits_line(&self, addr: u16, val: u8) -> bool {
+        self.mode == Mode::Drawing && self.draw_register(addr).is_some_and(|old| old != val)
+    }
+
+    /// 行の途中で変えると、そこから右の画素だけに効くレジスタの値。
+    /// CGB のパレット RAM は、実機ではモード 3 中に書けないため含めない。
+    fn draw_register(&self, addr: u16) -> Option<u8> {
+        Some(match addr {
+            0xFF40 => self.lcdc,
+            0xFF42 => self.scy,
+            0xFF43 => self.scx,
+            0xFF47 => self.bgp,
+            0xFF48 => self.obp0,
+            0xFF49 => self.obp1,
+            0xFF4B => self.wx,
+            _ => return None,
+        })
+    }
+
+    /// この行の左端で捨てる画素数。
+    fn fine_x(&self) -> u8 {
+        if self.drawn > 0 { self.line_fine_x } else { self.scx & 7 }
+    }
+
+    /// 出力中の画素の位置。画面の左端に達する前は負になる。
+    fn output_x(&self) -> i32 {
+        let elapsed = (self.drawing_cycles() - self.cycle) as i32 * 4;
+        let mut x = elapsed - FIRST_PIXEL_DOTS - self.fine_x() as i32;
+        // 左から順に、スプライトのタイルを読む間だけ出力が止まる
+        let mut sprites = self.sprite_buffer.clone();
+        sprites.sort_unstable_by_key(|s| s.x);
+        let mut delays = SpriteDelays::new(self.fine_x());
+        for s in &sprites {
+            let left = s.x as i32 - 8;
+            if x <= left {
+                break;
+            }
+            x = left.max(x - delays.add(s.x) as i32);
+        }
+        let window_started = self.line_wx.is_some()
+            || self.drawn == 0
+                && self.lcdc & WINDOW_ENABLE != 0
+                && self.window_triggered
+                && x > self.wx as i32 - 7;
+        if window_started { x - WINDOW_START_DOTS as i32 } else { x }
+    }
+
+    /// `addr` が `val` に変わる前に、もう変わらない左側を今の設定で描いておく。
+    #[cold]
+    #[inline(never)]
+    fn draw_before_write(&mut self, addr: u16, val: u8) {
+        let x = self.output_x();
+        // 次のタイルの番号やデータを読み終えているかで、変化が現れるタイルが決まる
+        let from_next_tile = |offset: i32| {
+            let fine_x = self.fine_x() as i32;
+            ((x + fine_x + offset) & !7) + 8 - fine_x
+        };
+        let lcdc = self.lcdc ^ val;
+        let x = match addr {
+            0xFF40 if lcdc & (BG_TILE_MAP | WINDOW_TILE_MAP) != 0 => from_next_tile(7),
+            0xFF40 if lcdc & TILE_DATA_ADDRESSING_MODE != 0 => from_next_tile(4),
+            0xFF40 if lcdc & WINDOW_ENABLE != 0 => x,
+            0xFF40 => x + 1,
+            0xFF42 => from_next_tile(4),
+            0xFF43 => from_next_tile(7),
+            0xFF4B => x + 4,
+            _ => x,
+        };
+        self.draw_until(x.clamp(0, LCD_WIDTH as i32) as u8);
+    }
+
+    /// 今の設定で、行の途中の `end` 画素目までを描く。
+    fn draw_until(&mut self, end: u8) {
+        let start = self.drawn;
+        if end <= start {
+            return;
+        }
+        if start == 0 {
+            self.line_fine_x = self.scx & 7;
+        }
+        self.check_window_trigger();
+        // 始まっていない Window の WX を通り過ぎていれば、この行ではもう始まらない
+        let wx = match self.line_wx {
+            Some(wx) => wx,
+            None if start > 0 && self.wx < start + 7 => u8::MAX,
+            None => self.wx,
+        };
+        // 1 行分を描いてから、描き終えていた部分を戻す
+        let line_start = LINE_PAD + LCD_WIDTH * self.ly as usize;
+        let done: [u16; LCD_WIDTH] = self.buffer[line_start..][..LCD_WIDTH].try_into().unwrap();
+        let window = self.render_line(self.line_fine_x as usize, wx as usize);
+        self.buffer[line_start..][..start as usize].copy_from_slice(&done[..start as usize]);
+
+        let window_started = window && wx < end.saturating_add(7);
+        self.line_wx = window_started.then_some(wx);
+        self.line_has_window |= window_started;
+        self.drawn = end;
+    }
+
+    /// この行のモード 3 の M-cycle 数。
+    /// CPU から見える長さは DMG と CGB で 1 M-cycle 違う（mooneye と gambatte の期待値による）。
+    #[inline(always)]
+    fn drawing_cycles(&self) -> u8 {
+        (if self.cgb_mode { 43 } else { 42 }) + self.drawing_extra
+    }
+
+    #[inline(always)]
+    fn hblank_cycles(&self) -> u8 {
+        LINE_CYCLES - OAM_SCAN_CYCLES - self.drawing_cycles()
+    }
+
+    /// DMG では、STAT がモード 0 を示した 1 M-cycle 後に HBlank 割り込みが起きる。
+    #[inline(always)]
+    fn delays_hblank_irq(&self) -> bool {
+        !self.cgb_mode && self.stat & HBLANK_INT != 0
+    }
+
+    /// SCX の端数・Window・スプライトで、モード 3 が最短より延びる M-cycle 数。
+    fn count_drawing_extra(&mut self) -> u8 {
+        let fine_x = self.scx & 7;
+        let mut dots = fine_x as u32;
+        if self.lcdc & WINDOW_ENABLE != 0 && self.window_triggered && self.wx < 167 {
+            dots += WINDOW_START_DOTS;
+        }
+        if !self.sprite_buffer.is_empty() {
+            let set = self.oam_lines[self.ly as usize];
+            if self.sprite_dots_fine_x != fine_x || self.sprite_dots_set != set {
+                let mut delays = SpriteDelays::new(fine_x);
+                self.sprite_dots = self.sprite_buffer.iter().map(|s| delays.add(s.x)).sum();
+                self.sprite_dots_fine_x = fine_x;
+                self.sprite_dots_set = set;
+            }
+            dots += self.sprite_dots;
+        }
+        (dots / 4) as u8
+    }
+
+    /// 現在の走査線を描き終える。
+    fn finish_line(&mut self) {
+        let window = if self.drawn == 0 {
+            self.check_window_trigger();
+            self.render_line(self.fine_x() as usize, self.wx as usize)
+        } else {
+            self.draw_until(LCD_WIDTH as u8);
+            self.reset_line()
+        };
+        if window {
+            self.window_line_counter += 1;
+        }
+    }
+
+    /// 途中まで描いた行の状態を捨て、その行で Window を描いていたかを返す。
+    fn reset_line(&mut self) -> bool {
+        self.drawn = 0;
+        self.line_wx = None;
+        core::mem::take(&mut self.line_has_window)
+    }
+
+    /// 現在の走査線を、左端で `fine_x` 画素を捨て、Window を `wx` から始めるものとして描画する。
+    /// Window を描いたら true を返す。
+    fn render_line(&mut self, fine_x: usize, wx: usize) -> bool {
         let sprites = self.lcdc & SPRITE_ENABLE != 0 && !self.sprite_buffer.is_empty();
         let mut mask = BgMask::default();
         // DMG のみ: LCDC bit0=0 で BG / Window とも無効になり、全面が色番号 0 になる。
         // CGB では bit0=0 は "BG master priority 無効" であり BG は普通に描画する（render_sprites 側で参照）。
-        match (self.cgb_mode, sprites) {
-            (true, true) => self.render_background::<true, true>(&mut mask),
-            (true, false) => self.render_background::<true, false>(&mut mask),
+        let window = match (self.cgb_mode, sprites) {
+            (true, true) => self.render_background::<true, true>(&mut mask, fine_x, wx),
+            (true, false) => self.render_background::<true, false>(&mut mask, fine_x, wx),
             (false, _) if self.lcdc & BG_WINDOW_ENABLE == 0 => {
                 let start = LINE_PAD + LCD_WIDTH * self.ly as usize;
                 self.buffer[start..start + LCD_WIDTH].fill(self.dmg_bgp_cache[0]);
+                false
             }
-            (false, true) => self.render_background::<false, true>(&mut mask),
-            (false, false) => self.render_background::<false, false>(&mut mask),
-        }
+            (false, true) => self.render_background::<false, true>(&mut mask, fine_x, wx),
+            (false, false) => self.render_background::<false, false>(&mut mask, fine_x, wx),
+        };
         match (sprites, self.cgb_mode) {
             (false, _) => {}
-            (true, true) => self.render_sprites::<true>(&mask),
-            (true, false) => self.render_sprites::<false>(&mask),
+            (true, true) => self.render_sprites::<true>(&mask, fine_x),
+            (true, false) => self.render_sprites::<false>(&mask, fine_x),
         }
+        window
     }
 
-    fn render_background<const CGB: bool, const MASK: bool>(&mut self, mask: &mut BgMask) {
-        let wx = self.wx as usize;
+    fn render_background<const CGB: bool, const MASK: bool>(
+        &mut self,
+        mask: &mut BgMask,
+        fine_x: usize,
+        wx: usize,
+    ) -> bool {
         let win_active =
             self.lcdc & WINDOW_ENABLE != 0 && self.window_triggered && wx < LCD_WIDTH + 7;
         // Window の下に隠れる BG は描かない
         let bg_width = if win_active { wx.saturating_sub(7) } else { LCD_WIDTH };
-        let fine_x = (self.scx & 7) as usize;
         let map_base = |bit: u8| if self.lcdc & bit != 0 { 0x1C00 } else { 0x1800 };
 
         let y = self.ly.wrapping_add(self.scy) as usize;
@@ -710,17 +949,16 @@ impl Ppu {
             if MASK {
                 mask.overlay(&win_mask, fine_x + left_edge, tiles);
             }
-            self.window_line_counter += 1;
         }
 
         line[..LINE_PAD].copy_from_slice(&left);
         line[LINE_SPAN - LINE_PAD..].copy_from_slice(&right);
+        win_active
     }
 
-    fn render_sprites<const CGB: bool>(&mut self, bg: &BgMask) {
+    fn render_sprites<const CGB: bool>(&mut self, bg: &BgMask, fine_x: usize) {
         let sprite_height: u8 = if self.lcdc & SPRITE_SIZE != 0 { 16 } else { 8 };
         let bg_master_prio = self.lcdc & BG_WINDOW_ENABLE != 0;
-        let fine_x = (self.scx & 7) as usize;
         let line: &mut [u16; LINE_SPAN] =
             (&mut self.buffer[LCD_WIDTH * self.ly as usize..][..LINE_SPAN]).try_into().unwrap();
         // より優先度の高いスプライトが占有した画素（OAM の X 座標系 = 画面 x + 8）。
@@ -792,11 +1030,18 @@ impl Ppu {
 
     fn write_lcdc(&mut self, val: u8) {
         let toggled = (self.lcdc ^ val) & PPU_ENABLE != 0;
+        let sprites_enabled = !self.lcdc & val & SPRITE_ENABLE != 0;
         self.lcdc = val;
         if !toggled {
+            if sprites_enabled && self.mode == Mode::Drawing {
+                // 走査のときに無効だったため、まだ集めていない
+                self.collect_sprites();
+            }
             return;
         }
         self.ly = 0;
+        self.reset_line();
+        self.hblank_irq_delay = false;
         self.window_line_counter = 0;
         self.window_triggered = false;
         self.off_lines = 0;
@@ -811,7 +1056,7 @@ impl Ppu {
         } else {
             self.starting = true;
             self.mode = Mode::OAMScan;
-            self.cycle = 20;
+            self.cycle = OAM_SCAN_CYCLES;
             self.update_stat_line(0);
         }
     }
@@ -842,6 +1087,7 @@ impl Ppu {
             return false;
         }
         let mode_int = match self.mode {
+            Mode::HBlank if self.hblank_irq_delay => 0,
             Mode::HBlank => HBLANK_INT,
             Mode::VBlank => VBLANK_INT,
             Mode::OAMScan | Mode::Drawing => 0,
@@ -859,9 +1105,14 @@ impl Ppu {
         self.stat_line = level;
     }
 
+    /// STAT へ `val` を書くと、割り込みが起きるか、次のイベントの時刻が変わるか。
+    pub fn stat_write_affects_events(&self, val: u8) -> bool {
+        !self.cgb_mode && (self.stat ^ val) & HBLANK_INT != 0 || self.stat_write_raises_irq(val)
+    }
+
     /// STAT へ `val` を書くと割り込み線が立ち上がるか。
     /// DMG には、書き込みの瞬間だけ全要因が有効になるハードウェアの不具合がある。
-    pub fn stat_write_raises_irq(&self, val: u8) -> bool {
+    fn stat_write_raises_irq(&self, val: u8) -> bool {
         let enables = if self.cgb_mode { val } else { 0xFF };
         !self.stat_line && self.stat_level(enables, self.lyc)
     }
@@ -878,10 +1129,13 @@ impl Ppu {
     }
 
     /// 次のモード遷移を命令の途中でまたいではいけないか。
-    /// フレーム完成の直前と、1 M-cycle で終わる LY=153 の前後が該当する。
+    /// フレーム完成の直前と、1 M-cycle で終わる LY=153 の前後、HBlank 割り込みを遅らせる 1 M-cycle の前後が該当する。
     #[inline(always)]
     pub fn next_event_is_exact(&self) -> bool {
-        self.mode == Mode::VBlank && (self.ly == 0 || self.ly >= 152) || self.off_lines == 153
+        self.mode == Mode::VBlank && (self.ly == 0 || self.ly >= 152)
+            || self.off_lines == 153
+            || self.hblank_irq_delay
+            || self.mode == Mode::Drawing && self.delays_hblank_irq()
     }
 
     /// `n` 通常 M-cycle 進める（最大 1 回のモード遷移まで超過可: 次モードの cycle >= 20 のため安全。
@@ -927,13 +1181,17 @@ impl Ppu {
         let mut pulse = 0;
 
         match self.mode {
+            Mode::HBlank if self.hblank_irq_delay => {
+                self.hblank_irq_delay = false;
+                self.cycle = self.hblank_cycles() - 1;
+            }
             Mode::HBlank => {
                 self.ly += 1;
                 // VBlank の先頭でもモード 2 の要因が一瞬だけ立つ
                 pulse = OAM_SCAN_INT;
                 if self.ly < 144 {
                     self.mode = Mode::OAMScan;
-                    self.cycle = 20;
+                    self.cycle = OAM_SCAN_CYCLES;
                 } else {
                     self.mode = Mode::VBlank;
                     self.cycle = 114;
@@ -946,7 +1204,7 @@ impl Ppu {
             Mode::VBlank => match self.ly {
                 0 => {
                     self.mode = Mode::OAMScan;
-                    self.cycle = 20;
+                    self.cycle = OAM_SCAN_CYCLES;
                     pulse = OAM_SCAN_INT;
                     is_vsync = true;
                 }
@@ -964,13 +1222,14 @@ impl Ppu {
                 self.collect_sprites();
                 self.starting = false;
                 self.mode = Mode::Drawing;
-                self.cycle = 43;
+                self.drawing_extra = self.count_drawing_extra();
+                self.cycle = self.drawing_cycles();
             }
             Mode::Drawing => {
-                self.check_window_trigger();
-                self.render_line();
+                self.finish_line();
                 self.mode = Mode::HBlank;
-                self.cycle = 51;
+                self.hblank_irq_delay = self.delays_hblank_irq();
+                self.cycle = if self.hblank_irq_delay { 1 } else { self.hblank_cycles() };
                 self.hblank_trigger = true;
             }
         }
@@ -1006,6 +1265,7 @@ impl Ppu {
     #[inline(always)]
     pub fn oam_dma_copy_from(&mut self, src: &[u8]) {
         self.oam.copy_from_slice(&src[..0xA0]);
+        self.sprite_dots_fine_x = u8::MAX;
         self.oam_y_dirty = true;
     }
 
@@ -1251,7 +1511,7 @@ mod tests {
         let at = ppu.ly as usize * LCD_WIDTH;
         let mut expected = ppu.pixel_buffer().to_vec();
         reference_line(ppu, &mut expected[at..at + LCD_WIDTH]);
-        ppu.render_line();
+        ppu.finish_line();
         assert!(ppu.pixel_buffer() == &expected[..], "{ctx}");
     }
 
@@ -1574,6 +1834,99 @@ mod tests {
             count += core::mem::take(&mut ppu.stat_irq) as u32;
         }
         count
+    }
+
+    /// 模様のない BG と Window を並べ、行の途中で `writes` (モード 3 の開始からの M-cycle, 番地, 値) を行う。
+    /// 戻り値は、画素の色が変わる x。
+    fn color_edges(lcdc: u8, writes: &[(u32, u16, u8)]) -> Vec<usize> {
+        let mut ppu = Ppu::new();
+        // BG マップ 0 はタイル 0 (色 0)、マップ 1 はタイル 1 (色 3)
+        for i in 0..16 {
+            ppu.write(0x8010 + i, 0xFF);
+        }
+        for i in 0..0x400 {
+            ppu.write(0x9C00 + i, 1);
+        }
+        ppu.write(0xFF47, 0xE4);
+        ppu.write(0xFF4B, 87);
+        ppu.write(0xFF40, 0x91 | lcdc);
+        advance_one_by_one(&mut ppu, 114 + 20);
+        let mut now = 0;
+        for &(at, addr, val) in writes {
+            advance_one_by_one(&mut ppu, at - now);
+            now = at;
+            assert!(ppu.write_splits_line(addr, val));
+            ppu.write(addr, val);
+        }
+        advance_one_by_one(&mut ppu, 114 - now);
+        let line = &ppu.pixel_buffer()[LCD_WIDTH..2 * LCD_WIDTH];
+        (1..LCD_WIDTH).filter(|&x| line[x] != line[x - 1]).collect()
+    }
+
+    fn advance_one_by_one(ppu: &mut Ppu, m_cycles: u32) {
+        (0..m_cycles).for_each(|_| _ = ppu.emulate_cycle());
+    }
+
+    #[test]
+    fn register_changes_split_the_line() {
+        // パレットは出力中の画素から変わる
+        assert_eq!(color_edges(0, &[(20, 0xFF47, 0xFF)]), [69]);
+        assert_eq!(color_edges(0, &[(10, 0xFF47, 0xFF), (20, 0xFF47, 0xE4)]), [29, 69]);
+        // 左端の画素が出る前なら行全体、右端より後なら次の行から変わる
+        assert_eq!(color_edges(0, &[(2, 0xFF47, 0xFF)]), []);
+        assert_eq!(color_edges(0, &[(41, 0xFF47, 0xFF)]), [153]);
+        // タイルマップは、読み終えたタイルの次から変わる
+        assert_eq!(color_edges(0, &[(20, 0xFF40, 0x99)]), [80]);
+    }
+
+    /// 2 行目でモード 3 が続く M-cycle 数。`sprites` は OAM の X 座標。
+    fn mode3_length(cgb: bool, lcdc: u8, scx: u8, wx: u8, sprites: &[u8]) -> usize {
+        let mut ppu = Ppu::new();
+        ppu.cgb_mode = cgb;
+        for (i, &x) in sprites.iter().enumerate() {
+            for (offset, val) in [16, x, 0, 0].into_iter().enumerate() {
+                ppu.write(0xFE00 + (i * 4 + offset) as u16, val);
+            }
+        }
+        ppu.write(0xFF43, scx);
+        ppu.write(0xFF4B, wx);
+        ppu.write(0xFF40, 0x80 | lcdc);
+        advance_one_by_one(&mut ppu, 114);
+        (0..114)
+            .filter(|_| {
+                let drawing = ppu.read(0xFF41) & 3 == 3;
+                ppu.emulate_cycle();
+                drawing
+            })
+            .count()
+    }
+
+    #[test]
+    fn mode3_length_depends_on_scx_window_and_sprites() {
+        for (cgb, base) in [(false, 42), (true, 43)] {
+            let length = |lcdc, scx, wx, sprites| mode3_length(cgb, lcdc, scx, wx, sprites) - base;
+            assert_eq!(length(0x01, 0, 0, &[]), 0);
+            assert_eq!(length(0x01, 3, 0, &[]), 0);
+            assert_eq!(length(0x01, 7, 0, &[]), 1);
+            assert_eq!(length(0x21, 0, 87, &[]), 1);
+            assert_eq!(length(0x21, 0, 167, &[]), 0, "画面外の Window");
+            // 期待値は mooneye の intr_2_mode0_timing_sprites による
+            assert_eq!(length(0x03, 0, 0, &[0]), 2);
+            assert_eq!(length(0x03, 0, 0, &[167]), 1);
+            assert_eq!(length(0x03, 0, 0, &[168]), 0);
+            assert_eq!(length(0x03, 0, 0, &[0; 10]), 16);
+            assert_eq!(length(0x03, 0, 0, &[7, 0]), 4, "並び順によらない");
+            assert_eq!(length(0x01, 0, 0, &[0; 10]), 0, "スプライトが無効");
+        }
+    }
+
+    #[test]
+    fn window_changes_in_the_middle_of_a_line() {
+        let window = WINDOW_ENABLE | WINDOW_TILE_MAP;
+        assert_eq!(color_edges(window, &[(10, 0xFF4B, 107)]), [100], "始まる前なら動く");
+        assert_eq!(color_edges(window, &[(35, 0xFF4B, 47)]), [80], "始まった後は動かない");
+        assert_eq!(color_edges(window, &[(15, 0xFF4B, 17)]), [], "通り過ぎた位置からは始まらない");
+        assert_eq!(color_edges(window, &[(35, 0xFF40, 0xD1)]), [80, 123], "無効にすると BG に戻る");
     }
 
     #[test]

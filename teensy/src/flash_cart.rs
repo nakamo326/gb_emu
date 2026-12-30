@@ -9,8 +9,8 @@ use gb_core::cartridge::{Cartridge, ram_size};
 
 pub type FlashCart = Cartridge<&'static [u8], &'static mut [u8]>;
 
-// 外部 RAM 最大サイズ。ポケモンクリスタル (64KB) を含め、使用する ROM のうち最大のものに合わせる。
-const MAX_RAM: usize = 0x10000;
+// ヘッダで指定できる外部 RAM の最大サイズ (128KB)。
+const MAX_RAM: usize = 0x20000;
 
 // DMA の転送対象でないため、OCRAM (uninit セクション) に置いて DTCM のスタック予算を節約する。
 #[unsafe(link_section = ".uninit.CART_RAM")]

@@ -21,6 +21,7 @@ pub mod mmu;
 pub mod oam_dma;
 pub mod platform;
 pub mod ppu;
+mod rtc;
 pub mod serial;
 pub mod timer;
 pub mod wram;

@@ -71,6 +71,9 @@ pub trait CartridgeBus {
     /// 実カートのアイドル時消費電力削減と DWT カウンタのラップ防止を保証する。
     #[inline(always)]
     fn cancel_prefetch(&self) {}
+    /// 通常速度の `m_cycles` M-cycle が過ぎたことを、時計を持つカートに伝える。
+    #[inline(always)]
+    fn advance_clock(&mut self, _m_cycles: u32) {}
     fn write(&mut self, addr: u16, val: u8);
 }
 

@@ -23,11 +23,11 @@ CI fails if they stop matching this file.
 | `blargg/dmg_sound/rom_singles` | 9 / 12 |
 | `blargg/cgb_sound/rom_singles` | 12 / 12 |
 | `blargg/oam_bug/rom_singles` | 2 / 8 |
-| `mooneye-test-suite/acceptance` | 58 / 66 |
-| `mooneye-test-suite/emulator-only/mbc1` | 12 / 13 |
+| `mooneye-test-suite/acceptance` | 61 / 66 |
+| `mooneye-test-suite/emulator-only/mbc1` | 13 / 13 |
 | `mooneye-test-suite/emulator-only/mbc2` | 7 / 7 |
 | `mooneye-test-suite/emulator-only/mbc5` | 8 / 8 |
-| **Total** | **128 / 146** |
+| **Total** | **132 / 146** |
 
 ## Failing ROMs
 
@@ -41,11 +41,7 @@ CI fails if they stop matching this file.
 - `blargg/oam_bug/rom_singles/7-timing_effect.gb`
 - `blargg/oam_bug/rom_singles/8-instr_effect.gb`
 - `mooneye-test-suite/acceptance/ppu/hblank_ly_scx_timing-GS.gb`
-- `mooneye-test-suite/acceptance/ppu/intr_2_mode0_timing.gb`
-- `mooneye-test-suite/acceptance/ppu/intr_2_mode0_timing_sprites.gb`
 - `mooneye-test-suite/acceptance/ppu/intr_2_mode3_timing.gb`
-- `mooneye-test-suite/acceptance/ppu/intr_2_oam_ok_timing.gb`
 - `mooneye-test-suite/acceptance/ppu/lcdon_timing-GS.gb`
 - `mooneye-test-suite/acceptance/ppu/lcdon_write_timing-GS.gb`
 - `mooneye-test-suite/acceptance/serial/boot_sclk_align-dmgABCmgb.gb`
-- `mooneye-test-suite/emulator-only/mbc1/multicart_rom_8Mb.gb`
