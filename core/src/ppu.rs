@@ -83,6 +83,10 @@ const FIRST_PIXEL_DOTS: i32 = 11;
 /// モード 3 の最短の M-cycle 数。
 const MIN_DRAWING_CYCLES: u8 = 43;
 
+/// [`Ppu::hblank_dot`] がこの値の行では、HBlank 割り込みが 1 M-cycle 遅れる（gambatte の `m2int_m0irq`・`m0int_m0stat`・
+/// `m0enable` による推定）。
+const LATE_HBLANK_DOT: u8 = 3;
+
 /// DMG グリーン 4 色パレット
 const DMG_PALETTE: [u16; 4] = [
     encode_color(rgb555(0xE0, 0xF8, 0xD0)),
@@ -429,8 +433,8 @@ pub struct Ppu {
     sprite_dots: u32,
     /// HBlank に入ってから割り込みが起きるまでの 1 M-cycle の間か
     hblank_irq_delay: bool,
-    /// [`Self::hblank_irq_delay`] の間、IF にはもう割り込みが見えているか
-    hblank_irq_visible: bool,
+    /// この行のモード 3 の長さを、4 で割った余りのドット数。HBlank 割り込みの時刻を決める
+    hblank_dot: u8,
     /// HBlank を、モード 2 の割り込みが起きる行末の 1 M-cycle 前で区切っているか
     splits_line_end: bool,
     double_speed: bool,
@@ -554,7 +558,7 @@ impl Ppu {
             drawing_base: MIN_DRAWING_CYCLES,
             double_speed: false,
             half_elapsed: false,
-            hblank_irq_visible: false,
+            hblank_dot: 0,
             splits_line_end: false,
             fetch_dots: 0,
             sprite_dots_fine_x: u8::MAX,
@@ -1073,9 +1077,9 @@ impl Ppu {
         LINE_CYCLES - OAM_SCAN_CYCLES - self.drawing_cycles()
     }
 
-    /// STAT がモード 0 を示した 1 M-cycle 後に、CPU が HBlank 割り込みを受け付ける。
+    /// HBlank 割り込みが有効で、その時刻を [`Self::hblank_dot`] に合わせて変えるか。倍速では再現しない。
     #[inline(always)]
-    fn delays_hblank_irq(&self) -> bool {
+    fn has_hblank_irq(&self) -> bool {
         !self.double_speed && self.stat & HBLANK_INT != 0
     }
 
@@ -1677,13 +1681,13 @@ impl Ppu {
     }
 
     /// CPU が受け付けるようになった割り込みを、IF のビットで取り出す。
-    /// HALT 中の CPU は、モード 2 の割り込みを 1 M-cycle 遅れて受け付ける（mooneye と gambatte の期待値による）。
+    /// HALT 中の CPU は、さらに 1 M-cycle 遅れることがある（[`Self::halted_cpu_wakes_late`]）。
     #[inline(always)]
     pub fn take_irqs(&mut self, halted: bool) -> u8 {
         if !self.vblank_irq && !self.stat_irq {
             return 0;
         }
-        if halted && self.stat_irq && self.starts_line() {
+        if halted && self.stat_irq && self.halted_cpu_wakes_late() {
             self.stat_irq = false;
             self.irqs_visible |= STAT_IRQ;
         }
@@ -1692,24 +1696,38 @@ impl Ppu {
         vblank as u8 | (stat as u8) << 1
     }
 
+    /// HALT 中の CPU が、いま受け付ける STAT 割り込みで起きるのが 1 M-cycle 遅れるか。
+    /// モード 2 の割り込みはいつも遅れる。HBlank 割り込みは、CGB ではいつも、DMG では起きるドットによって遅れる
+    /// （mooneye の `hblank_ly_scx_timing-GS` と、gambatte の `halt` にある `m0int_m0stat`・`m0irq_m0stat` による推定）。
+    fn halted_cpu_wakes_late(&self) -> bool {
+        if self.mode != Mode::HBlank {
+            return self.starts_line();
+        }
+        let since_hblank = self.hblank_cycles() - self.hblank_remaining();
+        self.has_hblank_irq()
+            && since_hblank == 1 + (self.hblank_dot == LATE_HBLANK_DOT) as u8
+            && (self.cgb_mode || matches!(self.hblank_dot, 1 | 2))
+    }
+
     /// IF を読むと見える、まだ CPU が受け付けない割り込み。
     pub fn irqs_visible_early(&self) -> u8 {
-        self.irqs_visible | ((self.hblank_irq_delay && self.hblank_irq_visible) as u8) << 1
+        self.irqs_visible
     }
 
     /// IF の `mask` のビットへの書き込み。まだ CPU が受け付けていない割り込みは、書いた値に置き換わる。
     pub fn on_if_write(&mut self, mask: u8) {
         self.irqs_visible &= !mask;
         if mask & STAT_IRQ != 0 && self.hblank_irq_delay {
-            self.hblank_irq_visible = false;
             self.stat_line = true;
         }
     }
 
-    /// CPU が IF を消した次の M-cycle。VBlank と、LY が変わってから起きる STAT 割り込みは、まだ消える
-    /// （gambatte の `ly0`・`m1`・`lyc153int_m2irq` にある `late_retrigger` による推定）。
+    /// CPU が IF を消した次の M-cycle。VBlank と、LY が変わってから起きる STAT 割り込みと、M-cycle の最初のドットで
+    /// 起きる HBlank 割り込みは、まだ消える（gambatte の `ly0`・`m1`・`lyc153int_m2irq`・`irq_precedence` にある
+    /// `late_retrigger` と `late_m0irq_retrigger` による推定）。
     pub fn finish_acknowledging_irq(&mut self, mask: u8) {
-        if self.mode != Mode::HBlank {
+        let hblank_starts = self.hblank_dot == 0 && self.hblank_remaining() == self.hblank_cycles();
+        if self.mode != Mode::HBlank || hblank_starts {
             self.irqs_visible &= !mask;
         }
     }
@@ -1739,7 +1757,7 @@ impl Ppu {
             || self.off_lines == 153
             || self.hblank_irq_delay
             || self.splits_line_end
-            || self.mode == Mode::Drawing && self.delays_hblank_irq()
+            || self.mode == Mode::Drawing && self.has_hblank_irq()
     }
 
     /// `n` 通常 M-cycle 進める（最大 1 回のモード遷移まで超過可: 次モードの cycle >= 20 のため安全。
@@ -1786,11 +1804,9 @@ impl Ppu {
         }
         let mut is_vsync = false;
         let mut pulse = 0;
-        let mut hblank_irq = false;
 
         match self.mode {
             Mode::HBlank if self.hblank_irq_delay => {
-                hblank_irq = true;
                 self.hblank_irq_delay = false;
                 self.cycle = self.hblank_cycles() - 1;
                 self.split_line_end();
@@ -1860,11 +1876,8 @@ impl Ppu {
                 self.cycle = self.drawing_cycles();
             }
             Mode::Drawing => {
-                self.hblank_irq_delay = self.delays_hblank_irq();
-                if self.hblank_irq_delay {
-                    // 端数が 3 ドットのときは、IF に見えるのも 1 M-cycle 後になる（gambatte の期待値による）
-                    self.hblank_irq_visible = self.extra_dots() % 4 != 3 && !self.stat_line;
-                }
+                self.hblank_dot = self.extra_dots() % 4;
+                self.hblank_irq_delay = self.hblank_dot == LATE_HBLANK_DOT && self.has_hblank_irq();
                 self.finish_line();
                 self.first_line = false;
                 self.mode = Mode::HBlank;
@@ -1877,7 +1890,7 @@ impl Ppu {
             None => self.update_stat_line(pulse),
             Some(late) => self.update_stat_line_with_late_write(pulse, late),
         }
-        if self.irqs_visible != 0 && (self.double_speed || hblank_irq) {
+        if self.irqs_visible != 0 && self.double_speed {
             // 倍速では、IF に見える時刻と受け付ける時刻をまだ分けていない
             self.accept_visible_irqs();
         }
@@ -2772,29 +2785,48 @@ mod tests {
         }
     }
 
-    /// HBlank 割り込みは、CPU が受け付ける 1 M-cycle 前から IF に見える。
+    /// HBlank 割り込みは、CPU が受け付ける 1 M-cycle 前から IF に見え、その間に IF へ書けば取り消せる。
+    /// 時刻は SCX の端数で変わる。HALT 中の CPU が起きるまでの遅れは、端数と機種で変わる。
     #[test]
-    fn hblank_irq_is_visible_in_if_before_it_is_taken() {
-        // SCX の端数で、IF に見えるのも遅れる
-        for (scx, visible) in [(0, 2), (2, 2), (3, 0), (4, 2)] {
-            for clear_if in [false, true] {
-                let mut ppu = lcd_on();
-                ppu.write(0xFF43, scx);
-                ppu.write(0xFF41, HBLANK_INT);
-                ppu.take_irqs(false);
-                while ppu.mode != Mode::Drawing {
-                    ppu.emulate_cycle();
+    fn hblank_irq_timing_depends_on_scx_and_halt() {
+        // HBlank に入ってから、IF に見えるまでと、受け付けられるまでの M-cycle 数
+        let times = |scx, cgb, halted, clear_if| {
+            let mut ppu = lcd_on();
+            ppu.cgb_mode = cgb;
+            ppu.write(0xFF43, scx);
+            ppu.write(0xFF41, HBLANK_INT);
+            ppu.take_irqs(false);
+            while ppu.mode != Mode::Drawing {
+                ppu.emulate_cycle();
+            }
+            while ppu.mode == Mode::Drawing {
+                ppu.emulate_cycle();
+            }
+            let mut visible = None;
+            for now in 0..5 {
+                if ppu.take_irqs(halted) != 0 {
+                    return (visible, Some(now));
                 }
-                while ppu.mode == Mode::Drawing {
-                    ppu.emulate_cycle();
-                }
-                assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (visible, 0), "scx={scx}");
-                if clear_if {
-                    ppu.on_if_write(0xFF);
+                if ppu.irqs_visible_early() != 0 {
+                    visible.get_or_insert(now);
+                    if clear_if {
+                        ppu.on_if_write(0xFF);
+                    }
                 }
                 ppu.emulate_cycle();
-                assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (0, if clear_if { 0 } else { 2 }));
             }
+            (visible, None)
+        };
+        // (SCX, IF に見える, 通常, DMG の HALT, CGB の HALT)
+        for (scx, visible, running, dmg, cgb) in
+            [(0, 0, 1, 1, 2), (1, 0, 1, 2, 2), (2, 0, 1, 2, 2), (3, 1, 2, 2, 3), (4, 0, 1, 1, 2)]
+        {
+            for is_cgb in [false, true] {
+                assert_eq!(times(scx, is_cgb, false, false), (Some(visible), Some(running)), "scx={scx}");
+                assert_eq!(times(scx, is_cgb, false, true), (Some(visible), None), "scx={scx}");
+            }
+            assert_eq!(times(scx, false, true, false), (Some(visible), Some(dmg)), "scx={scx}");
+            assert_eq!(times(scx, true, true, false), (Some(visible), Some(cgb)), "scx={scx}");
         }
     }
 
