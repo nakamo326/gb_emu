@@ -215,7 +215,8 @@ impl Backup {
         let e = &mut self.eeprom;
         e.received = e.received << 1 | (val & 1) as u128;
         e.count += 1;
-        if e.count < 2 {
+        // いちばん長いコマンドは 2 + 14 + 64 + 1 ビット
+        if !(2..=81).contains(&e.count) {
             return;
         }
         let is_read = match (e.received >> (e.count - 2)) as u8 & 3 {
