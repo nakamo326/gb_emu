@@ -26,7 +26,8 @@ pub struct StepResult {
 #[repr(C)]
 pub struct GameBoy<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> {
     cpu: Cpu,
-    /// CGB ダブルスピード時に PPU/APU を 1 step おきに進めるための位相フラグ。
+    /// CGB ダブルスピード時に PPU/APU を 1 step おきに進めるための位相フラグ。通常速度では常に false で、
+    /// 倍速に入ったときの位相は、それまでに実行したサイクル数によらない。
     av_phase: bool,
     mmu: Mmu<C>,
     input: I,
@@ -153,7 +154,6 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             self.av_phase ^= (cpu_cycles & 1) != 0;
             av
         } else {
-            self.av_phase ^= (cpu_cycles & 1) != 0;
             cpu_cycles
         };
 
@@ -256,8 +256,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             }
             self.mmu.advance_oam_dma(1);
 
-            self.av_phase = !self.av_phase;
-            if !(self.mmu.double_speed() && self.av_phase) {
+            self.av_phase = self.mmu.double_speed() && !self.av_phase;
+            if !self.av_phase {
                 *pending_apu += 1;
                 self.mmu.cart.advance_clock(1);
 
@@ -455,8 +455,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
 
         // PPU/APU のクロックは実機ではダブルスピード切替の影響を受けない。
         // ダブルスピード時の 1 step は実時間で半 M-cycle 相当なので、1 step おきに進める。
-        self.av_phase = !self.av_phase;
-        if self.mmu.double_speed() && self.av_phase {
+        self.av_phase = self.mmu.double_speed() && !self.av_phase;
+        if self.av_phase {
             result.double_speed = true;
             return result;
         }
@@ -725,6 +725,26 @@ mod tests {
     fn run_frame_matches_step_exactly_cgb_double_speed() {
         let rom = build_polling_rom(true);
         assert_step_and_run_frame_identical(&rom, 3, true);
+    }
+
+    /// PPU を進める位相は、倍速に入るまでに実行したサイクル数の偶奇によらない。
+    #[test]
+    fn double_speed_phase_does_not_depend_on_elapsed_cycles() {
+        let phases = [0, 1].map(|cycles| {
+            let mut gb = GameBoy::new(
+                Mmu::new(Bootrom::disabled(), VecCart([vec![0; 0x143], vec![0x80], vec![0; 0x7000]].concat())),
+                CaptureDisplay { frames: Vec::new() },
+                CaptureAudio { samples: Vec::new() },
+                NullInput,
+            );
+            (0..cycles).for_each(|_| _ = gb.step());
+            gb.mmu.write(0xFF4D, 1);
+            crate::mmu::MemoryBus::perform_speed_switch(&mut gb.mmu);
+            let before = gb.mmu.ppu.cycles_to_next_event();
+            gb.step();
+            before - gb.mmu.ppu.cycles_to_next_event()
+        });
+        assert_eq!(phases[0], phases[1]);
     }
 
     /// 汎用 DMA の転送中は CPU が止まり、その間も DIV は進む。

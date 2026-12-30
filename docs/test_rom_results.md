@@ -134,11 +134,11 @@ Pixels that differ from the reference image, out of 23,040.
 | `scy` | 1 / 24 | 2 / 43 |
 | `serial` | 21 / 36 | 24 / 46 |
 | `sound` | 92 / 139 | 114 / 161 |
-| `speedchange` | 2 / 2 | 105 / 242 |
+| `speedchange` | 2 / 2 | 106 / 242 |
 | `sprites` | 69 / 96 | 271 / 380 |
 | `tima` | 64 / 113 | 66 / 119 |
 | `undef_ops` | 0 / 10 | 0 / 10 |
 | `vram_m3` | 9 / 15 | 28 / 35 |
 | `vramw_m3end` | 12 / 12 | 18 / 24 |
 | `window` | 97 / 203 | 160 / 273 |
-| **Total** | **1057 / 1873** | **1845 / 3349** |
+| **Total** | **1057 / 1873** | **1846 / 3349** |
