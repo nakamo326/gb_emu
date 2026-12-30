@@ -15,5 +15,7 @@ pub mod cpu;
 pub mod dma;
 pub mod gba;
 pub mod ppu;
+#[cfg(feature = "alloc")]
+pub mod rtc;
 pub mod save;
 pub mod timer;

@@ -27,6 +27,8 @@ use crate::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
 #[cfg(all(not(feature = "alloc"), not(feature = "scanline-only")))]
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::ppu::Ppu;
+#[cfg(feature = "alloc")]
+use crate::rtc::Rtc;
 use crate::save::{Backup, SaveBuf, SaveKind};
 use crate::timer::Timers;
 
@@ -83,6 +85,9 @@ pub struct Bus {
     iwram: RamBuf<IWRAM_SIZE>,
     pub rom: RomBuf,
     pub backup: Backup,
+    /// カートリッジの時計。確保なしの構成では ROM を書き換えられないので、対応しない
+    #[cfg(feature = "alloc")]
+    pub rtc: Option<Rtc>,
 
     pub ppu: Ppu,
     pub apu: Apu,
@@ -177,6 +182,8 @@ impl Bus {
             }
         }
         Self {
+            #[cfg(feature = "alloc")]
+            rtc: Rtc::detect(&rom),
             bios,
             ewram,
             iwram,
@@ -542,6 +549,14 @@ impl Bus {
             0x6 => write_le16(&mut *self.ppu.vram, vram_index(addr), val),
             0x7 => write_le16(&mut *self.ppu.oam, addr as usize & 0x3FE, val),
             0x8..=0xD if self.is_eeprom(addr) => self.backup.eeprom_write(val),
+            // 読み出し側に判定を足すと ROM の読み出しがすべて遅くなるので、ROM の中身を書き換える
+            #[cfg(feature = "alloc")]
+            0x8 => {
+                if let Some(rtc) = &mut self.rtc {
+                    rtc.write(addr as usize & 0xFF_FFFF, val);
+                    self.rom[0xC4..0xCA].copy_from_slice(&rtc.rom_bytes());
+                }
+            }
             // SRAM は 8bit バス: raw_addr の下位 1bit で選択した 1 バイトだけを非アラインアドレスへ書く
             0xE | 0xF => self.backup.write(raw_addr, (val >> ((raw_addr & 1) * 8)) as u8),
             _ => {}
@@ -584,6 +599,10 @@ impl Bus {
             0x7 => write_le32(&mut *self.ppu.oam, addr as usize & 0x3FC, val),
             // SRAM は 8bit バス: raw_addr の下位 2bit で選択した 1 バイトだけを非アラインアドレスへ書く
             0xE | 0xF => self.backup.write(raw_addr, (val >> ((raw_addr & 3) * 8)) as u8),
+            0x8 => {
+                self.write16_slow(addr, val as u16);
+                self.write16_slow(addr + 2, (val >> 16) as u16);
+            }
             _ => {}
         }
     }
