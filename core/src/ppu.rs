@@ -1277,11 +1277,10 @@ impl Ppu {
             };
             let packed = pack_tile_row(v);
             let px: &mut [u16; 8] = (&mut line[x..x + 8]).try_into().unwrap();
-            let mut rest = (show as u32) << 24;
-            while rest != 0 {
-                let col = rest.leading_zeros() as usize;
-                rest &= !(0x8000_0000 >> col);
-                px[col & 7] = pal[packed >> (14 - col * 2) & 3];
+            for (col, px) in px.iter_mut().enumerate() {
+                if show & (0x80 >> col) != 0 {
+                    *px = pal[packed >> (14 - col * 2) & 3];
+                }
             }
         }
     }
