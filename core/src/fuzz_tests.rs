@@ -299,7 +299,7 @@ fn compare_frames(rom: &[u8], seed: u64) -> usize {
 fn run_frame_matches_step_on_random_programs() {
     let (base, count) = (env_or("FUZZ_BASE", 1), env_or("FUZZ_SEEDS", default_seeds()));
     // 過去に不一致を検出したシードは常に実行する
-    let seeds: Vec<u64> = [2305066, 2405829, 9002197].into_iter().chain(base..base + count).collect();
+    let seeds: Vec<u64> = [2305066, 2405829, 5128960, 9002197].into_iter().chain(base..base + count).collect();
 
     let compared = sum_over_seeds(&seeds, |seed| {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);

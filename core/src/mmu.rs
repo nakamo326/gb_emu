@@ -250,6 +250,7 @@ impl<C: CartridgeBus> Mmu<C> {
     /// STOP 命令によるダブルスピード切替を実行する。STOP は DIV もリセットする。
     fn perform_speed_switch(&mut self) {
         self.key1 = (self.key1 ^ 0x80) & !0x01;
+        self.ppu.set_double_speed(self.key1 & 0x80 != 0);
         self.timer.write(0xFF04, 0);
     }
 
@@ -300,7 +301,10 @@ impl<C: CartridgeBus> Mmu<C> {
         if src >= 0xC000 {
             self.ppu.oam_dma_copy_from(self.wram.oam_dma_slice(src));
         } else {
-            let bytes: [u8; 0xA0] = core::array::from_fn(|i| self.read(src + i as u16));
+            let bytes: [u8; 0xA0] = core::array::from_fn(|i| match src {
+                0x8000..=0x9FFF => self.ppu.oam_dma_read_vram(src + i as u16),
+                _ => self.read(src + i as u16),
+            });
             self.ppu.oam_dma_copy_from(&bytes);
         }
     }
@@ -459,7 +463,7 @@ impl<C: CartridgeBus> Mmu<C> {
             0xFF00 => self.joypad.read(),
             0xFF01 | 0xFF02 => self.serial.read(addr, self.cgb_mode),
             0xFF04..=0xFF07 => self.timer.read(addr),
-            0xFF0F => self.if_ | 0xE0, // 上位3bitは常に1
+            0xFF0F => self.if_ | self.ppu.irqs_visible_early() | 0xE0, // 上位3bitは常に1
             0xFF10..=0xFF3F => self.apu.read(addr),
             0xFF46 => self.oam_dma.page(),
             // CGB 専用レジスタは DMG には存在しない
@@ -552,7 +556,10 @@ impl<C: CartridgeBus> Mmu<C> {
                 self.serial.write_control(val, self.cgb_mode, self.timer.counter());
             }
             0xFF04..=0xFF07 => self.timer.write(addr, val),
-            0xFF0F => self.if_ = val & 0x1F,
+            0xFF0F => {
+                self.if_ = val & 0x1F;
+                self.ppu.on_if_write();
+            }
             0xFF10..=0xFF3F => self.apu.write(addr, val),
             0xFF46 => self.oam_dma.start(val),
             0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => {

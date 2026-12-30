@@ -76,6 +76,9 @@ const OAM_SCAN_CYCLES: u8 = 20;
 /// mealybug-tearoom-tests の実機画像との不一致が最も少なくなる値を選んでいる。
 const FIRST_PIXEL_DOTS: i32 = 11;
 
+/// モード 3 の最短の M-cycle 数。
+const MIN_DRAWING_CYCLES: u8 = 43;
+
 /// DMG グリーン 4 色パレット
 const DMG_PALETTE: [u16; 4] = [
     encode_color(rgb555(0xE0, 0xF8, 0xD0)),
@@ -319,6 +322,8 @@ pub struct Ppu {
     drawn: u8,
     /// この行でモード 3 が最短より延びる M-cycle 数
     drawing_extra: u8,
+    /// この行のモード 3 の最短の M-cycle 数
+    drawing_base: u8,
     /// そのうち、SCX の端数とスプライトによる分（ドット数）
     fetch_dots: u8,
     /// `sprite_dots` を計算したときの SCX の端数。OAM が変わったら無効値 `u8::MAX` にする
@@ -329,6 +334,11 @@ pub struct Ppu {
     sprite_dots: u32,
     /// HBlank に入ってから割り込みが起きるまでの 1 M-cycle の間か
     hblank_irq_delay: bool,
+    /// [`Self::hblank_irq_delay`] の間、IF にはもう割り込みが見えているか
+    hblank_irq_visible: bool,
+    /// HBlank を、モード 2 の割り込みが起きる行末の 1 M-cycle 前で区切っているか
+    splits_line_end: bool,
+    double_speed: bool,
     /// この行の途中で、描画に関わるレジスタが書かれたか
     line_split: bool,
     /// 途中まで描いた行の、左端で捨てる画素数。実機は行の最初にしか SCX の下位 3bit を見ない
@@ -423,6 +433,10 @@ impl Ppu {
             window_triggered: false,
             drawn: 0,
             drawing_extra: 0,
+            drawing_base: MIN_DRAWING_CYCLES,
+            double_speed: false,
+            hblank_irq_visible: false,
+            splits_line_end: false,
             fetch_dots: 0,
             sprite_dots_fine_x: u8::MAX,
             sprite_dots_set: [0; 2],
@@ -512,7 +526,7 @@ impl Ppu {
     /// VRAM (`0x8000..=0x9FFF`, 選択中バンク) の読み出し。
     #[inline(always)]
     pub fn read_vram(&self, addr: u16) -> u8 {
-        if self.mode == Mode::Drawing {
+        if self.visible_mode() == Mode::Drawing {
             0xFF
         } else {
             self.vram[(self.vbk & 1) as usize][addr as usize & 0x1FFF]
@@ -522,7 +536,7 @@ impl Ppu {
     /// VRAM (`0x8000..=0x9FFF`, 選択中バンク) への書き込み。
     #[inline(always)]
     pub fn write_vram(&mut self, addr: u16, val: u8) {
-        if self.mode != Mode::Drawing {
+        if self.visible_mode() != Mode::Drawing {
             self.vram[(self.vbk & 1) as usize][addr as usize & 0x1FFF] = val;
         }
     }
@@ -530,7 +544,7 @@ impl Ppu {
     /// HDMA の転送先となる、選択中バンクの 16 バイト。
     /// Mode 3 中と VRAM 末尾を超えた `offset` は書き込みが無視されるため `None`。
     pub fn vram_block_mut(&mut self, offset: u16) -> Option<&mut [u8; 16]> {
-        if self.mode == Mode::Drawing {
+        if self.visible_mode() == Mode::Drawing {
             return None;
         }
         self.vram[(self.vbk & 1) as usize].get_mut(offset as usize..)?.first_chunk_mut()
@@ -591,7 +605,12 @@ impl Ppu {
             0xFF40 => self.write_lcdc(val),
             0xFF41 => {
                 self.stat_irq |= self.stat_write_raises_irq(val);
+                let changed = self.stat ^ val;
                 self.stat = (self.stat & LYC_EQ_LY) | (val & 0x78);
+                // 変わらないときは、高速パスが位置を合わせずに書くことがある
+                if changed & OAM_SCAN_INT != 0 {
+                    self.split_line_end();
+                }
                 self.stat_line = self.stat_level(self.stat, self.lyc);
             }
             0xFF42 => self.scy = val,
@@ -771,7 +790,7 @@ impl Ppu {
             Mode::Drawing => (self.drawing_cycles() - self.cycle) as i32,
             _ => -(self.cycle as i32),
         };
-        let mut x = elapsed * 4 - FIRST_PIXEL_DOTS - self.fine_x() as i32;
+        let mut x = (elapsed + self.lead() as i32) * 4 - FIRST_PIXEL_DOTS - self.fine_x() as i32;
         // 左から順に、スプライトのタイルを読む間だけ出力が止まる
         let mut sprites = self.sprite_buffer.clone();
         sprites.sort_unstable_by_key(|s| s.x);
@@ -806,8 +825,9 @@ impl Ppu {
             (0xFF40, false) if enabled => 4,
             (0xFF40, false) => 5,
             (0xFF40, true) if enabled => 3,
-            (0xFF4A, false) => -2,
-            (0xFF4A, true) => -6,
+            // WY の比較はモードではなく LY に合わせて進む
+            (0xFF4A, false) => -2 + 4 * self.lead() as i32,
+            (0xFF4A, true) => -6 + 4 * self.lead() as i32,
             (_, false) => 3,
             (_, true) => 2,
         };
@@ -889,11 +909,26 @@ impl Ppu {
         self.drawn = end;
     }
 
-    /// この行のモード 3 の M-cycle 数。
-    /// CPU から見える長さは DMG と CGB で 1 M-cycle 違う（mooneye と gambatte の期待値による）。
+    /// モード 2 と 3 の始まりが、LY の変化を基準にした時刻より早い M-cycle 数。
+    ///
+    /// gambatte の期待値では、モード 2・3 とモード 2 の割り込みは LY と LY=LYC より 1 M-cycle 早い。
+    /// 倍速ではそれより短いが、M-cycle 単位では表せないので 0 とする。
+    ///
+    /// LY と割り込みの処理を行末の 1 回で済ませるため、内部のモードは LY に合わせて進め、
+    /// CPU から見える部分だけを早める。
+    #[inline(always)]
+    fn lead(&self) -> u8 {
+        !self.double_speed as u8
+    }
+
+    pub fn set_double_speed(&mut self, on: bool) {
+        self.double_speed = on;
+    }
+
+    /// この行のモード 3 の M-cycle 数（内部のモードが変わってから）。
     #[inline(always)]
     fn drawing_cycles(&self) -> u8 {
-        (if self.cgb_mode { 43 } else { 42 }) + self.drawing_extra
+        self.drawing_base + self.drawing_extra
     }
 
     #[inline(always)]
@@ -901,10 +936,10 @@ impl Ppu {
         LINE_CYCLES - OAM_SCAN_CYCLES - self.drawing_cycles()
     }
 
-    /// DMG では、STAT がモード 0 を示した 1 M-cycle 後に HBlank 割り込みが起きる。
+    /// STAT がモード 0 を示した 1 M-cycle 後に、CPU が HBlank 割り込みを受け付ける。
     #[inline(always)]
     fn delays_hblank_irq(&self) -> bool {
-        !self.cgb_mode && self.stat & HBLANK_INT != 0
+        self.lead() != 0 && self.stat & HBLANK_INT != 0
     }
 
     /// SCX の端数とスプライトで、モード 3 が最短より延びるドット数。
@@ -927,6 +962,8 @@ impl Ppu {
     /// Window の分を合わせて、モード 3 が最短より延びるドット数。
     fn extra_dots(&self) -> u8 {
         let window = self.line_wx.is_some() || self.window_will_start();
+        // DMG では、右端の 1 画素だけに出る Window はモード 3 を延ばさない（gambatte の期待値による）
+        let window = window && (self.cgb_mode || self.line_wx.unwrap_or(self.wx) != 166);
         self.fetch_dots + self.stopped_window_dots + if window { WINDOW_START_DOTS } else { 0 }
     }
 
@@ -1154,6 +1191,7 @@ impl Ppu {
         self.ly = 0;
         self.reset_line();
         self.hblank_irq_delay = false;
+        self.splits_line_end = false;
         self.window_line_counter = 0;
         self.window_triggered = false;
         self.wy_checks = 0;
@@ -1177,8 +1215,54 @@ impl Ppu {
     }
 
     /// CPU から見えるモード。
+    #[inline(always)]
     fn visible_mode(&self) -> Mode {
-        if self.starting { Mode::HBlank } else { self.mode }
+        if self.starting {
+            Mode::HBlank
+        } else if self.cycle == 1 {
+            self.visible_mode_before_event()
+        } else {
+            self.mode
+        }
+    }
+
+    /// 次のイベントの 1 M-cycle 前に見えるモード。モード 2 と 3 は [`Self::lead`] だけ早く始まる。
+    #[cold]
+    fn visible_mode_before_event(&self) -> Mode {
+        match self.mode {
+            Mode::HBlank if self.in_last_hblank_cycle() && self.ly < 143 => Mode::OAMScan,
+            Mode::OAMScan if self.lead() != 0 => Mode::Drawing,
+            mode => mode,
+        }
+    }
+
+    /// HBlank の最後の 1 M-cycle で、もう次の行のモード 2 の割り込みが起きる時刻か。
+    #[inline(always)]
+    fn in_last_hblank_cycle(&self) -> bool {
+        self.mode == Mode::HBlank
+            && self.cycle == 1
+            && !self.splits_line_end
+            && !self.hblank_irq_delay
+            && self.lead() != 0
+            && self.lcdc & PPU_ENABLE != 0
+    }
+
+    /// HBlank の残り M-cycle 数。
+    fn hblank_remaining(&self) -> u8 {
+        self.cycle + self.splits_line_end as u8
+    }
+
+    /// モード 2 の割り込みが有効なら、行末の 1 M-cycle 前で HBlank を区切る。
+    #[inline(always)]
+    fn split_line_end(&mut self) {
+        if self.mode != Mode::HBlank || self.hblank_irq_delay || self.lcdc & PPU_ENABLE == 0 {
+            return;
+        }
+        let remaining = self.hblank_remaining();
+        // 直前に有効にしても間に合わない。DMG の締め切りは 1 M-cycle 早い（gambatte の `late_enable` による）
+        let in_time = self.splits_line_end || remaining > if self.cgb_mode { 1 } else { 2 };
+        self.splits_line_end = self.lead() != 0 && self.stat & OAM_SCAN_INT != 0 && in_time;
+        self.cycle = remaining - self.splits_line_end as u8;
     }
 
     /// LY=WY の比較。一度でも一致すれば、以後 WY を変えても次の VBlank まで Window は出続ける。
@@ -1216,11 +1300,11 @@ impl Ppu {
         let next = if self.cgb_mode { 2 } else { 1 };
         match self.mode {
             Mode::HBlank if !self.hblank_irq_delay && self.ly < 143 => {
-                if self.wy_checks == 0 && self.cycle <= next + 1 {
+                if self.wy_checks == 0 && self.hblank_remaining() <= next + 1 {
                     self.compare_wy(self.ly);
                     self.wy_checks = 1;
                 }
-                if self.wy_checks == 1 && self.cycle <= next {
+                if self.wy_checks == 1 && self.hblank_remaining() <= next {
                     self.compare_wy(self.ly + 1);
                     self.wy_checks = 2;
                 }
@@ -1285,7 +1369,10 @@ impl Ppu {
 
     /// STAT へ `val` を書くと、割り込みが起きるか、次のイベントの時刻が変わるか。
     pub fn stat_write_affects_events(&self, val: u8) -> bool {
-        !self.cgb_mode && (self.stat ^ val) & HBLANK_INT != 0 || self.stat_write_raises_irq(val)
+        let changed = self.stat ^ val;
+        changed & HBLANK_INT != 0
+            || changed & OAM_SCAN_INT != 0 && self.mode == Mode::HBlank
+            || self.stat_write_raises_irq(val)
     }
 
     /// STAT へ `val` を書くと割り込み線が立ち上がるか。
@@ -1301,11 +1388,28 @@ impl Ppu {
     }
 
     /// 起きた割り込みを IF のビットで取り出す。
+    /// HALT 中の CPU は、モード 2 の割り込みを 1 M-cycle 遅れて見る（mooneye と gambatte の期待値による）。
     #[inline(always)]
-    pub fn take_irqs(&mut self) -> u8 {
+    pub fn take_irqs(&mut self, halted: bool) -> u8 {
+        if halted && self.in_last_hblank_cycle() {
+            return 0;
+        }
         let vblank = core::mem::take(&mut self.vblank_irq);
         let stat = core::mem::take(&mut self.stat_irq);
         vblank as u8 | (stat as u8) << 1
+    }
+
+    /// IF を読むと見える、まだ CPU が受け付けない割り込み。
+    pub fn irqs_visible_early(&self) -> u8 {
+        ((self.hblank_irq_delay && self.hblank_irq_visible) as u8) << 1
+    }
+
+    /// IF への書き込み。同じ M-cycle に起きる HBlank 割り込みは、書いた値に置き換わる。
+    pub fn on_if_write(&mut self) {
+        if self.hblank_irq_delay {
+            self.hblank_irq_visible = false;
+            self.stat_line = true;
+        }
     }
 
     /// 次の PPU モード遷移（描画/HBlank/VBlank 境界）までの通常 M-cycle 数。
@@ -1315,12 +1419,14 @@ impl Ppu {
     }
 
     /// 次のモード遷移を命令の途中でまたいではいけないか。
-    /// フレーム完成の直前と、1 M-cycle で終わる LY=153 の前後、HBlank 割り込みを遅らせる 1 M-cycle の前後が該当する。
+    /// フレーム完成の直前と、1 M-cycle で終わる LY=153 の前後、HBlank 割り込みを遅らせる 1 M-cycle の前後、
+    /// モード 2 の割り込みから行末までの 1 M-cycle が該当する。
     #[inline(always)]
     pub fn next_event_is_exact(&self) -> bool {
         self.mode == Mode::VBlank && (self.ly == 0 || self.ly >= 152)
             || self.off_lines == 153
             || self.hblank_irq_delay
+            || self.splits_line_end
             || self.mode == Mode::Drawing && self.delays_hblank_irq()
     }
 
@@ -1370,12 +1476,21 @@ impl Ppu {
             Mode::HBlank if self.hblank_irq_delay => {
                 self.hblank_irq_delay = false;
                 self.cycle = self.hblank_cycles() - 1;
+                self.split_line_end();
+            }
+            Mode::HBlank if self.splits_line_end => {
+                self.splits_line_end = false;
+                self.cycle = 1;
+                self.stat_irq |= !self.stat_line;
+                // 直後の LY=LYC は、割り込み線が続くので割り込みにならない
+                self.stat_line = true;
+                return false;
             }
             Mode::HBlank => {
                 self.compare_wy_at_line_end();
                 self.ly += 1;
-                // VBlank の先頭でもモード 2 の要因が一瞬だけ立つ
-                pulse = OAM_SCAN_INT;
+                // VBlank の先頭でもモード 2 の要因が一瞬だけ立つ。倍速でなければ、もう済んでいる
+                pulse = if self.lead() != 0 { 0 } else { OAM_SCAN_INT };
                 if self.ly < 144 {
                     self.mode = Mode::OAMScan;
                     self.cycle = OAM_SCAN_CYCLES;
@@ -1413,14 +1528,20 @@ impl Ppu {
                 self.starting = false;
                 self.mode = Mode::Drawing;
                 self.fetch_dots = self.count_fetch_dots();
+                self.drawing_base = MIN_DRAWING_CYCLES - self.lead();
                 self.drawing_extra = self.extra_dots() / 4;
                 self.cycle = self.drawing_cycles();
             }
             Mode::Drawing => {
+                self.hblank_irq_delay = self.delays_hblank_irq();
+                if self.hblank_irq_delay {
+                    // 端数が 3 ドットのときは、IF に見えるのも 1 M-cycle 後になる（gambatte の期待値による）
+                    self.hblank_irq_visible = self.extra_dots() % 4 != 3 && !self.stat_line;
+                }
                 self.finish_line();
                 self.mode = Mode::HBlank;
-                self.hblank_irq_delay = self.delays_hblank_irq();
                 self.cycle = if self.hblank_irq_delay { 1 } else { self.hblank_cycles() };
+                self.split_line_end();
                 self.hblank_trigger = true;
             }
         }
@@ -1450,6 +1571,11 @@ impl Ppu {
     /// STAT のモードが 0 か（LCD OFF 中も 0）。
     pub fn in_hblank(&self) -> bool {
         self.mode == Mode::HBlank
+    }
+
+    /// OAM DMA が VRAM から読む値。CPU と違い、モード 3 は LY に合わせた時刻に始まる。
+    pub fn oam_dma_read_vram(&self, addr: u16) -> u8 {
+        if self.mode == Mode::Drawing { 0xFF } else { self.vram[(self.vbk & 1) as usize][addr as usize & 0x1FFF] }
     }
 
     /// OAM DMA (0xFF46) 用に 160 バイトを一括コピーする。CPU からの書き込みと違い PPU のモードに制限されない。
@@ -1630,6 +1756,8 @@ mod tests {
                 ppu.write(reg, rnd() as u8);
             }
             ppu.write(0xFF40, rnd() as u8 | PPU_ENABLE);
+            // この試験の書き込みは、最初の画素を読み始める前とみなす
+            ppu.set_double_speed(true);
             for px in ppu.buffer.iter_mut() {
                 *px = rnd() as u16;
             }
@@ -2041,7 +2169,7 @@ mod tests {
         ppu.write(0xFF47, 0xE4);
         ppu.write(0xFF4B, 87);
         ppu.write(0xFF40, 0x91 | lcdc);
-        advance_one_by_one(&mut ppu, 114 + 20);
+        advance_one_by_one(&mut ppu, 114 + 19);
         let mut now = 0;
         for &(at, addr, val) in writes {
             advance_one_by_one(&mut ppu, at - now);
@@ -2070,6 +2198,83 @@ mod tests {
         assert_eq!(color_edges(0, &[(20, 0xFF40, 0x99)]), [80]);
     }
 
+    /// LCD ON から `STAT` の `enable` による割り込みが起きるまでの M-cycle 数（2 行目以降）。
+    fn stat_irq_time(double_speed: bool, halted: bool, enable: u8) -> u32 {
+        let mut ppu = lcd_on();
+        ppu.set_double_speed(double_speed);
+        ppu.write(0xFF45, 2);
+        advance_one_by_one(&mut ppu, 114);
+        ppu.write(0xFF41, enable);
+        ppu.take_irqs(false);
+        (115..).find(|_| {
+            ppu.emulate_cycle();
+            ppu.take_irqs(halted) & 2 != 0
+        }).unwrap()
+    }
+
+    /// モード 2 の割り込みは LY=LYC より 1 M-cycle 早いが、HALT 中の CPU には同時に見える。
+    #[test]
+    fn mode2_irq_comes_one_cycle_before_lyc_irq() {
+        for halted in [false, true] {
+            assert_eq!(stat_irq_time(false, halted, LYC_EQ_LY_INT), 228);
+            assert_eq!(stat_irq_time(true, halted, OAM_SCAN_INT), 228, "倍速では同時");
+        }
+        assert_eq!(stat_irq_time(false, false, OAM_SCAN_INT), 227);
+        assert_eq!(stat_irq_time(false, true, OAM_SCAN_INT), 228);
+        // 両方とも有効なら、後の LY=LYC は続いた割り込み線に隠れる
+        let mut ppu = lcd_on();
+        ppu.write(0xFF45, 1);
+        ppu.write(0xFF41, OAM_SCAN_INT | LYC_EQ_LY_INT);
+        ppu.take_irqs(false);
+        let irqs = (0..114 + 50).filter(|_| {
+            ppu.emulate_cycle();
+            ppu.take_irqs(false) != 0
+        });
+        assert_eq!(irqs.count(), 1);
+    }
+
+    #[test]
+    fn visible_modes_start_one_cycle_before_ly_changes() {
+        let mut ppu = lcd_on();
+        let mut seen = |n| {
+            advance_one_by_one(&mut ppu, n);
+            (ppu.read(0xFF44), ppu.read(0xFF41) & 3)
+        };
+        assert_eq!(seen(114 * 2 - 2), (1, 0));
+        assert_eq!(seen(1), (1, 2));
+        assert_eq!(seen(1), (2, 2));
+        assert_eq!(seen(18), (2, 2));
+        assert_eq!(seen(1), (2, 3));
+        assert_eq!(seen(42), (2, 3));
+        assert_eq!(seen(1), (2, 0));
+    }
+
+    /// HBlank 割り込みは、CPU が受け付ける 1 M-cycle 前から IF に見える。
+    #[test]
+    fn hblank_irq_is_visible_in_if_before_it_is_taken() {
+        // SCX の端数で、IF に見えるのも遅れる
+        for (scx, visible) in [(0, 2), (2, 2), (3, 0), (4, 2)] {
+            for clear_if in [false, true] {
+                let mut ppu = lcd_on();
+                ppu.write(0xFF43, scx);
+                ppu.write(0xFF41, HBLANK_INT);
+                ppu.take_irqs(false);
+                while ppu.mode != Mode::Drawing {
+                    ppu.emulate_cycle();
+                }
+                while ppu.mode == Mode::Drawing {
+                    ppu.emulate_cycle();
+                }
+                assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (visible, 0), "scx={scx}");
+                if clear_if {
+                    ppu.on_if_write();
+                }
+                ppu.emulate_cycle();
+                assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (0, if clear_if { 0 } else { 2 }));
+            }
+        }
+    }
+
     /// 2 行目でモード 3 が続く M-cycle 数。`sprites` は OAM の X 座標。
     fn mode3_length(cgb: bool, lcdc: u8, scx: u8, wx: u8, sprites: &[u8]) -> usize {
         let mut ppu = Ppu::new();
@@ -2094,12 +2299,13 @@ mod tests {
 
     #[test]
     fn mode3_length_depends_on_scx_window_and_sprites() {
-        for (cgb, base) in [(false, 42), (true, 43)] {
+        for (cgb, base) in [(false, 43), (true, 43)] {
             let length = |lcdc, scx, wx, sprites| mode3_length(cgb, lcdc, scx, wx, sprites) - base;
             assert_eq!(length(0x01, 0, 0, &[]), 0);
             assert_eq!(length(0x01, 3, 0, &[]), 0);
             assert_eq!(length(0x01, 7, 0, &[]), 1);
             assert_eq!(length(0x21, 0, 87, &[]), 1);
+            assert_eq!(length(0x21, 0, 166, &[]), cgb as usize, "右端の 1 画素だけの Window");
             assert_eq!(length(0x21, 0, 167, &[]), 0, "画面外の Window");
             // 期待値は mooneye の intr_2_mode0_timing_sprites による
             assert_eq!(length(0x03, 0, 0, &[0]), 2);
@@ -2144,9 +2350,9 @@ mod tests {
         ppu.cgb_mode = cgb;
         ppu.write(0xFF4B, wx);
         ppu.write(0xFF40, 0xB1);
-        advance_one_by_one(&mut ppu, 114 + 20);
+        advance_one_by_one(&mut ppu, 114 + 19);
         let mut now = 0;
-        while ppu.mode == Mode::Drawing {
+        while ppu.visible_mode() == Mode::Drawing {
             for &(_, addr, val) in writes.iter().filter(|w| w.0 == now) {
                 ppu.write(addr, val);
             }
@@ -2154,7 +2360,7 @@ mod tests {
             now += 1;
         }
         // 行の長さは変わらない
-        advance_one_by_one(&mut ppu, 114 - 20 - now);
+        advance_one_by_one(&mut ppu, 114 - 19 - now);
         assert_eq!((ppu.ly, ppu.mode as u8), (2, Mode::OAMScan as u8));
         now
     }
@@ -2162,7 +2368,7 @@ mod tests {
     /// Window が始まる前に消すか動かすと、モード 3 は延びない。時刻は gambatte の `late_disable` などによる。
     #[test]
     fn mode3_length_follows_window_changes() {
-        for (cgb, base) in [(false, 42), (true, 43)] {
+        for (cgb, base) in [(false, 43), (true, 43)] {
             let length = |wx, writes: &[_]| mode3_length_with_writes(cgb, wx, writes) - base;
             assert_eq!(length(7, &[]), 1);
             assert_eq!(length(7, &[(2, 0xFF4B, 255)]), 0);
@@ -2175,7 +2381,7 @@ mod tests {
             assert_eq!(length(7, &[(0, 0xFF40, 0x91), (3, 0xFF40, 0xB1)]), 0);
             assert_eq!(length(47, &[(20, 0xFF40, 0x91), (22, 0xFF4B, 120), (24, 0xFF40, 0xB1)]), 3);
             // 行の終わり際に書いても、モード 3 は書き込みより前には終わらない
-            assert_eq!(length(166, &[(base, 0xFF4B, 255)]), 1);
+            assert_eq!(length(165, &[(base, 0xFF4B, 255)]), 1);
         }
     }
 
