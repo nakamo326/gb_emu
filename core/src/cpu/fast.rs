@@ -77,10 +77,9 @@ fn pop_slow<B: MemoryBus>(bus: &B, sp0: u16, within_budget: bool) -> Option<u16>
 }
 
 /// `0xFF00 + lo` へのアクセスが APU レジスタを読み書きしうるか。
-/// HDMA5 (0x55) は、転送元に I/O 域を指定されると APU を読むため含める。
 #[inline(always)]
 fn may_touch_apu(lo: u8) -> bool {
-    matches!(lo, 0x10..=0x3F | 0x55)
+    matches!(lo, 0x10..=0x3F)
 }
 
 /// ポーリングワープ用の高速除算。

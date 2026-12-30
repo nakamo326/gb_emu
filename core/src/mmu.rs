@@ -295,12 +295,6 @@ impl<C: CartridgeBus> Mmu<C> {
         self.hdma_hblank_mode && self.hdma_remaining > 0
     }
 
-    /// 要求済みか進行中の HBlank DMA の転送元が I/O レジスタ域か。
-    #[inline(always)]
-    pub fn hblank_dma_reads_io(&self) -> bool {
-        (self.hblank_dma_requested || self.has_pending_hblank_dma()) && self.hdma_src >= 0xFF00
-    }
-
     /// 実カートリッジの先行アドレス発行（プリフェッチ）を解除する。
     #[inline(always)]
     pub fn cancel_cart_prefetch(&self) {
@@ -357,7 +351,8 @@ impl<C: CartridgeBus> Mmu<C> {
                     *byte = self.cart.read_rom(src + i as u16);
                 }
             }
-            0xC000..=0xFDFF => *vram = *self.wram.block(src),
+            // 0xE000 以上は転送元に使えない（Pan Docs）。OAM DMA と同じく WRAM のエコーとして扱う
+            0xC000.. => *vram = *self.wram.block(src),
             _ => {
                 let block: [u8; 16] = core::array::from_fn(|i| self.read(src + i as u16));
                 if let Some(vram) = self.ppu.vram_block_mut(dst) {

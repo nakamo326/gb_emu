@@ -40,9 +40,7 @@ cgb04c cgbpal_m3/cgbpal_write_m3start_2_cgb04c_out00.gbc
 cgb04c cgbpal_m3/cgbpal_write_m3start_ds_2_cgb04c_out00.gbc
 cgb04c cgbpal_m3/cgbpal_write_m3start_ds_lcdoffset1_2_cgb04c_out00.gbc
 cgb04c dma/dma_dst_wrap_1_cgb04c_out1.gbc
-cgb04c dma/dma_hiram_read_cgb04c_out7.gbc
 cgb04c dma/dma_hiram_read_result_cgb04c_out1.gbc
-cgb04c dma/dma_oam_read_cgb04c_out7.gbc
 cgb04c dma/dma_src_wrap_cgb04c_out1.gbc
 cgb04c dma/dma_vram_read_cgb04c_out7.gbc
 cgb04c dma/gdma_cycles_2xshort_scx5_ds_1_cgb04c_out3.gbc

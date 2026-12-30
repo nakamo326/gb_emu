@@ -337,7 +337,7 @@ fn build_hdma_halt_rom(rng: &mut Rng) -> Vec<u8> {
         code.extend(std::iter::repeat_n(0, rng.below(40) as usize));
         match rng.below(9) {
             0..=1 => {
-                let src = rng.pick(&[0xC0u8, 0x40, 0xFF]);
+                let src = rng.pick(&[0xC0u8, 0x40]);
                 code.extend(ldh(0x51, src));
                 code.extend(ldh(0x52, rng.byte()));
                 code.extend(ldh(0x55, 0x80 | rng.byte()));
@@ -589,7 +589,7 @@ fn hdma_block_copy_matches_bytewise_transfer() {
 
         let lcd_cycles = rng.below(114); // LCD OFF / Mode 2 / Mode 3 / Mode 0 のいずれかで転送する
         let (vbk, svbk) = (rng.byte(), rng.byte());
-        // 転送元は全アドレス空間、転送先は VRAM 末尾を超える場合も含む
+        // 転送元は 0xE000 以上（WRAM のエコー）、転送先は VRAM 末尾を超える場合も含む
         let (src, dst) = (rng.next() as u16 & 0xFFF0, rng.next() as u16 & 0x1FF0);
         let blocks = 1 + if rng.below(4) == 0 { rng.below(128) } else { rng.below(8) } as u16;
         let seed = rng.next() as u64 | 1;
@@ -613,7 +613,8 @@ fn hdma_block_copy_matches_bytewise_transfer() {
         }
 
         for i in 0..blocks * 16 {
-            let byte = expected.read(src.wrapping_add(i));
+            let addr = src.wrapping_add(i);
+            let byte = expected.read(if addr >= 0xE000 { addr - 0x2000 } else { addr });
             expected.ppu.write(0x8000 | (dst + i), byte);
         }
         for (reg, val) in [(0xFF51, src >> 8), (0xFF52, src), (0xFF53, dst >> 8), (0xFF54, dst)] {
