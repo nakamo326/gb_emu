@@ -9,6 +9,7 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub mod apu;
 pub mod bus;
 pub mod cpu;
 pub mod dma;

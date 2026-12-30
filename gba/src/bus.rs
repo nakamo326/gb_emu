@@ -20,6 +20,7 @@ use alloc::vec;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
+use crate::apu::Apu;
 use crate::dma::Dma;
 #[cfg(not(feature = "alloc"))]
 use crate::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
@@ -84,6 +85,7 @@ pub struct Bus {
     pub backup: Backup,
 
     pub ppu: Ppu,
+    pub apu: Apu,
     pub dma: Dma,
     pub timers: Timers,
 
@@ -101,8 +103,6 @@ pub struct Bus {
     pub(crate) pending_cycles: u32,
     /// バッチ実行中に即時同期が必要な I/O 書き込み（DMA/Timer/IRQ/HALT）が起きたフラグ
     pub(crate) batch_break: bool,
-    /// APU 未実装のためサウンドレジスタ (0x60-0xAF) は RAM バッキングで代用
-    sound_regs: [u8; 0x50],
 }
 
 #[inline(always)]
@@ -183,6 +183,7 @@ impl Bus {
             rom,
             backup: Backup::new(save, kind),
             ppu,
+            apu: Apu::new(),
             dma: Dma::new(),
             timers: Timers::new(),
             keys: 0,
@@ -195,7 +196,6 @@ impl Bus {
             halt_request: false,
             pending_cycles: 0,
             batch_break: false,
-            sound_regs: [0; 0x50],
         }
     }
 
@@ -205,7 +205,28 @@ impl Bus {
         let cyc = self.pending_cycles;
         if cyc != 0 {
             self.pending_cycles = 0;
-            self.if_ |= self.timers.step(cyc);
+            self.step_timers(cyc);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn step_timers(&mut self, cycles: u32) {
+        self.if_ |= self.timers.step(cycles);
+        if self.timers.overflows != [0; 2] {
+            self.advance_direct_sound();
+        }
+    }
+
+    fn advance_direct_sound(&mut self) {
+        for (timer, n) in core::mem::take(&mut self.timers.overflows).into_iter().enumerate() {
+            for _ in 0..n {
+                let refill = self.apu.timer_overflow(timer);
+                for fifo in 0..2 {
+                    if refill & 1 << fifo != 0 {
+                        self.dma.trigger_fifo(fifo);
+                    }
+                }
+            }
         }
     }
 
@@ -571,10 +592,7 @@ impl Bus {
         let off = (addr & 0x3FF) as usize;
         match off {
             0x000..=0x056 => self.ppu.read_io(off),
-            0x060..=0x0AE => {
-                let i = off - 0x60;
-                self.sound_regs[i] as u16 | (self.sound_regs[i + 1] as u16) << 8
-            }
+            0x060..=0x0AE => self.apu.read_io(off),
             0x0B0..=0x0DE => self.dma.read_io(off),
             0x100..=0x10E => {
                 self.flush_timers();
@@ -597,15 +615,7 @@ impl Bus {
         let off = (addr & 0x3FF) as usize;
         match off {
             0x000..=0x056 => self.ppu.write_io(off, val, mask),
-            0x060..=0x0AE => {
-                let i = off - 0x60;
-                if mask & 0x00FF != 0 {
-                    self.sound_regs[i] = val as u8;
-                }
-                if mask & 0xFF00 != 0 {
-                    self.sound_regs[i + 1] = (val >> 8) as u8;
-                }
-            }
+            0x060..=0x0AE => self.apu.write_io(off, val, mask),
             0x0B0..=0x0DE => {
                 self.dma.write_io(off, val, mask);
                 if self.dma.pending_mask != 0 {
@@ -670,8 +680,12 @@ impl Bus {
             self.dma.clear_pending(idx);
             let mut ch = self.dma.ch[idx];
             let ctrl = ch.cnt;
-            let unit: u32 = if ctrl & 0x0400 != 0 { 4 } else { 2 };
-            let dst_step = step_of((ctrl >> 5) & 3, unit);
+            let fifo = ch.is_fifo(idx);
+            if fifo {
+                ch.remaining = 4;
+            }
+            let unit: u32 = if fifo || ctrl & 0x0400 != 0 { 4 } else { 2 };
+            let dst_step = if fifo { 0 } else { step_of((ctrl >> 5) & 3, unit) };
             let src_step = step_of((ctrl >> 7) & 3, unit);
             let mut src = ch.src & !(unit - 1);
             let mut dst = ch.dst & !(unit - 1);

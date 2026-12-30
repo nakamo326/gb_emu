@@ -35,8 +35,8 @@ fn static_memory_layout_and_scanline_execution() {
     // 構造体フットプリントが DTCM に十分余裕をもって収まることを検証
     assert!(core::mem::size_of::<Cpu>() <= 256);
     assert!(core::mem::size_of::<Ppu>() <= 2560);
-    assert!(core::mem::size_of::<Bus>() <= 3072);
-    assert!(core::mem::size_of::<Gba>() <= 3328);
+    assert!(core::mem::size_of::<Bus>() <= 7168);
+    assert!(core::mem::size_of::<Gba>() <= 7424);
 
     // 外部静的メモリを模倣（実機では DTCM / OCRAM2 の #[link_section] static mut）
     let mem = GbaMemory {

@@ -1,6 +1,7 @@
 //! HLE BIOS: 実 BIOS 非搭載時の SWI 実装。
 //!
-//! 主要な関数のみ実装し、未実装の SWI は no-op（Sound 系、MultiBoot 等）。IntrWait 系は BIOS 割り込みフラグ (0x03007FF8) の
+//! 未実装の SWI は no-op（SoundDriver 系、MultiBoot 等）。市販ゲームのサウンドドライバは
+//! ROM 側にあり、BIOS の音の関数では SoundBias と MidiKey2Freq だけを使う。IntrWait 系は BIOS 割り込みフラグ (0x03007FF8) の
 //! 規約に従う: ユーザーハンドラがフラグを立て、ここで照合・クリアする。
 
 use super::Cpu;
@@ -46,6 +47,13 @@ pub(super) fn execute(cpu: &mut Cpu, bus: &mut Bus, num: u32) {
         0x16 => diff8_unfilter(cpu, bus, false),
         0x17 => diff8_unfilter(cpu, bus, true),
         0x18 => diff16_unfilter(cpu, bus),
+        0x19 => {
+            // SoundBias: レベルだけを変え、上位ビット（分解能）は残す
+            let level = if cpu.regs[0] != 0 { 0x200 } else { 0 };
+            let val = bus.read16(0x0400_0088) & 0xFC00 | level;
+            bus.write16(0x0400_0088, val);
+        }
+        0x1F => midi_key_to_freq(cpu, bus),
         _ => {}
     }
 }
@@ -121,6 +129,14 @@ fn intr_wait(cpu: &mut Cpu, bus: &mut Bus, discard_old: bool, mask: u16) {
     }
     cpu.intr_wait_mask = Some(mask);
     cpu.halted = true;
+}
+
+/// r0 = WaveData（+4 に基準の周波数）、r1 = キー、r2 = 半音の 1/256。
+/// キー 180 で WaveData の値そのものになり、1 オクターブ下がるごとに半分になる
+fn midi_key_to_freq(cpu: &mut Cpu, bus: &mut Bus) {
+    let base = bus.read32(cpu.regs[0].wrapping_add(4)) as f64;
+    let key = (cpu.regs[1] & 0xFF) as f64 + (cpu.regs[2] & 0xFF) as f64 / 256.0;
+    cpu.regs[0] = (base * libm::exp2((key - 180.0) / 12.0)) as u32;
 }
 
 fn div(cpu: &mut Cpu, num: i32, den: i32) {

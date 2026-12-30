@@ -1,5 +1,5 @@
 //! タイマー 4 本（プリスケーラ / カスケード / IRQ）。
-//! サウンド FIFO 連携は APU 未実装のため持たない。
+//! タイマー 0 と 1 のオーバーフローは Direct Sound の再生も進める。
 
 #[derive(Default, Clone, Copy)]
 struct Timer {
@@ -16,11 +16,13 @@ pub struct Timers {
     t: [Timer; 4],
     /// 有効なタイマーのビットマスク (bit0..3)。全停止時は O(1) スキップする
     pub active_mask: u8,
+    /// タイマー 0 と 1 がオーバーフローした回数。APU へ渡したら 0 に戻す
+    pub(crate) overflows: [u32; 2],
 }
 
 impl Timers {
     pub fn new() -> Self {
-        Self { t: [Timer::default(); 4], active_mask: 0 }
+        Self { t: [Timer::default(); 4], active_mask: 0, overflows: [0; 2] }
     }
 
     /// 次のタイマーオーバーフロー（IRQ またはカスケード発火）までの残りサイクル数を返す。
@@ -91,6 +93,9 @@ impl Timers {
                 }
             }
             prev_overflows = overflows;
+            if let Some(n) = self.overflows.get_mut(i) {
+                *n += overflows;
+            }
         }
         irq
     }

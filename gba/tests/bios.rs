@@ -110,3 +110,29 @@ fn register_ram_reset_clears_io() {
         assert_eq!(gba.bus.read16(0x0400_0000 + reg), 0, "{reg:03X}");
     }
 }
+
+#[test]
+fn midi_key_to_freq_halves_per_octave() {
+    let data = [0, 0, 0, 0, 0, 0, 0, 0x40];
+    for (key, fine, want) in [(180, 0, 0x4000_0000), (168, 0, 0x2000_0000), (60, 0, 0x10_0000)] {
+        assert_eq!(swi(0x1F, &data, key, fine).cpu.regs[0], want);
+    }
+    // 半音の半分 (128/256) だけ上げる: 2^20 * 2^(0.5/12)
+    let got = swi(0x1F, &data, 60, 128).cpu.regs[0];
+    assert_eq!(got, (1048576.0 * 2f64.powf(0.5 / 12.0)) as u32);
+}
+
+#[test]
+fn sound_bias_keeps_resolution_bits() {
+    let mut gba = Gba::new(vec![], None);
+    gba.bus.write16(0x0400_0088, 0x4000);
+    gba.bus.write32(IWRAM, 0xEF19_0000);
+    gba.bus.write32(IWRAM + 4, 0xEF19_0000);
+    gba.cpu.regs[15] = IWRAM;
+    gba.cpu.regs[0] = 1;
+    gba.cpu.step(&mut gba.bus);
+    assert_eq!(gba.bus.read16(0x0400_0088), 0x4200);
+    gba.cpu.regs[0] = 0;
+    gba.cpu.step(&mut gba.bus);
+    assert_eq!(gba.bus.read16(0x0400_0088), 0x4000);
+}

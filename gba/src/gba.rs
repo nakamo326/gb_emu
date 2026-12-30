@@ -92,7 +92,8 @@ impl Gba {
         };
 
         self.bus.dma_service();
-        self.bus.if_ |= self.bus.timers.step(cycles);
+        self.bus.apu.step(cycles);
+        self.bus.step_timers(cycles);
         let ev = step_ppu(&mut self.bus.ppu, cycles);
         self.apply_ppu_events(ev)
     }
@@ -115,7 +116,7 @@ impl Gba {
     ///
     /// PPU の次イベント（HBlank 開始 / ライン終端）およびタイマーの次オーバーフロー境界まで
     /// CPU を一括実行し、境界や状態変化時（DMA/Timer/IRQ/HALT）のみ周辺を更新する。
-    /// 挙動は [`Gba::step`] の 1 命令刻み実行と完全一致する。
+    /// 挙動は、音のレジスタが効く時刻（[`crate::apu`]）を除き、[`Gba::step`] の 1 命令刻み実行と一致する。
     #[cfg(not(feature = "scanline-only"))]
     pub fn run_frame(&mut self) {
         self.run_frame_inner(|ppu, cycles| ppu.step(cycles));
@@ -165,11 +166,13 @@ impl Gba {
                 if dist > 16 {
                     // step() の 16 サイクル刻みと同じ余りになるよう 16 の倍数で境界直前までワープ
                     let warp = ((dist - 1) >> 4) << 4;
-                    self.bus.if_ |= self.bus.timers.step(warp);
+                    self.bus.apu.step(warp);
+                    self.bus.step_timers(warp);
                     self.bus.ppu.advance_no_event(warp);
                 }
                 // 境界を踏む 1 ステップ（16 サイクル）
-                self.bus.if_ |= self.bus.timers.step(16);
+                self.bus.apu.step(16);
+                self.bus.step_timers(16);
                 let ev = step_ppu(&mut self.bus.ppu, 16);
                 if self.apply_ppu_events(ev) {
                     return;
@@ -185,7 +188,8 @@ impl Gba {
             {
                 let cycles = self.cpu.step(&mut self.bus);
                 self.bus.dma_service();
-                self.bus.if_ |= self.bus.timers.step(cycles);
+                self.bus.apu.step(cycles);
+                self.bus.step_timers(cycles);
                 let ev = step_ppu(&mut self.bus.ppu, cycles);
                 if self.apply_ppu_events(ev) {
                     return;
@@ -206,6 +210,7 @@ impl Gba {
 
             // バッチ終了後に DMA / Timer / PPU を一括同期
             self.bus.dma_service();
+            self.bus.apu.step(elapsed);
             self.bus.flush_timers();
             let ev = step_ppu(&mut self.bus.ppu, elapsed);
             if self.apply_ppu_events(ev) {
