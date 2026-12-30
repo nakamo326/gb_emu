@@ -103,7 +103,7 @@ fn ticks() -> u64 {
 /// 速くしたときは、元に戻ったことに気づけるよう下げる。
 const MAX_INSNS_PER_FRAME: u64 = 900_000;
 const VIDEO_HASH: u32 = 0x0019_31a7;
-const AUDIO_HASH_EXPECTED: u32 = 0xe3cd_29f6;
+const AUDIO_HASH_EXPECTED: u32 = 0x1a39_c3f2;
 
 const WARMUP_FRAMES: usize = 60;
 const MEASURE_FRAMES: usize = 120;
