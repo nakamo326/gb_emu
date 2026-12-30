@@ -9,7 +9,6 @@
 //! | モード 3 の長さは M-cycle 単位で、行の途中で SCX やスプライトを変えても変わらない | mealybug-tearoom-tests |
 //! | 行の途中のレジスタ変更は M-cycle (4 画素) 単位で反映し、タイル取得の途中の状態は再現しない | mealybug-tearoom-tests、cgb-acid-hell |
 //! | CGB で、VBlank か LY=LYC の割り込みで HALT から起きる時刻が 1 M-cycle 早いことがある | gambatte `halt` の `m1int_ly_2` / `lycirq_m2stat_2` |
-//! | DMG で、HBlank 割り込みが IF に見える直前に HALT に入ると、実機では起きるのが 1 M-cycle 遅れることがある | gambatte `halt` の `scx3_2b` |
 //! | 倍速では、LY の変化とモード 2 の割り込みが LY=LYC と同時で、PPU の割り込みが IF に見えると同時に受け付けられ、CGB の LYC への書き込みもすぐ効く。実機では、いずれも 1 M-cycle（倍速）ずれるとみられる | gambatte の `_ds` 系 |
 //! | DMG で WX=166 のとき、次の行全体が Window になる不具合がない | gambatte `window` の `wxA6` |
 //! | 始まった Window の WX をもう一度通ると 1 画素ずれる不具合がない | mealybug-tearoom-tests `m3_wx_4_change` / `m3_wx_5_change` |
@@ -43,6 +42,7 @@
 //! | HALT からタイマー・シリアル・Joypad の割り込みで起きるときは、1 M-cycle 余分にかかる | gambatte `tima` |
 //! | VBlank の最後の 1 M-cycle は、STAT にモード 0 が見える | gambatte `ly0` の `lycint152_ly0stat`、`enable_display` の `frame1_m2stat_count` |
 //! | LY が変わる 1 M-cycle の間は、LYC がどの値でも LY=LYC にならない。153 行目では、LY が 0 に戻ってから LYC と比べられるまでにも間がある。LY の 153 が 1 M-cycle 長く見えるものとして、割り込みの時刻だけを合わせる | gambatte `lycEnable` / `ly0` / `lycint_lycflag` |
+//! | HBlank 割り込みを受け付ける時刻は、モード 3 の長さの端数・機種・HALT 中かどうかの組で決まる。端数があれば 1 M-cycle 遅れるものとして扱う | gambatte `halt` / `m0enable` / `m2int_m0irq` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!
