@@ -637,7 +637,7 @@ impl<C: CartridgeBus> Mmu<C> {
                 // LCDC は LCD の ON/OFF が変わらない限り、次の描画で参照されるだけ
                 0xFF40 => (self.ppu.lcdc() ^ val) & 0x80 == 0,
                 0xFF41 => !self.ppu.stat_write_affects_events(val),
-                0xFF45 => !self.ppu.lyc_write_raises_irq(val),
+                0xFF45 => self.ppu.lyc_write_is_stable(val),
                 0xFF69 | 0xFF6B => self.ppu.palette_ram_lock_is_stable(),
                 _ => io_bit(&IO_WRITE_STABLE, addr),
             };

@@ -370,6 +370,17 @@ impl OamScanBlock {
     }
 }
 
+/// CGB の STAT と LYC への書き込みのうち、まだ効いていないもの。
+#[derive(Clone, Copy)]
+enum LateWrite {
+    /// 行の境目と同じ M-cycle に書かれた STAT。[`Ppu::write_misses_line_event`] を参照
+    Stat(u8),
+    /// LYC。書いた M-cycle の終わりに効く
+    Lyc(u8),
+    /// LY と同時に、今の行から次の行の番号へ変えた LYC。LY=LYC が途切れないので割り込みにならない（DMG でも起きる）
+    LycFollowsLy,
+}
+
 /// 即値オフセットで届くよう、大きな配列は末尾に置く（[`crate::mmu::Mmu`] と同じ理由）。
 #[repr(C)]
 pub struct Ppu {
@@ -452,8 +463,8 @@ pub struct Ppu {
     lyc_compare_delay: bool,
     /// 行末の 1 M-cycle の間、モード 2 の要因が割り込み線を立てているか
     mode2_line: bool,
-    /// 行の境目と同じ M-cycle に書かれた STAT か LYC の番地と値。[`Self::write_misses_line_event`] を参照
-    late_write: Option<(u16, u8)>,
+    /// 次に [`Self::emulate_cycle`] で進めたときに反映する書き込み
+    late_write: Option<LateWrite>,
     /// LCD を止めてから経過した行数（LCD 動作中は 0）
     off_lines: u8,
     /// LCD ON 直後の行の、モード 3 が終わるまでの間か。OAM 走査は行われず、その間は CPU からモード 0 に見える
@@ -730,14 +741,12 @@ impl Ppu {
                 }
             }
             0xFF40 => self.write_lcdc(val),
-            0xFF41 | 0xFF45 if self.write_misses_line_event() => {
-                if addr == 0xFF41 {
-                    self.stat_irq |= self.late_mode2_enable_raises_irq(val);
-                    // モード 1 と 2 の割り込みの有効・無効だけは間に合う（gambatte の `m1irq_disable` と `late_enable_ly0` による推定）
-                    const IN_TIME: u8 = VBLANK_INT | OAM_SCAN_INT;
-                    self.stat = (self.stat & !IN_TIME) | (val & IN_TIME);
-                }
-                self.late_write = Some((addr, val));
+            0xFF41 if self.write_misses_line_event() => {
+                self.stat_irq |= self.late_mode2_enable_raises_irq(val);
+                // モード 1 と 2 の割り込みの有効・無効だけは間に合う（gambatte の `m1irq_disable` と `late_enable_ly0` による推定）
+                const IN_TIME: u8 = VBLANK_INT | OAM_SCAN_INT;
+                self.stat = (self.stat & !IN_TIME) | (val & IN_TIME);
+                self.late_write = Some(LateWrite::Stat(val));
             }
             0xFF41 => {
                 self.stat_irq |= self.stat_write_raises_irq(val);
@@ -762,14 +771,8 @@ impl Ppu {
                 }
             }
             0xFF44 => {}
-            0xFF45 => {
-                self.stat_irq |= self.lyc_write_raises_irq(val);
-                self.lyc = val;
-                if self.lcdc & PPU_ENABLE != 0 {
-                    self.compare_lyc();
-                    self.stat_line = self.stat_level(self.stat, self.matches_lyc(self.lyc));
-                }
-            }
+            0xFF45 if self.delays_lyc_write() => self.late_write = Some(LateWrite::Lyc(val)),
+            0xFF45 => self.stat_irq |= self.set_lyc(val),
             0xFF47 => {
                 self.bgp = val;
                 self.update_dmg_bgp();
@@ -1612,22 +1615,65 @@ impl Ppu {
             && !self.stat_level(val, self.matches_lyc(self.lyc))
     }
 
-    /// 行の境目の後で、待たせていた書き込みを反映する。`was_high` は、境目の前の割り込み線。
+    /// 行の境目の割り込みを判定し、待たせていた書き込みを反映する。
     #[cold]
-    fn apply_late_write(&mut self, addr: u16, val: u8, was_high: bool) {
+    fn update_stat_line_with_late_write(&mut self, pulse: u8, late: LateWrite) {
         self.late_write = None;
-        if addr == 0xFF41 {
-            self.stat = (self.stat & LYC_EQ_LY) | (val & 0x78);
-        } else {
-            self.lyc = val;
+        let was_high = self.stat_line;
+        if matches!(late, LateWrite::LycFollowsLy) {
+            self.stat_line |= self.stat & LYC_EQ_LY_INT != 0;
+            return self.update_stat_line(pulse);
+        }
+        self.update_stat_line(pulse);
+        match late {
+            LateWrite::Stat(val) => self.stat = (self.stat & LYC_EQ_LY) | (val & 0x78),
+            LateWrite::Lyc(val) => self.lyc = val,
+            LateWrite::LycFollowsLy => {}
         }
         self.stat_line |= was_high;
         self.update_stat_line(0);
     }
 
+    /// 行の境目以外で、待たせていた LYC への書き込みを反映する。
+    #[cold]
+    fn apply_late_lyc_write(&mut self) {
+        if let Some(LateWrite::Lyc(val)) = self.late_write {
+            self.late_write = None;
+            if self.set_lyc(val) {
+                self.irqs_visible |= STAT_IRQ;
+            }
+        }
+    }
+
+    /// CGB では、LYC への書き込みが DMG より 1 M-cycle 遅れて効く（gambatte の `lycEnable` で、名前に `ff45` が付く
+    /// ROM の DMG と CGB の期待値の差による推定）。倍速では再現しない。
+    fn delays_lyc_write(&self) -> bool {
+        self.cgb_mode && !self.double_speed && self.lcdc & PPU_ENABLE != 0
+    }
+
+    /// LYC を変え、割り込み線が立ち上がったら true を返す。
+    fn set_lyc(&mut self, val: u8) -> bool {
+        let raises_irq = self.lyc_write_raises_irq(val);
+        if self.lyc == self.ly && val == self.ly + 1 && self.lyc_released() {
+            // gambatte の `ff45_enable_weirdpoint` と `lyc153_late_ff45_enable` による推定
+            self.late_write = Some(LateWrite::LycFollowsLy);
+        }
+        self.lyc = val;
+        if self.lcdc & PPU_ENABLE != 0 {
+            self.compare_lyc();
+            self.stat_line = self.stat_level(self.stat, self.matches_lyc(val));
+        }
+        raises_irq
+    }
+
     /// LYC へ `val` を書くと割り込み線が立ち上がるか。
-    pub fn lyc_write_raises_irq(&self, val: u8) -> bool {
+    fn lyc_write_raises_irq(&self, val: u8) -> bool {
         !self.stat_line && self.stat_level(self.stat, self.matches_lyc(val))
+    }
+
+    /// LYC へ `val` を書く時刻が 1 命令の中でずれても、結果が変わらないか。
+    pub fn lyc_write_is_stable(&self, val: u8) -> bool {
+        if self.delays_lyc_write() { self.lyc == val } else { !self.lyc_write_raises_irq(val) }
     }
 
     /// CPU が受け付けるようになった割り込みを、IF のビットで取り出す。
@@ -1723,11 +1769,11 @@ impl Ppu {
     pub fn emulate_cycle(&mut self) -> bool {
         self.accept_visible_irqs();
         self.cycle -= 1;
-        if self.cycle > 0 {
-            return false;
+        let is_vsync = self.cycle == 0 && self.step_mode();
+        if self.late_write.is_some() {
+            self.apply_late_lyc_write();
         }
-
-        self.step_mode()
+        is_vsync
     }
 
     /// モード遷移・描画・割り込み要求の本体。
@@ -1827,10 +1873,9 @@ impl Ppu {
                 self.hblank_trigger = true;
             }
         }
-        let was_high = self.stat_line;
-        self.update_stat_line(pulse);
-        if let Some((addr, val)) = self.late_write {
-            self.apply_late_write(addr, val, was_high);
+        match self.late_write {
+            None => self.update_stat_line(pulse),
+            Some(late) => self.update_stat_line_with_late_write(pulse, late),
         }
         if self.irqs_visible != 0 && (self.double_speed || hblank_irq) {
             // 倍速では、IF に見える時刻と受け付ける時刻をまだ分けていない
@@ -2946,19 +2991,51 @@ mod tests {
         assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 2));
     }
 
+    /// LYC への書き込みは、DMG ではすぐ、CGB では 1 M-cycle 進めたときに効く。
     #[test]
-    fn lyc_write_updates_flag_and_irq_immediately() {
-        let mut ppu = lcd_on();
-        ppu.cgb_mode = true;
-        ppu.write(0xFF45, 7);
-        ppu.write(0xFF41, LYC_EQ_LY_INT);
-        assert!(!ppu.stat_irq);
-        ppu.write(0xFF45, 0);
-        assert!(core::mem::take(&mut ppu.stat_irq));
-        assert_ne!(ppu.read(0xFF41) & LYC_EQ_LY, 0);
-        // 線が立ったままの再書き込みでは割り込まない
-        ppu.write(0xFF45, 0);
-        assert!(!ppu.stat_irq);
+    fn lyc_write_updates_flag_and_irq() {
+        for cgb in [false, true] {
+            let mut ppu = lcd_on();
+            ppu.cgb_mode = cgb;
+            ppu.write(0xFF45, 7);
+            ppu.emulate_cycle();
+            ppu.write(0xFF41, LYC_EQ_LY_INT);
+            ppu.take_irqs(false);
+
+            ppu.write(0xFF45, 0);
+            assert_eq!(ppu.read(0xFF41) & LYC_EQ_LY != 0, !cgb);
+            assert_eq!(ppu.take_irqs(false), if cgb { 0 } else { STAT_IRQ });
+            ppu.emulate_cycle();
+            assert_ne!(ppu.read(0xFF41) & LYC_EQ_LY, 0);
+            assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (if cgb { STAT_IRQ } else { 0 }, 0));
+            assert_eq!(count_stat_irqs(&mut ppu, 1), cgb as u32);
+            // 線が立ったままの再書き込みでは割り込まない
+            ppu.write(0xFF45, 0);
+            assert_eq!(count_stat_irqs(&mut ppu, 3), 0);
+        }
+    }
+
+    /// LY と同時に LYC を今の行から次の行へ変えると、LY=LYC が途切れないので割り込みは起きない。
+    #[test]
+    fn lyc_that_follows_ly_does_not_raise_irq() {
+        // 2 行目が始まる `left` M-cycle 前に、LYC を `from` から `to` に変えたときの割り込みの数
+        let irqs = |cgb, left: u32, from, to| {
+            let mut ppu = lcd_on();
+            ppu.cgb_mode = cgb;
+            ppu.write(0xFF45, from);
+            ppu.write(0xFF41, LYC_EQ_LY_INT);
+            advance_one_by_one(&mut ppu, 114 * 2 - left);
+            ppu.take_irqs(false);
+            ppu.write(0xFF45, to);
+            ppu.take_irqs(false);
+            count_stat_irqs(&mut ppu, left + 2)
+        };
+        for (cgb, same_time) in [(false, 1), (true, 2)] {
+            assert_eq!(irqs(cgb, same_time + 1, 1, 2), 1, "LY より早く変える");
+            assert_eq!(irqs(cgb, same_time, 1, 2), 0, "LY と同時に変える");
+            assert_eq!(irqs(cgb, same_time, 99, 2), 1, "もとの LYC が今の行と違う");
+        }
+        assert_eq!(irqs(true, 1, 1, 2), 1, "CGB では、境目の後で効く書き込みが割り込みを起こす");
     }
 
     #[test]
