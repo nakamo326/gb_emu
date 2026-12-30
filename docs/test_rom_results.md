@@ -99,7 +99,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `div` | 2 / 2 | 6 / 6 |
 | `dma` | – | 141 / 229 |
 | `dmgpalette_during_m3` | 14 / 17 | – |
-| `enable_display` | 51 / 68 | 87 / 116 |
+| `enable_display` | 50 / 68 | 86 / 116 |
 | `halt` | 65 / 75 | 61 / 83 |
 | `irq_precedence` | 14 / 20 | 29 / 44 |
 | `lcd_offset` | – | 38 / 62 |
@@ -139,4 +139,4 @@ Pixels that differ from the reference image, out of 23,040.
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 184 / 203 | 235 / 273 |
-| **Total** | **1333 / 1873** | **2210 / 3349** |
+| **Total** | **1332 / 1873** | **2209 / 3349** |

@@ -349,9 +349,7 @@ pub struct Ppu {
     drawn: u8,
     /// この行でモード 3 が最短より延びる M-cycle 数
     drawing_extra: u8,
-    /// この行のモード 3 の最短の M-cycle 数
-    drawing_base: u8,
-    /// そのうち、SCX の端数とスプライトによる分（ドット数）
+    /// モード 3 が最短より延びる分のうち、SCX の端数とスプライトによるドット数
     fetch_dots: u8,
     /// `sprite_dots` を計算したときの SCX の端数。OAM が変わったら無効値 `u8::MAX` にする
     sprite_dots_fine_x: u8,
@@ -477,7 +475,6 @@ impl Ppu {
             window_triggered: false,
             drawn: 0,
             drawing_extra: 0,
-            drawing_base: MIN_DRAWING_CYCLES,
             double_speed: false,
             half_elapsed: false,
             splits_line_end: false,
@@ -837,7 +834,7 @@ impl Ppu {
             Mode::Drawing => (self.drawing_cycles() - self.cycle) as i32,
             _ => -(self.cycle as i32),
         };
-        let mut x = (elapsed + self.first_line_lead() as i32) * 4 - FIRST_PIXEL_DOTS - self.fine_x() as i32;
+        let mut x = elapsed * 4 - FIRST_PIXEL_DOTS - self.fine_x() as i32;
         // 左から順に、スプライトのタイルを読む間だけ出力が止まる
         let mut sprites = self.sprite_buffer.clone();
         sprites.sort_unstable_by_key(|s| s.x);
@@ -956,13 +953,6 @@ impl Ppu {
         self.drawn = end;
     }
 
-    /// LCD ON 直後の行だけ、モード 3 で画素を出し始めるのが早い M-cycle 数。長さもこの分だけ短い（gambatte の
-    /// `enable_display` と `lcd_offset` による推定）。倍速では再現しない。
-    #[inline(always)]
-    fn first_line_lead(&self) -> u8 {
-        (self.first_line && !self.double_speed) as u8
-    }
-
     pub fn set_double_speed(&mut self, on: bool) {
         self.double_speed = on;
     }
@@ -970,7 +960,7 @@ impl Ppu {
     /// この行のモード 3 の M-cycle 数（内部のモードが変わってから）。
     #[inline(always)]
     fn drawing_cycles(&self) -> u8 {
-        self.drawing_base + self.drawing_extra
+        MIN_DRAWING_CYCLES + self.drawing_extra
     }
 
     #[inline(always)]
@@ -1649,7 +1639,6 @@ impl Ppu {
                 self.collect_sprites(self.ly);
                 self.mode = Mode::Drawing;
                 self.fetch_dots = self.count_fetch_dots();
-                self.drawing_base = MIN_DRAWING_CYCLES - self.first_line_lead();
                 self.drawing_extra = self.extra_dots() / 4;
                 self.cycle = self.drawing_cycles();
             }
