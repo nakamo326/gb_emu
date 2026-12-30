@@ -509,24 +509,8 @@ impl<C: CartridgeBus> Mmu<C> {
         self.write(0xFF05, 0x00);
         self.write(0xFF06, 0x00);
         self.write(0xFF07, 0x00);
-        // APU（Boot ROM 完了時点で既に電源 ON 済みなので初回 DIV-APU スキップは起こさない）
-        self.apu.write_nr52(0xF1, false);
-        self.write(0xFF25, 0xF3);
-        self.write(0xFF24, 0x77);
-        self.write(0xFF10, 0x80);
-        self.write(0xFF11, 0xBF);
-        self.write(0xFF12, 0xF3);
-        self.write(0xFF14, 0xBF);
-        self.write(0xFF16, 0x3F);
-        self.write(0xFF17, 0x00);
-        self.write(0xFF19, 0xBF);
-        self.write(0xFF1A, 0x7F);
-        self.write(0xFF1B, 0xFF);
-        self.write(0xFF1C, 0x9F);
-        self.write(0xFF1E, 0xBF);
-        self.write(0xFF21, 0x00);
-        self.write(0xFF22, 0x00);
-        self.write(0xFF23, 0xBF);
+        // APU
+        self.apu.apply_boot_state(true);
         // 割り込み
         self.if_ = 0xE1;
         self.ie = 0x00;
@@ -547,23 +531,7 @@ impl<C: CartridgeBus> Mmu<C> {
         self.write(0xFF06, 0x00); // TMA
         self.write(0xFF07, 0x00); // TAC
         // APU
-        self.write(0xFF26, 0xF1); // NR52: 電源ON、CH1有効
-        self.write(0xFF25, 0xF3); // NR51: パンニング
-        self.write(0xFF24, 0x77); // NR50: マスターボリューム
-        self.write(0xFF10, 0x80); // NR10: Sweep
-        self.write(0xFF11, 0xBF); // NR11: Duty/Length
-        self.write(0xFF12, 0xF3); // NR12: Envelope
-        self.write(0xFF14, 0xBF); // NR14: Freq high + trigger
-        self.write(0xFF16, 0x3F); // NR21
-        self.write(0xFF17, 0x00); // NR22
-        self.write(0xFF19, 0xBF); // NR24
-        self.write(0xFF1A, 0x7F); // NR30: CH3 DAC
-        self.write(0xFF1B, 0xFF); // NR31: Length
-        self.write(0xFF1C, 0x9F); // NR32: Level
-        self.write(0xFF1E, 0xBF); // NR34
-        self.write(0xFF21, 0x00); // NR42: Envelope
-        self.write(0xFF22, 0x00); // NR43: Frequency
-        self.write(0xFF23, 0xBF); // NR44
+        self.apu.apply_boot_state(false);
         // 割り込み
         self.if_ = 0xE1;
         self.ie = 0x00;
@@ -740,7 +708,12 @@ impl<C: CartridgeBus> Mmu<C> {
                         != 0;
                 self.apu.write_nr52(val, div_apu_high);
             }
-            0xFF10..=0xFF3F => self.apu.write(addr, val),
+            0xFF10..=0xFF3F => {
+                let div_apu_edge = self.timer.counter().wrapping_add(1)
+                    & ((2048u32 << self.double_speed() as u32) - 1)
+                    == 0;
+                self.apu.write_with_div_edge(addr, val, div_apu_edge);
+            }
             0xFF46 => self.oam_dma.start(val),
             0xFF40..=0xFF4B | 0xFF4F | 0xFF68..=0xFF6C => {
                 self.ppu.write(addr, val);

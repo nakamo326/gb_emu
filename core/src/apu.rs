@@ -86,9 +86,11 @@ impl VolumeEnvelope {
         Self { initial_vol: 0, current_vol: 0, add: false, pace: 0, timer: 0 }
     }
 
-    fn reload(&mut self) {
+    fn reload(&mut self, next_is_envelope: bool) {
         self.current_vol = self.initial_vol;
-        self.timer = if self.pace == 0 { 8 } else { self.pace };
+        let base = if self.pace == 0 { 8 } else { self.pace };
+        // 次の DIV-APU ステップが Envelope クロック (step 7) のときにトリガーするとタイマーが +1 される
+        self.timer = base + next_is_envelope as u8;
     }
 
     /// Envelope をクロック（Frame Sequencer Step 7 で呼ぶ）
@@ -219,16 +221,19 @@ impl Channel1 {
     }
 
     /// Trigger (NR14 bit7 書き込み)
-    fn trigger(&mut self) {
+    fn trigger(&mut self, next_is_envelope: bool, sweep_clocked_this_cycle: bool) {
         self.enabled = self.envelope.dac_enabled();
         // 実機のトリガー後の初回ステップ遅延（+1 M-cycle）と、同一 M-cycle 末尾で tick が走る分（+1）を合わせて +2
         self.freq_timer = self.period + 2;
-        self.envelope.reload();
+        self.envelope.reload(next_is_envelope);
         // Sweep 初期化
         self.sweep_shadow = self.freq_val();
         let sweep_pace = (self.nr10 >> 4) & 0x07;
         let sweep_step = self.nr10 & 0x07;
-        self.sweep_timer = if sweep_pace == 0 { 8 } else { sweep_pace };
+        let base = if sweep_pace == 0 { 8 } else { sweep_pace };
+        // 実機では同じ M-cycle 前半の Sweep クロックより後に NR14 書き込みが走るため、
+        // 同一 M-cycle 末尾の clock_frame_sequencer() で 1 回分減算されるのを相殺する。
+        self.sweep_timer = base + sweep_clocked_this_cycle as u8;
         self.sweep_enabled = sweep_pace > 0 || sweep_step > 0;
         self.sweep_negate_used = false;
         // Sweep step != 0 なら即座にオーバーフローチェック
@@ -298,7 +303,14 @@ impl Channel1 {
         }
     }
 
-    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool) {
+    fn write(
+        &mut self,
+        addr: u16,
+        val: u8,
+        extra_length_clock: bool,
+        next_is_envelope: bool,
+        sweep_clocked_this_cycle: bool,
+    ) {
         match addr {
             0xFF10 => {
                 // 減算スイープ計算後に negate ビットをクリアすると即座にチャンネル無効化（実機仕様）
@@ -332,7 +344,7 @@ impl Channel1 {
                     self.enabled = false;
                 }
                 if val & 0x80 != 0 {
-                    self.trigger();
+                    self.trigger(next_is_envelope, sweep_clocked_this_cycle);
                 }
             }
             _ => {}
@@ -433,10 +445,10 @@ impl Channel2 {
         false
     }
 
-    fn trigger(&mut self) {
+    fn trigger(&mut self, next_is_envelope: bool) {
         self.enabled = self.envelope.dac_enabled();
         self.freq_timer = self.period + 2;
-        self.envelope.reload();
+        self.envelope.reload(next_is_envelope);
         self.update_out();
     }
 
@@ -447,7 +459,7 @@ impl Channel2 {
         }
     }
 
-    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool) {
+    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool, next_is_envelope: bool) {
         match addr {
             0xFF16 => {
                 self.nr21 = val;
@@ -474,7 +486,7 @@ impl Channel2 {
                     self.enabled = false;
                 }
                 if val & 0x80 != 0 {
-                    self.trigger();
+                    self.trigger(next_is_envelope);
                 }
             }
             _ => {}
@@ -803,11 +815,11 @@ impl Channel4 {
         false
     }
 
-    fn trigger(&mut self) {
+    fn trigger(&mut self, next_is_envelope: bool) {
         self.enabled = self.envelope.dac_enabled();
         self.lfsr = 0x7FFF;
         self.freq_timer = self.period;
-        self.envelope.reload();
+        self.envelope.reload(next_is_envelope);
         self.update_out();
     }
 
@@ -818,7 +830,7 @@ impl Channel4 {
         }
     }
 
-    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool) {
+    fn write(&mut self, addr: u16, val: u8, extra_length_clock: bool, next_is_envelope: bool) {
         match addr {
             0xFF20 => {
                 self.nr41 = val & 0x3F;
@@ -843,7 +855,7 @@ impl Channel4 {
                     self.enabled = false;
                 }
                 if val & 0x80 != 0 {
-                    self.trigger();
+                    self.trigger(next_is_envelope);
                 }
             }
             _ => {}
@@ -1446,7 +1458,45 @@ impl Apu {
         }
     }
 
+    /// Boot ROM 完了時点 (PC = 0x0100) の APU 状態を設定する。
+    ///
+    /// 実機の DMG / CGB Boot ROM は起動チャイムとして CH1 に
+    /// `NR11 = 0x80` (Duty 50%)・`NR12 = 0xF3`・`NR13 = 0xC1`・`NR14 = 0x87` (freq = 0x7C1, period = 63, Length 無効)
+    /// を書き込み、チャイム減衰後にゲームへ遷移する。
+    /// この時点で CH1 は有効のまま音量が 0 まで減衰しており、CH2/CH3/CH4 は未使用のまま。
+    pub fn apply_boot_state(&mut self, cgb_mode: bool) {
+        self.cgb_mode = cgb_mode;
+        // Boot ROM 完了時点で既に電源 ON 済みなので初回 DIV-APU スキップは起こさない
+        self.write_nr52(0x80, false);
+        self.write(0xFF25, 0xF3); // NR51
+        self.write(0xFF24, 0x77); // NR50
+        self.write(0xFF10, 0x80); // NR10
+        self.write(0xFF11, 0x80); // NR11: Duty 50%, Length = 0 (読み出し時は | 0x3F で 0xBF)
+        self.write(0xFF12, 0xF3); // NR12: Envelope 初期値 15, 減衰, pace 3
+        self.write(0xFF13, 0xC1); // NR13: チャイム最終音 (freq = 0x7C1, period = 63)
+        self.write(0xFF14, 0x87); // NR14: Trigger, Length 無効 (読み出し時は | 0xBF で 0xBF)
+        // Boot ROM 待機中にエンベロープが減衰し切っている
+        self.ch1.envelope.current_vol = 0;
+        // 起動完了時点の CH1 波形位相・タイマー・Frame Sequencer ステップ（gambatte 検証 ROM に合わせた）
+        if cgb_mode {
+            self.ch1.duty_pos = 0x80 | 6;
+            self.ch1.freq_timer = 37;
+            self.fs_step = 0;
+        } else {
+            self.ch1.duty_pos = 2;
+            self.ch1.freq_timer = 6;
+            self.fs_step = 1;
+        }
+        self.ch1.update_out();
+        self.refresh_mix();
+    }
+
     pub fn write(&mut self, addr: u16, val: u8) {
+        self.write_with_div_edge(addr, val, false);
+    }
+
+    /// APU レジスタへの書き込み。`div_apu_edge` はこの M-cycle 末尾で DIV-APU 立ち下がりエッジが起きるとき true。
+    pub fn write_with_div_edge(&mut self, addr: u16, val: u8, div_apu_edge: bool) {
         // NR52 と Wave RAM は電源 OFF でも書き込み可
         match addr {
             0xFF26 => {
@@ -1477,15 +1527,25 @@ impl Apu {
             return;
         }
 
-        // Length をクロックするのは偶数ステップ
+        // Length をクロックするのは偶数ステップ、Envelope はステップ 7、Sweep はステップ 2・6。
+        // 実機では CPU の書き込みは M-cycle 後半に起きるため、同じ M-cycle で DIV-APU 立ち下がりエッジが
+        // 起きるときはエッジ処理後のステップでトリガーされたものとして扱う。
         let extra_length_clock = self.fs_step & 1 != 0;
+        let next_is_envelope = self.fs_step == 7 || (div_apu_edge && self.fs_step == 6);
+        let sweep_clocked_this_cycle = div_apu_edge && (self.fs_step == 2 || self.fs_step == 6);
         match addr {
-            0xFF10..=0xFF14 => self.ch1.write(addr, val, extra_length_clock),
+            0xFF10..=0xFF14 => self.ch1.write(
+                addr,
+                val,
+                extra_length_clock,
+                next_is_envelope,
+                sweep_clocked_this_cycle,
+            ),
             0xFF15 => {}
-            0xFF16..=0xFF19 => self.ch2.write(addr, val, extra_length_clock),
+            0xFF16..=0xFF19 => self.ch2.write(addr, val, extra_length_clock, next_is_envelope),
             0xFF1A..=0xFF1E => self.ch3.write(addr, val, extra_length_clock, self.cgb_mode),
             0xFF1F => {}
-            0xFF20..=0xFF23 => self.ch4.write(addr, val, extra_length_clock),
+            0xFF20..=0xFF23 => self.ch4.write(addr, val, extra_length_clock, next_is_envelope),
             0xFF24 => {
                 self.nr50 = val;
                 self.update_gains();
@@ -2110,5 +2170,88 @@ mod tests {
         apu.clock_frame_sequencer();
         assert_eq!(apu.ch2.length.counter, 0);
         assert_eq!(apu.read(0xFF26) & 0x02, 0x00);
+    }
+
+    #[test]
+    fn envelope_trigger_before_step_7_adds_one_to_timer() {
+        let run = |advance_steps: u8, div_edge: bool| {
+            let mut apu = Apu::new();
+            apu.write_nr52(0x80, false);
+            for _ in 0..advance_steps {
+                apu.clock_frame_sequencer();
+            }
+            apu.write(0xFF17, 0x09); // vol=0, add=true, pace=1
+            apu.write_with_div_edge(0xFF19, 0x87, div_edge);
+            if div_edge {
+                apu.clock_frame_sequencer();
+            }
+            // 次の step 7 まで進める
+            while apu.fs_step != 7 {
+                apu.clock_frame_sequencer();
+            }
+            apu.clock_frame_sequencer(); // 1 回目の step 7
+            let after_first = apu.ch2.envelope.current_vol;
+            for _ in 0..8 {
+                apu.clock_frame_sequencer();
+            }
+            let after_second = apu.ch2.envelope.current_vol;
+            (after_first, after_second)
+        };
+
+        // step 6 (非エッジ) のトリガーは通常どおり 1 回目の step 7 で音量が増える
+        assert_eq!(run(6, false), (1, 2));
+        // step 7 直前でのトリガーは timer = pace + 1 となり、2 回目の step 7 で初めて音量が増える
+        assert_eq!(run(7, false), (0, 1));
+        // 同一 M-cycle 末尾に step 6 エッジが来るトリガーも実機どおり +1 となる
+        assert_eq!(run(6, true), (0, 1));
+    }
+
+    #[test]
+    fn ch1_trigger_on_sweep_div_edge_compensates_same_cycle_clock() {
+        let mut apu = Apu::new();
+        apu.write_nr52(0x80, false);
+        // step 2 (Sweep) の手前まで進める
+        apu.clock_frame_sequencer(); // 0 -> 1
+        apu.clock_frame_sequencer(); // 1 -> 2
+        apu.write(0xFF10, 0x20); // pace=2, shift=0
+        apu.write(0xFF12, 0xF0);
+        apu.write(0xFF13, 0x00);
+        // 同一 M-cycle 末尾の step 2 エッジで NR14 トリガー
+        apu.write_with_div_edge(0xFF14, 0x87, true); // freq=0x700 (次の sweep 計算でオーバーフロー)
+        apu.clock_frame_sequencer(); // 同一 M-cycle 末尾の step 2: timer 3 -> 2
+        assert!(apu.ch1.enabled);
+
+        // step 6 (1 回目の Sweep: timer 2 -> 1) ではまだ有効
+        for _ in 0..4 {
+            apu.clock_frame_sequencer();
+        }
+        assert!(apu.ch1.enabled);
+
+        // 次の step 2 (2 回目の Sweep: timer 1 -> 0) でオーバーフローし無効化
+        for _ in 0..4 {
+            apu.clock_frame_sequencer();
+        }
+        assert!(!apu.ch1.enabled);
+    }
+
+    #[test]
+    fn apply_boot_state_sets_ch1_registers_decayed_volume_and_readback() {
+        for cgb_mode in [false, true] {
+            let mut apu = Apu::new();
+            apu.apply_boot_state(cgb_mode);
+            assert_eq!(apu.read(0xFF10), 0x80);
+            assert_eq!(apu.read(0xFF11), 0xBF);
+            assert_eq!(apu.read(0xFF12), 0xF3);
+            assert_eq!(apu.read(0xFF13), 0xFF);
+            assert_eq!(apu.read(0xFF14), 0xBF);
+            assert_eq!(apu.read(0xFF24), 0x77);
+            assert_eq!(apu.read(0xFF25), 0xF3);
+            assert_eq!(apu.read(0xFF26), 0xF1);
+            assert!(apu.ch1.enabled);
+            assert!(!apu.ch1.length.enabled);
+            assert_eq!(apu.ch1.period, 63);
+            assert_eq!(apu.ch1.envelope.current_vol, 0);
+            assert_eq!(apu.ch1.out, 0);
+        }
     }
 }

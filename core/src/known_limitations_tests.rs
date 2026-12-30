@@ -12,7 +12,7 @@
 //! | 倍速では、モード 2 とその割り込みが LY=LYC と同時に始まる。実機では 1 M-cycle（倍速）早いとみられる | gambatte の `_ds` 系 |
 //! | DMG で WX=166 のとき、次の行全体が Window になる不具合がない | gambatte `window` の `wxA6` |
 //! | 始まった Window の WX をもう一度通ると 1 画素ずれる不具合がない | mealybug-tearoom-tests `m3_wx_4_change` / `m3_wx_5_change` |
-//! | APU は M-cycle 単位（倍速の半 M-cycle 境界や起動直後の CH1 位相などは未再現） | SameSuite `apu`、gambatte `sound` |
+//! | APU は M-cycle 単位（倍速の半 M-cycle 境界や Sweep 計算の遅延などは未再現） | SameSuite `apu`、gambatte `sound` |
 //! | CPU・PPU・APU の間の 1 M-cycle 未満のずれを再現しない。倍速を切り替えるたびに変わる | gambatte `speedchange` / `lcd_offset` / `enable_display` / `display_startstate` / `cgbpal_m3` |
 //! | 倍速の切り替えの前後で、256 M-cycle ごとに進む TIMA が 1 ずれることがある | gambatte `speedchange` の `tima00` |
 //! | HALT と HBlank が同時に始まったとき、その回の HBlank DMA を送らない | gambatte `dma` の `hdma_late_m0halt` |
