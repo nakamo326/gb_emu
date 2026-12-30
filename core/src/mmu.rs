@@ -101,6 +101,7 @@ fn io_bit(set: &[u32; 8], addr: u16) -> bool {
 }
 
 /// 次の Timer / Serial / OAM DMA / PPU イベントまで値が変わらない I/O レジスタ。
+/// CGB のパレット RAM (0x69, 0x6B) は [`Mmu::read_stable_slow`] で個別判定する。
 /// SB (0x01) は転送中に 1 bit ずつ、DIV/TIMA (0x04–0x05) と APU (0x10–0x3F) はサイクルごとに進むため含めない。
 static IO_READ_STABLE: [u32; 8] = io_set(&[
     (0x00, 0x00), // P1（ボタン状態はフレーム完成時にしか更新されない）
@@ -117,7 +118,7 @@ static IO_READ_STABLE: [u32; 8] = io_set(&[
 
 /// 書き込んでも次の Timer / Serial / OAM DMA / PPU イベントの時刻・割り込み要求が変わらない I/O レジスタ。
 /// - SB (0x01) は、転送中に書くと、そのとき何 bit ずれていたかで後の値が変わるため含めない。
-/// - LCDC (0x40)・STAT (0x41)・LYC (0x45) は値次第なので [`Mmu::write_stable_slow`] で個別判定する。
+/// - LCDC (0x40)・STAT (0x41)・LYC (0x45)・CGB のパレット RAM (0x69, 0x6B) は値や時刻次第なので [`Mmu::write_stable_slow`] で個別判定する。
 /// - HDMA5 (0x55) は HBlank DMA の開始で `run_fast` の境界またぎ可否が変わるため含めない。
 /// - OAM DMA (0x46) は書き込みが次のイベントの時刻を決めるため含めない。
 /// - IF / IE は書き込み直後に割り込みが成立しうるため含めない。
@@ -622,8 +623,14 @@ impl<C: CartridgeBus> Mmu<C> {
         if (0x8000..0xA000).contains(&addr) {
             return Some(self.ppu.read_vram(addr));
         }
-        if addr >= 0xFF00 && !io_bit(&IO_READ_STABLE, addr) {
-            return None;
+        if addr >= 0xFF00 {
+            let stable = match addr {
+                0xFF69 | 0xFF6B => self.ppu.palette_ram_lock_is_stable(),
+                _ => io_bit(&IO_READ_STABLE, addr),
+            };
+            if !stable {
+                return None;
+            }
         }
         Some(self.read_without_conflict(addr))
     }
@@ -643,6 +650,7 @@ impl<C: CartridgeBus> Mmu<C> {
                 0xFF40 => (self.ppu.lcdc() ^ val) & 0x80 == 0,
                 0xFF41 => !self.ppu.stat_write_affects_events(val),
                 0xFF45 => !self.ppu.lyc_write_raises_irq(val),
+                0xFF69 | 0xFF6B => self.ppu.palette_ram_lock_is_stable(),
                 _ => io_bit(&IO_WRITE_STABLE, addr),
             };
             if !stable {

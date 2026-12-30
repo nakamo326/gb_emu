@@ -91,12 +91,12 @@ Pixels that differ from the reference image, out of 23,040.
 | `bgen` | – | 1 / 2 |
 | `bgtiledata` | 8 / 16 | 7 / 18 |
 | `bgtilemap` | 16 / 16 | 12 / 24 |
-| `cgbpal_m3` | – | 16 / 44 |
+| `cgbpal_m3` | – | 35 / 44 |
 | `display_startstate` | 3 / 4 | 6 / 10 |
 | `div` | 2 / 2 | 6 / 6 |
 | `dma` | – | 119 / 229 |
 | `dmgpalette_during_m3` | 14 / 17 | – |
-| `enable_display` | 47 / 68 | 79 / 116 |
+| `enable_display` | 47 / 68 | 84 / 116 |
 | `halt` | 54 / 75 | 48 / 83 |
 | `irq_precedence` | 17 / 20 | 32 / 44 |
 | `lcd_offset` | – | 29 / 62 |
@@ -136,4 +136,4 @@ Pixels that differ from the reference image, out of 23,040.
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 185 / 203 | 236 / 273 |
-| **Total** | **1581 / 1873** | **2430 / 3349** |
+| **Total** | **1581 / 1873** | **2454 / 3349** |

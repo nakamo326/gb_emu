@@ -404,6 +404,8 @@ pub struct Ppu {
     /// HBlank を、モード 2 の割り込みが起きる行末の 1 M-cycle 前で区切っているか
     splits_line_end: bool,
     double_speed: bool,
+    /// 倍速で、PPU の 1 M-cycle のうち前半が過ぎたか。CPU の 1 M-cycle は PPU の半分にあたる。通常速度では常に false
+    pub half_elapsed: bool,
     /// この行の途中で、描画に関わるレジスタが書かれたか
     line_split: bool,
     /// 途中まで描いた行の、左端で捨てる画素数。実機は行の最初にしか SCX の下位 3bit を見ない
@@ -427,8 +429,8 @@ pub struct Ppu {
     stat_line: bool,
     /// LCD を止めてから経過した行数（LCD 動作中は 0）
     off_lines: u8,
-    /// LCD ON 直後、最初の描画が始まるまでの間か。OAM 走査は行われず、CPU からはモード 0 に見える
-    starting: bool,
+    /// LCD ON 直後の行の、モード 3 が終わるまでの間か。OAM 走査は行われず、その間は CPU からモード 0 に見える
+    first_line: bool,
     /// HBlank 突入フラグ（HBlank DMA のトリガーに使用）
     pub hblank_trigger: bool,
     /// DMG パレットキャッシュ (`0xFF47`/`0xFF48`/`0xFF49` 書込時にのみ更新)
@@ -469,6 +471,16 @@ pub struct Ppu {
 // Teensy の表示転送は `pixel_buffer()` を 2px = 32bit 単位で読む。整列が崩れると黙って低速な経路へ落ちる。
 const _: () = assert!((core::mem::offset_of!(Ppu, buffer) + LINE_PAD * 2) % 4 == 0);
 
+/// パレット RAM の `idx` バイト目を含む色。
+fn palette_color(ram: &[u8; 64], idx: usize) -> u16 {
+    encode_color(u16::from_le_bytes([ram[idx & !1], ram[idx | 1]]))
+}
+
+/// パレット RAM へ書いた後の BCPS / OCPS。bit 7 が立っていれば番地が進む。
+fn next_palette_index(spec: u8) -> u8 {
+    if spec & 0x80 != 0 { 0x80 | (spec + 1) & 0x3F } else { spec }
+}
+
 impl Ppu {
     pub fn new() -> Self {
         let dmg0 = [DMG_PALETTE[0]; 4];
@@ -503,6 +515,7 @@ impl Ppu {
             drawing_extra: 0,
             drawing_base: MIN_DRAWING_CYCLES,
             double_speed: false,
+            half_elapsed: false,
             hblank_irq_visible: false,
             splits_line_end: false,
             fetch_dots: 0,
@@ -521,7 +534,7 @@ impl Ppu {
             stat_irq: false,
             stat_line: false,
             off_lines: 0,
-            starting: false,
+            first_line: false,
             hblank_trigger: false,
             dmg_bgp_cache: dmg0,
             dmg_obp0_cache: obp0,
@@ -647,6 +660,7 @@ impl Ppu {
             // CGB レジスタ（DMG では MMU が 0xFF を返すのでここには来ない）
             0xFF4F => self.vbk | 0xFE, // 上位 7bit は 1 固定
             0xFF68 => self.bcps | 0x40, // bit6 は 1 固定
+            0xFF69 | 0xFF6B if self.palette_ram_locked() => 0xFF,
             0xFF69 => self.bg_palette_ram[(self.bcps & 0x3F) as usize],
             0xFF6A => self.ocps | 0x40,
             0xFF6B => self.obj_palette_ram[(self.ocps & 0x3F) as usize],
@@ -730,18 +744,13 @@ impl Ppu {
             0xFF69 => {
                 if self.cgb_mode {
                     let idx = (self.bcps & 0x3F) as usize;
-                    self.bg_palette_ram[idx] = val;
-                    let base = idx & !1;
-                    let raw = u16::from_le_bytes([
-                        self.bg_palette_ram[base],
-                        self.bg_palette_ram[base + 1],
-                    ]);
-                    let pal_idx = idx >> 3;
-                    self.bg_pal_cache[pal_idx][(idx >> 1) & 3] = encode_color(raw);
-                    self.bg_pal_pairs[pal_idx] = build_pal_pairs(&self.bg_pal_cache[pal_idx]);
-                    if self.bcps & 0x80 != 0 {
-                        self.bcps = (self.bcps & 0x80) | ((idx as u8 + 1) & 0x3F);
+                    if !self.palette_ram_locked() {
+                        self.bg_palette_ram[idx] = val;
+                        let pal = idx >> 3;
+                        self.bg_pal_cache[pal][(idx >> 1) & 3] = palette_color(&self.bg_palette_ram, idx);
+                        self.bg_pal_pairs[pal] = build_pal_pairs(&self.bg_pal_cache[pal]);
                     }
+                    self.bcps = next_palette_index(self.bcps);
                 }
             }
             0xFF6A => {
@@ -752,16 +761,11 @@ impl Ppu {
             0xFF6B => {
                 if self.cgb_mode {
                     let idx = (self.ocps & 0x3F) as usize;
-                    self.obj_palette_ram[idx] = val;
-                    let base = idx & !1;
-                    let raw = u16::from_le_bytes([
-                        self.obj_palette_ram[base],
-                        self.obj_palette_ram[base + 1],
-                    ]);
-                    self.obj_pal_cache[idx >> 3][(idx >> 1) & 3] = encode_color(raw);
-                    if self.ocps & 0x80 != 0 {
-                        self.ocps = (self.ocps & 0x80) | ((idx as u8 + 1) & 0x3F);
+                    if !self.palette_ram_locked() {
+                        self.obj_palette_ram[idx] = val;
+                        self.obj_pal_cache[idx >> 3][(idx >> 1) & 3] = palette_color(&self.obj_palette_ram, idx);
                     }
+                    self.ocps = next_palette_index(self.ocps);
                 }
             }
             0xFF6C => {
@@ -1252,7 +1256,7 @@ impl Ppu {
     /// `ly` = 0 は 153 行目の後半を表す。`cycle` は次の行までの残り M-cycle 数。
     pub fn set_boot_position(&mut self, ly: u8, cycle: u8) {
         self.mode = Mode::VBlank;
-        self.starting = false;
+        self.first_line = false;
         self.ly = ly;
         self.cycle = cycle;
         self.compare_lyc();
@@ -1282,11 +1286,11 @@ impl Ppu {
             // LY=LYC フラグは直前の値が残る
             self.mode = Mode::HBlank;
             self.cycle = 114;
-            self.starting = false;
+            self.first_line = false;
             // 残った LY=LYC は割り込み線も保つので、ON にして成立したままなら割り込みは起きない
             self.stat_line = self.stat & LYC_EQ_LY != 0 && self.stat & LYC_EQ_LY_INT != 0;
         } else {
-            self.starting = true;
+            self.first_line = true;
             self.oam_scan_block.start_line();
             self.mode = Mode::OAMScan;
             self.cycle = OAM_SCAN_CYCLES;
@@ -1299,13 +1303,37 @@ impl Ppu {
     /// CPU から見えるモード。
     #[inline(always)]
     fn visible_mode(&self) -> Mode {
-        if self.starting {
+        if self.first_line && self.mode == Mode::OAMScan {
             Mode::HBlank
         } else if self.cycle == 1 {
             self.visible_mode_before_event()
         } else {
             self.mode
         }
+    }
+
+    /// CGB のパレット RAM を CPU から読み書きできないか。モード 3 の間は、PPU が色を引くのに使っている。
+    /// gambatte の期待値では、STAT に見えるモード 3 より、始まりも終わりも CPU の 1 M-cycle だけ遅い。
+    fn palette_ram_locked(&self) -> bool {
+        if self.lcdc & PPU_ENABLE == 0 {
+            return false;
+        }
+        let just_changed = |mode_cycles| self.cycle == mode_cycles && !self.half_elapsed;
+        match self.mode {
+            // 通常速度では、内部のモードより 1 M-cycle 早く STAT に見えている。LCD ON 直後の行だけは同時
+            Mode::Drawing => {
+                self.lead() != 0 && !self.first_line || !just_changed(self.drawing_cycles())
+            }
+            Mode::HBlank => {
+                self.hblank_irq_delay || just_changed(self.hblank_cycles() - self.splits_line_end as u8)
+            }
+            Mode::OAMScan | Mode::VBlank => false,
+        }
+    }
+
+    /// 次のモード遷移まで [`Self::palette_ram_locked`] が変わらないか。モードが変わった直後だけ偽になる。
+    pub fn palette_ram_lock_is_stable(&self) -> bool {
+        self.palette_ram_locked() == (self.mode == Mode::Drawing)
     }
 
     /// 次のイベントの 1 M-cycle 前に見えるモード。モード 2 と 3 は [`Self::lead`] だけ早く始まる。
@@ -1609,7 +1637,6 @@ impl Ppu {
                 if !self.oam_scan_block.finish_scan() {
                     self.collect_sprites(self.ly, self.oam_scan_block.hidden);
                 }
-                self.starting = false;
                 self.mode = Mode::Drawing;
                 self.fetch_dots = self.count_fetch_dots();
                 self.drawing_base = MIN_DRAWING_CYCLES - self.lead();
@@ -1623,6 +1650,7 @@ impl Ppu {
                     self.hblank_irq_visible = self.extra_dots() % 4 != 3 && !self.stat_line;
                 }
                 self.finish_line();
+                self.first_line = false;
                 self.mode = Mode::HBlank;
                 self.cycle = if self.hblank_irq_delay { 1 } else { self.hblank_cycles() };
                 self.split_line_end();
@@ -2400,6 +2428,49 @@ mod tests {
         assert_eq!(seen(1), (2, 3));
         assert_eq!(seen(42), (2, 3));
         assert_eq!(seen(1), (2, 0));
+    }
+
+    /// パレット RAM は、STAT に見えるモード 3 より CPU の 1 M-cycle だけ遅れて閉じ、同じだけ遅れて開く。
+    #[test]
+    fn palette_ram_is_locked_one_cpu_cycle_after_mode_3() {
+        for double_speed in [false, true] {
+            for (scx, stat) in [(0, 0), (5, 0), (0, HBLANK_INT), (0, OAM_SCAN_INT)] {
+                let mut ppu = lcd_on();
+                ppu.cgb_mode = true;
+                ppu.bg_palette_ram.fill(0);
+                ppu.obj_palette_ram.fill(0);
+                ppu.set_double_speed(double_speed);
+                ppu.write(0xFF43, scx);
+                ppu.write(0xFF41, stat);
+                let mut was_drawing = false;
+                let mut locked_cycles = 0;
+                for cycle in 0..114 * 160 * (1 + double_speed as u32) {
+                    for (spec, data) in [(0xFF68, 0xFF69), (0xFF6A, 0xFF6B)] {
+                        ppu.write(spec, 0x80);
+                        assert_eq!(ppu.read(data) == 0xFF, was_drawing, "ds={double_speed} scx={scx} cycle={cycle}");
+                        let val = cycle as u8 & 0x7F;
+                        let before = if data == 0xFF69 { ppu.bg_palette_ram[0] } else { ppu.obj_palette_ram[0] };
+                        ppu.write(data, val);
+                        let after = if data == 0xFF69 { ppu.bg_palette_ram[0] } else { ppu.obj_palette_ram[0] };
+                        assert_eq!(after, if was_drawing { before } else { val });
+                        // 書き込みが無視されても番地は進む
+                        assert_eq!(ppu.read(spec), 0xC1);
+                    }
+                    locked_cycles += was_drawing as u32;
+                    was_drawing = ppu.read(0xFF41) & 3 == 3;
+                    ppu.half_elapsed = double_speed && !ppu.half_elapsed;
+                    if !ppu.half_elapsed {
+                        ppu.emulate_cycle();
+                    }
+                }
+                assert!(locked_cycles > 0);
+                ppu.write(0xFF40, 0);
+                for _ in 0..200 {
+                    assert!(!ppu.palette_ram_locked());
+                    ppu.emulate_cycle();
+                }
+            }
+        }
     }
 
     /// HBlank 割り込みは、CPU が受け付ける 1 M-cycle 前から IF に見える。
