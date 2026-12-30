@@ -1578,10 +1578,10 @@ impl Ppu {
         if self.mode == Mode::Drawing { 0xFF } else { self.vram[(self.vbk & 1) as usize][addr as usize & 0x1FFF] }
     }
 
-    /// OAM DMA (0xFF46) 用に 160 バイトを一括コピーする。CPU からの書き込みと違い PPU のモードに制限されない。
+    /// OAM DMA (0xFF46) の転送先への書き込み。CPU からの書き込みと違い PPU のモードに制限されない。
     #[inline(always)]
-    pub fn oam_dma_copy_from(&mut self, src: &[u8]) {
-        self.oam.copy_from_slice(&src[..0xA0]);
+    pub fn oam_dma_write(&mut self, position: u8, bytes: &[u8]) {
+        self.oam[position as usize..][..bytes.len()].copy_from_slice(bytes);
         self.sprite_dots_fine_x = u8::MAX;
         self.oam_y_dirty = true;
     }
@@ -2119,7 +2119,7 @@ mod tests {
         dma_src[0..4].copy_from_slice(&[16, 20, 1, 0]);  // ly 0..8
         dma_src[4..8].copy_from_slice(&[44, 30, 2, 0]);  // ly 28..36 
         dma_src[8..12].copy_from_slice(&[156, 40, 3, 0]); // ly 140..144
-        ppu.oam_dma_copy_from(&dma_src);
+        ppu.oam_dma_write(0, &dma_src);
 
         for ly in 0u8..144 {
             ppu.ly = ly;
@@ -2517,7 +2517,7 @@ mod tests {
                 mmu.write(0xFF40, PPU_ENABLE);
                 count_stat_irqs(&mut mmu.ppu, cycles);
                 mmu.write(0xFF46, page);
-                mmu.advance_oam_dma(2);
+                mmu.advance_oam_dma(162);
                 assert!(mmu.ppu.oam.iter().enumerate().all(|(i, &b)| b == i as u8 ^ page));
                 assert_eq!(mmu.read(0xFF46), page);
             }
