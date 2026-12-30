@@ -430,7 +430,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             // 3. 命令単位の高速一括実行: 次の Timer/PPU イベントまで I/O 外の命令を一気に進める
             if self.cpu.can_run_fast(pending) {
                 let budget = self.cycles_to_next_event(ds).min(1024);
-                // CPU から見えるモードはイベントの 1 M-cycle 前に変わるので、そこを次の回に分ける。
+                // CPU から見える LY はイベントの 1 M-cycle 前に変わるので、そこを次の回に分ける。
                 // 残り 1 M-cycle の回では、VRAM・OAM・STAT に触る命令はイベントをまたぐため厳密実行になる
                 let budget = if ds || budget == 1 { budget } else { budget - 1 };
                 let budget = if oam_dma_transferring {

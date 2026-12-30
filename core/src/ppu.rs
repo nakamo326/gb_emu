@@ -21,6 +21,10 @@ const VBLANK_INT: u8 = 1 << 4;
 const HBLANK_INT: u8 = 1 << 3;
 const LYC_EQ_LY: u8 = 1 << 2;
 
+/// IF のビット
+const VBLANK_IRQ: u8 = 1 << 0;
+const STAT_IRQ: u8 = 1 << 1;
+
 pub const LCD_WIDTH: usize = 160;
 pub const LCD_HEIGHT: usize = 144;
 
@@ -421,12 +425,20 @@ pub struct Ppu {
     /// 行末にある 2 回の LY=WY の比較のうち、レジスタが書かれる前に済ませた回数
     wy_checks: u8,
     cycle: u8,
-    /// VBlank 割り込み要求フラグ
+    /// 直前の M-cycle で起きた割り込み（IF のビット）。IF を読めば見えるが、CPU が受け付けるのは次の M-cycle から
+    irqs_visible: u8,
+    /// CPU が受け付ける VBlank 割り込みがあるか
     vblank_irq: bool,
-    /// STAT 割り込み要求フラグ
+    /// CPU が受け付ける STAT 割り込みがあるか
     pub stat_irq: bool,
     /// STAT 割り込み線のレベル。各要因の OR で、立ち上がりだけが割り込みになる
     stat_line: bool,
+    /// 153 行目で LY が 0 に戻ってから、LYC と比べられるまでの 1 M-cycle の間か
+    lyc_compare_delay: bool,
+    /// 行末の 1 M-cycle の間、モード 2 の要因が割り込み線を立てているか
+    mode2_line: bool,
+    /// 行の境目と同じ M-cycle に書かれた STAT か LYC の番地と値。[`Self::write_misses_line_event`] を参照
+    late_write: Option<(u16, u8)>,
     /// LCD を止めてから経過した行数（LCD 動作中は 0）
     off_lines: u8,
     /// LCD ON 直後の行の、モード 3 が終わるまでの間か。OAM 走査は行われず、その間は CPU からモード 0 に見える
@@ -530,6 +542,10 @@ impl Ppu {
             line_wx_min: 0,
             stopped_window_dots: 0,
             wy_checks: 0,
+            irqs_visible: 0,
+            lyc_compare_delay: false,
+            mode2_line: false,
+            late_write: None,
             vblank_irq: false,
             stat_irq: false,
             stat_line: false,
@@ -567,6 +583,7 @@ impl Ppu {
             core::ptr::addr_of_mut!((*dst).mode).write(Mode::HBlank);
             core::ptr::addr_of_mut!((*dst).sprite_dots_fine_x).write(u8::MAX);
             core::ptr::addr_of_mut!((*dst).line_wx).write(None);
+            core::ptr::addr_of_mut!((*dst).late_write).write(None);
             core::ptr::addr_of_mut!((*dst).cycle).write(114);
             core::ptr::addr_of_mut!((*dst).sprite_buffer).write(heapless::Vec::new());
             core::ptr::addr_of_mut!((*dst).dmg_bgp_cache).write(dmg0);
@@ -647,10 +664,13 @@ impl Ppu {
                 _ => 0x00,
             },
             0xFF40 => self.lcdc,
+            0xFF41 if self.cycle == 1 && self.lyc_released() => {
+                0x80 | self.stat & !LYC_EQ_LY | self.visible_mode() as u8
+            }
             0xFF41 => 0x80 | self.stat | self.visible_mode() as u8,
             0xFF42 => self.scy,
             0xFF43 => self.scx,
-            0xFF44 => self.ly,
+            0xFF44 => self.visible_ly(),
             0xFF45 => self.lyc,
             0xFF47 => self.bgp,
             0xFF48 => self.obp0,
@@ -695,6 +715,15 @@ impl Ppu {
                 }
             }
             0xFF40 => self.write_lcdc(val),
+            0xFF41 | 0xFF45 if self.write_misses_line_event() => {
+                if addr == 0xFF41 {
+                    self.stat_irq |= self.late_mode2_enable_raises_irq(val);
+                    // モード 1 と 2 の割り込みの有効・無効だけは間に合う（gambatte の `m1irq_disable` と `late_enable_ly0` による推定）
+                    const IN_TIME: u8 = VBLANK_INT | OAM_SCAN_INT;
+                    self.stat = (self.stat & !IN_TIME) | (val & IN_TIME);
+                }
+                self.late_write = Some((addr, val));
+            }
             0xFF41 => {
                 self.stat_irq |= self.stat_write_raises_irq(val);
                 let changed = self.stat ^ val;
@@ -703,17 +732,27 @@ impl Ppu {
                 if changed & OAM_SCAN_INT != 0 {
                     self.split_line_end();
                 }
-                self.stat_line = self.stat_level(self.stat, self.lyc);
+                if self.ly_is_changing() {
+                    self.mode2_line = val & OAM_SCAN_INT != 0;
+                }
+                self.stat_line = self.stat_level(self.stat, self.matches_lyc(self.lyc));
             }
             0xFF42 => self.scy = val,
-            0xFF43 => self.scx = val,
+            0xFF43 => {
+                self.scx = val;
+                // SCX の端数は、モード 3 が STAT に見えてからの 1 M-cycle まで間に合う（gambatte の `late_scx4` による推定）
+                if self.line_split && self.starts_drawing() {
+                    self.fetch_dots = self.count_fetch_dots();
+                    self.update_drawing_extra();
+                }
+            }
             0xFF44 => {}
             0xFF45 => {
                 self.stat_irq |= self.lyc_write_raises_irq(val);
                 self.lyc = val;
                 if self.lcdc & PPU_ENABLE != 0 {
                     self.compare_lyc();
-                    self.stat_line = self.stat_level(self.stat, self.lyc);
+                    self.stat_line = self.stat_level(self.stat, self.matches_lyc(self.lyc));
                 }
             }
             0xFF47 => {
@@ -875,7 +914,7 @@ impl Ppu {
             Mode::Drawing => (self.drawing_cycles() - self.cycle) as i32,
             _ => -(self.cycle as i32),
         };
-        let mut x = (elapsed + self.lead() as i32) * 4 - FIRST_PIXEL_DOTS - self.fine_x() as i32;
+        let mut x = (elapsed + self.first_line_lead() as i32) * 4 - FIRST_PIXEL_DOTS - self.fine_x() as i32;
         // 左から順に、スプライトのタイルを読む間だけ出力が止まる
         let mut sprites = self.sprite_buffer.clone();
         sprites.sort_unstable_by_key(|s| s.x);
@@ -911,8 +950,8 @@ impl Ppu {
             (0xFF40, false) => 5,
             (0xFF40, true) if enabled => 3,
             // WY の比較はモードではなく LY に合わせて進む
-            (0xFF4A, false) => -2 + 4 * self.lead() as i32,
-            (0xFF4A, true) => -6 + 4 * self.lead() as i32,
+            (0xFF4A, false) => -2 + 4 * !self.double_speed as i32,
+            (0xFF4A, true) => -6 + 4 * !self.double_speed as i32,
             (_, false) => 3,
             (_, true) => 2,
         };
@@ -994,16 +1033,11 @@ impl Ppu {
         self.drawn = end;
     }
 
-    /// モード 2 と 3 の始まりが、LY の変化を基準にした時刻より早い M-cycle 数。
-    ///
-    /// gambatte の期待値では、モード 2・3 とモード 2 の割り込みは LY と LY=LYC より 1 M-cycle 早い。
-    /// 倍速ではそれより短いが、M-cycle 単位では表せないので 0 とする。
-    ///
-    /// LY と割り込みの処理を行末の 1 回で済ませるため、内部のモードは LY に合わせて進め、
-    /// CPU から見える部分だけを早める。
+    /// LCD ON 直後の行だけ、モード 3 で画素を出し始めるのが早い M-cycle 数。長さもこの分だけ短い（gambatte の
+    /// `enable_display` と `lcd_offset` による推定）。倍速では再現しない。
     #[inline(always)]
-    fn lead(&self) -> u8 {
-        !self.double_speed as u8
+    fn first_line_lead(&self) -> u8 {
+        (self.first_line && !self.double_speed) as u8
     }
 
     pub fn set_double_speed(&mut self, on: bool) {
@@ -1024,7 +1058,7 @@ impl Ppu {
     /// STAT がモード 0 を示した 1 M-cycle 後に、CPU が HBlank 割り込みを受け付ける。
     #[inline(always)]
     fn delays_hblank_irq(&self) -> bool {
-        self.lead() != 0 && self.stat & HBLANK_INT != 0
+        !self.double_speed && self.stat & HBLANK_INT != 0
     }
 
     /// SCX の端数とスプライトで、モード 3 が最短より延びるドット数。
@@ -1277,6 +1311,8 @@ impl Ppu {
         self.reset_line();
         self.hblank_irq_delay = false;
         self.splits_line_end = false;
+        self.lyc_compare_delay = false;
+        self.mode2_line = false;
         self.window_line_counter = 0;
         self.window_triggered = false;
         self.wy_checks = 0;
@@ -1297,6 +1333,7 @@ impl Ppu {
             // 行末を通らない 0 行目の比較は、ON にした瞬間に行われる
             self.compare_wy(0);
             self.update_stat_line(0);
+            self.accept_visible_irqs();
         }
     }
 
@@ -1305,11 +1342,68 @@ impl Ppu {
     fn visible_mode(&self) -> Mode {
         if self.first_line && self.mode == Mode::OAMScan {
             Mode::HBlank
-        } else if self.cycle == 1 {
-            self.visible_mode_before_event()
+        } else if self.ends_vblank() {
+            Mode::HBlank
         } else {
             self.mode
         }
+    }
+
+    /// モード 3 の最初の 1 M-cycle か。LCD ON 直後の行と倍速は、書き込みがもう間に合わないので含めない。
+    fn starts_drawing(&self) -> bool {
+        self.mode == Mode::Drawing
+            && self.cycle == self.drawing_cycles()
+            && !self.first_line
+            && !self.double_speed
+    }
+
+    /// 0–144 行目の最初の 1 M-cycle か。
+    fn starts_line(&self) -> bool {
+        !self.double_speed
+            && !self.first_line
+            && match self.mode {
+                Mode::OAMScan => self.cycle == OAM_SCAN_CYCLES,
+                Mode::VBlank => self.ly == 144 && self.cycle == LINE_CYCLES,
+                Mode::HBlank | Mode::Drawing => false,
+            }
+    }
+
+    /// VBlank の最後の 1 M-cycle か。STAT にはモード 0 が見える（gambatte の `ly0stat` と `m2stat_count` による推定）。
+    #[inline(always)]
+    fn ends_vblank(&self) -> bool {
+        self.cycle == 1
+            && self.mode == Mode::VBlank
+            && self.ly == 0
+            && !self.lyc_compare_delay
+            && !self.double_speed
+    }
+
+    /// CPU から見える LY。モード 1・2 と LY=LYC より 1 M-cycle 早く変わる（gambatte の `lycint_ly` などによる推定）。
+    fn visible_ly(&self) -> u8 {
+        match self.ly {
+            ly if !self.ly_is_changing() => ly,
+            153 => 0,
+            ly => ly + 1,
+        }
+    }
+
+    /// 行の最後の 1 M-cycle で、CPU からはもう次の LY が見えるか。
+    #[inline(always)]
+    fn ly_is_changing(&self) -> bool {
+        self.cycle == 1
+            && !self.double_speed
+            && match self.mode {
+                Mode::HBlank => !self.splits_line_end && !self.hblank_irq_delay && self.lcdc & PPU_ENABLE != 0,
+                Mode::VBlank => self.ly != 0,
+                Mode::OAMScan | Mode::Drawing => false,
+            }
+    }
+
+    /// 次の行の LY が見えてから LYC と比べられるまでの間で、LY=LYC がどの値でも成立しないか
+    /// （gambatte の `lycint_lycflag` による推定）。153 行目が終わるときは、[`Self::lyc_compare_delay`] で扱う。
+    #[inline(always)]
+    fn lyc_released(&self) -> bool {
+        self.ly_is_changing() && self.ly != 153
     }
 
     /// CGB のパレット RAM を CPU から読み書きできないか。モード 3 の間は、PPU が色を引くのに使っている。
@@ -1320,10 +1414,7 @@ impl Ppu {
         }
         let just_changed = |mode_cycles| self.cycle == mode_cycles && !self.half_elapsed;
         match self.mode {
-            // 通常速度では、内部のモードより 1 M-cycle 早く STAT に見えている。LCD ON 直後の行だけは同時
-            Mode::Drawing => {
-                self.lead() != 0 && !self.first_line || !just_changed(self.drawing_cycles())
-            }
+            Mode::Drawing => !just_changed(self.drawing_cycles()),
             Mode::HBlank => {
                 self.hblank_irq_delay || just_changed(self.hblank_cycles() - self.splits_line_end as u8)
             }
@@ -1334,27 +1425,6 @@ impl Ppu {
     /// 次のモード遷移まで [`Self::palette_ram_locked`] が変わらないか。モードが変わった直後だけ偽になる。
     pub fn palette_ram_lock_is_stable(&self) -> bool {
         self.palette_ram_locked() == (self.mode == Mode::Drawing)
-    }
-
-    /// 次のイベントの 1 M-cycle 前に見えるモード。モード 2 と 3 は [`Self::lead`] だけ早く始まる。
-    #[cold]
-    fn visible_mode_before_event(&self) -> Mode {
-        match self.mode {
-            Mode::HBlank if self.in_last_hblank_cycle() && self.ly < 143 => Mode::OAMScan,
-            Mode::OAMScan if self.lead() != 0 => Mode::Drawing,
-            mode => mode,
-        }
-    }
-
-    /// HBlank の最後の 1 M-cycle で、もう次の行のモード 2 の割り込みが起きる時刻か。
-    #[inline(always)]
-    fn in_last_hblank_cycle(&self) -> bool {
-        self.mode == Mode::HBlank
-            && self.cycle == 1
-            && !self.splits_line_end
-            && !self.hblank_irq_delay
-            && self.lead() != 0
-            && self.lcdc & PPU_ENABLE != 0
     }
 
     /// HBlank の残り M-cycle 数。
@@ -1369,9 +1439,9 @@ impl Ppu {
             return;
         }
         let remaining = self.hblank_remaining();
-        // 直前に有効にしても間に合わない。DMG の締め切りは 1 M-cycle 早い（gambatte の `late_enable` による）
-        let in_time = self.splits_line_end || remaining > if self.cgb_mode { 1 } else { 2 };
-        self.splits_line_end = self.lead() != 0 && self.stat & OAM_SCAN_INT != 0 && in_time;
+        // 残り 1 M-cycle で有効にしても間に合わない。CGB では [`Self::late_mode2_enable_raises_irq`] が扱う
+        let in_time = remaining > 1;
+        self.splits_line_end = !self.double_speed && self.stat & OAM_SCAN_INT != 0 && in_time;
         self.cycle = remaining - self.splits_line_end as u8;
     }
 
@@ -1407,7 +1477,7 @@ impl Ppu {
     /// 行末の比較のうち、もう済んだ分を書き込み前の値で行う。
     /// 比較の時刻は gambatte の期待値による。
     fn check_wy_before_write(&mut self) {
-        let next = if self.cgb_mode { 2 } else { 1 };
+        let next = self.cgb_mode as u8 + self.double_speed as u8;
         match self.mode {
             Mode::HBlank if !self.hblank_irq_delay && self.ly < 143 => {
                 if self.wy_checks == 0 && self.hblank_remaining() <= next + 1 {
@@ -1419,7 +1489,7 @@ impl Ppu {
                     self.wy_checks = 2;
                 }
             }
-            Mode::VBlank if self.ly == 0 && self.wy_checks == 0 && self.cycle == 1 => {
+            Mode::VBlank if self.double_speed && self.ly == 0 && self.wy_checks == 0 && self.cycle == 1 => {
                 self.compare_wy(0);
                 self.wy_checks = 2;
             }
@@ -1433,6 +1503,7 @@ impl Ppu {
             || self.lcdc & (PPU_ENABLE | WINDOW_ENABLE) != PPU_ENABLE | WINDOW_ENABLE
             || self.ly != self.wy
             || !matches!(self.mode, Mode::OAMScan | Mode::Drawing)
+            || !self.double_speed && !self.first_line && self.mode == Mode::OAMScan && self.cycle == OAM_SCAN_CYCLES
         {
             return;
         }
@@ -1440,12 +1511,16 @@ impl Ppu {
         if addr == 0xFF4A {
             let limit = self.wx_limit(self.output_x(), addr).clamp(0, 255) as u8;
             self.line_wx_min = self.line_wx_min.max(limit);
-            self.line_split |= limit > 0;
+            self.line_split |= limit > 0 || self.mode == Mode::Drawing;
         }
     }
 
+    fn matches_lyc(&self, lyc: u8) -> bool {
+        self.ly == lyc && !self.lyc_compare_delay && !self.lyc_released()
+    }
+
     fn compare_lyc(&mut self) {
-        if self.ly == self.lyc {
+        if self.matches_lyc(self.lyc) {
             self.stat |= LYC_EQ_LY;
         } else {
             self.stat &= !LYC_EQ_LY;
@@ -1454,7 +1529,7 @@ impl Ppu {
 
     /// STAT 割り込み線のレベル。
     /// モード 2 の要因は行頭の一瞬だけ立つパルスなので含めない（[`Self::update_stat_line`] で扱う）。
-    fn stat_level(&self, stat: u8, lyc: u8) -> bool {
+    fn stat_level(&self, stat: u8, matches_lyc: bool) -> bool {
         if self.lcdc & PPU_ENABLE == 0 {
             return false;
         }
@@ -1464,15 +1539,31 @@ impl Ppu {
             Mode::VBlank => VBLANK_INT,
             Mode::OAMScan | Mode::Drawing => 0,
         };
-        stat & mode_int != 0 || (stat & LYC_EQ_LY_INT != 0 && self.ly == lyc)
+        stat & mode_int != 0 || (stat & LYC_EQ_LY_INT != 0 && matches_lyc)
+    }
+
+    /// 行の境目の直前に、LY=LYC と、0–142 行目ではモード 0 の要因が外れる（[`Self::lyc_released`]）。
+    /// 次の行で要因が成立すれば、もう一度割り込みになる（gambatte の `lycint143_m1irq` と `ff41_disable` による推定）。
+    fn release_stat_line(&mut self) {
+        if !self.double_speed {
+            let held = match self.mode {
+                Mode::HBlank if self.ly == 143 => HBLANK_INT,
+                Mode::VBlank => VBLANK_INT,
+                _ => 0,
+            };
+            self.stat_line = self.mode2_line || self.stat & held != 0;
+        }
+        self.mode2_line = false;
     }
 
     /// モードか LY が変わった後に呼び、割り込み線の立ち上がりを検出する。`pulse` は一瞬だけ立つ要因。
     fn update_stat_line(&mut self, pulse: u8) {
-        self.compare_lyc();
-        let level = self.stat_level(self.stat, self.lyc);
+        // 行の境目の後なので、[`Self::lyc_released`] ではない
+        let matches = self.ly == self.lyc && !self.lyc_compare_delay;
+        self.stat = self.stat & !LYC_EQ_LY | if matches { LYC_EQ_LY } else { 0 };
+        let level = self.stat_level(self.stat, matches);
         if !self.stat_line && (level || self.stat & pulse != 0) {
-            self.stat_irq = true;
+            self.irqs_visible |= STAT_IRQ;
         }
         self.stat_line = level;
     }
@@ -1489,20 +1580,52 @@ impl Ppu {
     /// DMG には、書き込みの瞬間だけ全要因が有効になるハードウェアの不具合がある。
     fn stat_write_raises_irq(&self, val: u8) -> bool {
         let enables = if self.cgb_mode { val } else { 0xFF };
-        !self.stat_line && self.stat_level(enables, self.lyc)
+        !self.stat_line && self.stat_level(enables, self.matches_lyc(self.lyc))
+    }
+
+    /// STAT か LYC への書き込みが、同じ M-cycle にある行の境目の判定に間に合わず、割り込みも起こさないか。
+    /// DMG では間に合う（gambatte の `lycEnable`・`m1`・`m2enable` による推定）。
+    fn write_misses_line_event(&self) -> bool {
+        self.cgb_mode && (self.lyc_released() || self.lyc_compare_delay || self.ends_vblank())
+    }
+
+    /// [`Self::write_misses_line_event`] のときでも、モード 2 の割り込みだけは有効にすれば起きる
+    /// （gambatte の `m2enable/late_enable` による推定）。
+    fn late_mode2_enable_raises_irq(&self, val: u8) -> bool {
+        val & !self.stat & OAM_SCAN_INT != 0
+            && self.mode == Mode::HBlank
+            && self.ly < 143
+            && !self.stat_level(val, self.matches_lyc(self.lyc))
+    }
+
+    /// 行の境目の後で、待たせていた書き込みを反映する。`was_high` は、境目の前の割り込み線。
+    #[cold]
+    fn apply_late_write(&mut self, addr: u16, val: u8, was_high: bool) {
+        self.late_write = None;
+        if addr == 0xFF41 {
+            self.stat = (self.stat & LYC_EQ_LY) | (val & 0x78);
+        } else {
+            self.lyc = val;
+        }
+        self.stat_line |= was_high;
+        self.update_stat_line(0);
     }
 
     /// LYC へ `val` を書くと割り込み線が立ち上がるか。
     pub fn lyc_write_raises_irq(&self, val: u8) -> bool {
-        !self.stat_line && self.stat_level(self.stat, val)
+        !self.stat_line && self.stat_level(self.stat, self.matches_lyc(val))
     }
 
-    /// 起きた割り込みを IF のビットで取り出す。
-    /// HALT 中の CPU は、モード 2 の割り込みを 1 M-cycle 遅れて見る（mooneye と gambatte の期待値による）。
+    /// CPU が受け付けるようになった割り込みを、IF のビットで取り出す。
+    /// HALT 中の CPU は、モード 2 の割り込みを 1 M-cycle 遅れて受け付ける（mooneye と gambatte の期待値による）。
     #[inline(always)]
     pub fn take_irqs(&mut self, halted: bool) -> u8 {
-        if halted && self.in_last_hblank_cycle() {
+        if !self.vblank_irq && !self.stat_irq {
             return 0;
+        }
+        if halted && self.stat_irq && self.starts_line() {
+            self.stat_irq = false;
+            self.irqs_visible |= STAT_IRQ;
         }
         let vblank = core::mem::take(&mut self.vblank_irq);
         let stat = core::mem::take(&mut self.stat_irq);
@@ -1511,21 +1634,40 @@ impl Ppu {
 
     /// IF を読むと見える、まだ CPU が受け付けない割り込み。
     pub fn irqs_visible_early(&self) -> u8 {
-        ((self.hblank_irq_delay && self.hblank_irq_visible) as u8) << 1
+        self.irqs_visible | ((self.hblank_irq_delay && self.hblank_irq_visible) as u8) << 1
     }
 
-    /// IF への書き込み。同じ M-cycle に起きる HBlank 割り込みは、書いた値に置き換わる。
-    pub fn on_if_write(&mut self) {
-        if self.hblank_irq_delay {
+    /// IF の `mask` のビットへの書き込み。まだ CPU が受け付けていない割り込みは、書いた値に置き換わる。
+    pub fn on_if_write(&mut self, mask: u8) {
+        self.irqs_visible &= !mask;
+        if mask & STAT_IRQ != 0 && self.hblank_irq_delay {
             self.hblank_irq_visible = false;
             self.stat_line = true;
         }
     }
 
-    /// 次の PPU モード遷移（描画/HBlank/VBlank 境界）までの通常 M-cycle 数。
+    /// CPU が IF を消した次の M-cycle。VBlank と、LY が変わってから起きる STAT 割り込みは、まだ消える
+    /// （gambatte の `ly0`・`m1`・`lyc153int_m2irq` にある `late_retrigger` による推定）。
+    pub fn finish_acknowledging_irq(&mut self, mask: u8) {
+        if self.mode != Mode::HBlank {
+            self.irqs_visible &= !mask;
+        }
+    }
+
+    /// IF に見えている割り込みを、CPU が受け付けるようにする。
+    #[inline(always)]
+    fn accept_visible_irqs(&mut self) {
+        if self.irqs_visible != 0 {
+            let irqs = core::mem::take(&mut self.irqs_visible);
+            self.vblank_irq |= irqs & VBLANK_IRQ != 0;
+            self.stat_irq |= irqs & STAT_IRQ != 0;
+        }
+    }
+
+    /// 次の PPU モード遷移（描画/HBlank/VBlank 境界）か、CPU が割り込みを受け付けるまでの通常 M-cycle 数。
     #[inline(always)]
     pub fn cycles_to_next_event(&self) -> u32 {
-        self.cycle as u32
+        if self.irqs_visible != 0 { 1 } else { self.cycle as u32 }
     }
 
     /// 次のモード遷移を命令の途中でまたいではいけないか。
@@ -1548,6 +1690,7 @@ impl Ppu {
         if n == 0 {
             return false;
         }
+        self.accept_visible_irqs();
         let c = self.cycle as u32;
         if n < c {
             self.cycle = (c - n) as u8;
@@ -1557,12 +1700,14 @@ impl Ppu {
         let vsync = self.step_mode();
         if overshoot > 0 {
             self.cycle -= overshoot as u8;
+            self.accept_visible_irqs();
         }
         vsync
     }
 
     #[inline(always)]
     pub fn emulate_cycle(&mut self) -> bool {
+        self.accept_visible_irqs();
         self.cycle -= 1;
         if self.cycle > 0 {
             return false;
@@ -1581,9 +1726,11 @@ impl Ppu {
         }
         let mut is_vsync = false;
         let mut pulse = 0;
+        let mut hblank_irq = false;
 
         match self.mode {
             Mode::HBlank if self.hblank_irq_delay => {
+                hblank_irq = true;
                 self.hblank_irq_delay = false;
                 self.cycle = self.hblank_cycles() - 1;
                 self.split_line_end();
@@ -1591,16 +1738,19 @@ impl Ppu {
             Mode::HBlank if self.splits_line_end => {
                 self.splits_line_end = false;
                 self.cycle = 1;
-                self.stat_irq |= !self.stat_line;
+                if !self.stat_line {
+                    self.irqs_visible = STAT_IRQ;
+                }
                 // 直後の LY=LYC は、割り込み線が続くので割り込みにならない
-                self.stat_line = true;
+                self.mode2_line = true;
                 return false;
             }
             Mode::HBlank => {
+                self.release_stat_line();
                 self.compare_wy_at_line_end();
                 self.ly += 1;
                 // VBlank の先頭でもモード 2 の要因が一瞬だけ立つ。倍速でなければ、もう済んでいる
-                pulse = if self.lead() != 0 { 0 } else { OAM_SCAN_INT };
+                pulse = if self.double_speed { OAM_SCAN_INT } else { 0 };
                 if self.ly < 144 {
                     self.mode = Mode::OAMScan;
                     self.cycle = OAM_SCAN_CYCLES;
@@ -1609,11 +1759,15 @@ impl Ppu {
                     self.cycle = 114;
                     self.window_line_counter = 0;
                     self.window_triggered = false;
-                    self.vblank_irq = true;
+                    self.irqs_visible |= VBLANK_IRQ;
                 }
             }
             // LY は 153 行目の最初の 1 M-cycle だけ 153 になり、残りは VBlank のまま 0 を返す
             Mode::VBlank => match self.ly {
+                0 if self.lyc_compare_delay => {
+                    self.lyc_compare_delay = false;
+                    self.cycle = 112;
+                }
                 0 => {
                     if self.wy_checks == 0 {
                         self.compare_wy(0);
@@ -1626,9 +1780,11 @@ impl Ppu {
                 }
                 153 => {
                     self.ly = 0;
-                    self.cycle = 113;
+                    self.lyc_compare_delay = !self.double_speed;
+                    self.cycle = if self.lyc_compare_delay { 1 } else { 113 };
                 }
                 _ => {
+                    self.release_stat_line();
                     self.ly += 1;
                     self.cycle = if self.ly == 153 { 1 } else { 114 };
                 }
@@ -1639,7 +1795,7 @@ impl Ppu {
                 }
                 self.mode = Mode::Drawing;
                 self.fetch_dots = self.count_fetch_dots();
-                self.drawing_base = MIN_DRAWING_CYCLES - self.lead();
+                self.drawing_base = MIN_DRAWING_CYCLES - self.first_line_lead();
                 self.drawing_extra = self.extra_dots() / 4;
                 self.cycle = self.drawing_cycles();
             }
@@ -1657,7 +1813,15 @@ impl Ppu {
                 self.hblank_trigger = true;
             }
         }
+        let was_high = self.stat_line;
         self.update_stat_line(pulse);
+        if let Some((addr, val)) = self.late_write {
+            self.apply_late_write(addr, val, was_high);
+        }
+        if self.irqs_visible != 0 && (self.double_speed || hblank_irq) {
+            // 倍速では、IF に見える時刻と受け付ける時刻をまだ分けていない
+            self.accept_visible_irqs();
+        }
 
         is_vsync
     }
@@ -1694,11 +1858,11 @@ impl Ppu {
         let (line, position) = match self.mode {
             Mode::OAMScan => (self.ly, OAM_SCAN_CYCLES as i32 - self.cycle as i32),
             Mode::HBlank if !self.hblank_irq_delay && self.ly < 143 => (self.ly + 1, -(self.hblank_remaining() as i32)),
-            Mode::VBlank if self.ly == 0 => (0, -(self.cycle as i32)),
+            Mode::VBlank if self.ly == 0 && !self.lyc_compare_delay => (0, -(self.cycle as i32)),
             _ => return self.oam_scan_block.set(transferring, 0),
         };
         // 0.5 M-cycle に 1 個ずつ調べる。始まる時刻は gambatte の `oamdma/late_sp*` による
-        let next_sprite = 2 * (position + self.lead() as i32) + 1 + half_cycles as i32;
+        let next_sprite = 2 * (position + self.first_line_lead() as i32) + 1 + half_cycles as i32;
         self.oam_scan_block.set(transferring, next_sprite.clamp(0, 40) as u8);
         if transferring && next_sprite > 0 {
             // 転送が OAM を書き換える前に、もう調べ終えたスプライトを集めておく
@@ -2226,10 +2390,10 @@ mod tests {
                 ppu.oam[i * 4..][..4].copy_from_slice(&[21, i as u8, i as u8, 0]);
             }
             ppu.write(0xFF40, PPU_ENABLE | SPRITE_ENABLE);
-            while (ppu.mode, ppu.ly, ppu.cycle) != (Mode::HBlank, 4, 10) {
+            while (ppu.mode, ppu.ly, ppu.cycle) != (Mode::HBlank, 4, 9) {
                 ppu.emulate_cycle();
             }
-            // 時刻は、内部のモード 2 が始まってからの M-cycle 数
+            // 時刻は、モード 2 が始まってからの M-cycle 数
             for time in -9..=20 {
                 for &(_, transferring) in events.iter().filter(|&&(at, _)| at == time) {
                     ppu.set_oam_dma_transferring(transferring, 2);
@@ -2350,7 +2514,7 @@ mod tests {
         ppu.write(0xFF47, 0xE4);
         ppu.write(0xFF4B, 87);
         ppu.write(0xFF40, 0x91 | lcdc);
-        advance_one_by_one(&mut ppu, 114 + 19);
+        advance_one_by_one(&mut ppu, 114 + 20);
         let mut now = 0;
         for &(at, addr, val) in writes {
             advance_one_by_one(&mut ppu, at - now);
@@ -2379,55 +2543,131 @@ mod tests {
         assert_eq!(color_edges(0, &[(20, 0xFF40, 0x99)]), [80]);
     }
 
-    /// LCD ON から `STAT` の `enable` による割り込みが起きるまでの M-cycle 数（2 行目以降）。
-    fn stat_irq_time(double_speed: bool, halted: bool, enable: u8) -> u32 {
+    /// LCD ON から `STAT` の `enable` による割り込みが、IF に見えるまでと、受け付けられるまでの M-cycle 数（2 行目以降）。
+    fn stat_irq_times(double_speed: bool, halted: bool, enable: u8) -> (u32, u32) {
         let mut ppu = lcd_on();
         ppu.set_double_speed(double_speed);
         ppu.write(0xFF45, 2);
-        advance_one_by_one(&mut ppu, 114);
+        advance_one_by_one(&mut ppu, 114 + 1);
         ppu.write(0xFF41, enable);
         ppu.take_irqs(false);
-        (115..).find(|_| {
+        let mut visible = None;
+        for now in 116.. {
             ppu.emulate_cycle();
-            ppu.take_irqs(halted) & 2 != 0
-        }).unwrap()
+            let taken = ppu.take_irqs(halted) & STAT_IRQ != 0;
+            if taken || ppu.irqs_visible_early() & STAT_IRQ != 0 {
+                visible.get_or_insert(now);
+            }
+            if taken {
+                return (visible.unwrap(), now);
+            }
+        }
+        unreachable!()
     }
 
-    /// モード 2 の割り込みは LY=LYC より 1 M-cycle 早いが、HALT 中の CPU には同時に見える。
+    /// 割り込みは、IF に見えた 1 M-cycle 後に受け付けられる。モード 2 は LY=LYC より 1 M-cycle 早いが、
+    /// HALT 中の CPU は同時に受け付ける。
     #[test]
-    fn mode2_irq_comes_one_cycle_before_lyc_irq() {
+    fn stat_irqs_are_visible_one_cycle_before_they_are_taken() {
         for halted in [false, true] {
-            assert_eq!(stat_irq_time(false, halted, LYC_EQ_LY_INT), 228);
-            assert_eq!(stat_irq_time(true, halted, OAM_SCAN_INT), 228, "倍速では同時");
+            assert_eq!(stat_irq_times(false, halted, LYC_EQ_LY_INT), (228, 229));
+            assert_eq!(stat_irq_times(true, halted, LYC_EQ_LY_INT), (228, 228), "倍速では同時");
+            assert_eq!(stat_irq_times(true, halted, OAM_SCAN_INT), (228, 228), "倍速では同時");
         }
-        assert_eq!(stat_irq_time(false, false, OAM_SCAN_INT), 227);
-        assert_eq!(stat_irq_time(false, true, OAM_SCAN_INT), 228);
+        assert_eq!(stat_irq_times(false, false, OAM_SCAN_INT), (227, 228));
+        assert_eq!(stat_irq_times(false, true, OAM_SCAN_INT), (227, 229));
         // 両方とも有効なら、後の LY=LYC は続いた割り込み線に隠れる
         let mut ppu = lcd_on();
         ppu.write(0xFF45, 1);
         ppu.write(0xFF41, OAM_SCAN_INT | LYC_EQ_LY_INT);
         ppu.take_irqs(false);
-        let irqs = (0..114 + 50).filter(|_| {
+        assert_eq!(count_stat_irqs(&mut ppu, 114 + 50), 1);
+    }
+
+    /// VBlank も同じで、受け付けられる前に IF を書くか、CPU が IF を消すと、要求は取り消される。
+    #[test]
+    fn irqs_can_be_cancelled_before_they_are_taken() {
+        type Cancel = fn(&mut Ppu);
+        let cases: [(Cancel, u8); 5] = [
+            (|_| {}, VBLANK_IRQ | STAT_IRQ),
+            (|ppu| ppu.on_if_write(0xFF), 0),
+            (|ppu| ppu.on_if_write(VBLANK_IRQ), STAT_IRQ),
+            (|ppu| ppu.on_if_write(STAT_IRQ), VBLANK_IRQ),
+            (|ppu| ppu.finish_acknowledging_irq(STAT_IRQ), VBLANK_IRQ),
+        ];
+        for (cancel, taken) in cases {
+            let mut ppu = lcd_on();
+            ppu.write(0xFF41, VBLANK_INT);
+            ppu.take_irqs(false);
+            advance_one_by_one(&mut ppu, 114 * 144);
+            assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (VBLANK_IRQ | STAT_IRQ, 0));
+            assert_eq!(ppu.cycles_to_next_event(), 1, "高速パスも、受け付ける時刻で止まる");
+            cancel(&mut ppu);
             ppu.emulate_cycle();
-            ppu.take_irqs(false) != 0
-        });
-        assert_eq!(irqs.count(), 1);
+            assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (0, taken));
+        }
     }
 
     #[test]
-    fn visible_modes_start_one_cycle_before_ly_changes() {
+    fn ly_changes_one_cycle_before_the_line_starts() {
         let mut ppu = lcd_on();
         let mut seen = |n| {
             advance_one_by_one(&mut ppu, n);
             (ppu.read(0xFF44), ppu.read(0xFF41) & 3)
         };
         assert_eq!(seen(114 * 2 - 2), (1, 0));
-        assert_eq!(seen(1), (1, 2));
+        assert_eq!(seen(1), (2, 0));
         assert_eq!(seen(1), (2, 2));
-        assert_eq!(seen(18), (2, 2));
+        assert_eq!(seen(19), (2, 2));
         assert_eq!(seen(1), (2, 3));
         assert_eq!(seen(42), (2, 3));
         assert_eq!(seen(1), (2, 0));
+    }
+
+    /// LY が変わってから行が始まるまでの 1 M-cycle は、LYC がどの値でも LY=LYC にならない。
+    #[test]
+    fn lyc_matches_nothing_while_ly_changes() {
+        for (time, lyc, expected) in [
+            (114 * 2 - 2, 1, true),
+            (114 * 2 - 1, 1, false),
+            (114 * 2 - 1, 2, false),
+            (114 * 2, 2, true),
+            // 153 行目の LY はすぐ 0 に戻るが、LYC とは 153、比較なし、0 の順に比べられる
+            (114 * 153 - 1, 153, false),
+            (114 * 153, 153, true),
+            (114 * 153 + 1, 153, false),
+            (114 * 153 + 1, 0, false),
+            (114 * 153 + 2, 0, true),
+        ] {
+            let mut ppu = lcd_on();
+            ppu.write(0xFF45, lyc);
+            advance_one_by_one(&mut ppu, time);
+            assert_eq!(ppu.read(0xFF41) & LYC_EQ_LY != 0, expected, "time={time} lyc={lyc}");
+        }
+    }
+
+    /// 行の境目と同じ M-cycle の STAT と LYC への書き込みは、DMG では境目の割り込みに間に合い、CGB では間に合わない。
+    #[test]
+    fn cgb_writes_at_the_line_boundary_miss_the_lyc_irq() {
+        for cgb in [false, true] {
+            for (addr, before, after) in [(0xFF41, LYC_EQ_LY_INT, 0), (0xFF45, 2, 99)] {
+                for (left, in_time) in [(2, true), (1, !cgb)] {
+                    let mut ppu = lcd_on();
+                    ppu.cgb_mode = cgb;
+                    ppu.write(0xFF45, 2);
+                    ppu.write(0xFF41, LYC_EQ_LY_INT);
+                    ppu.write(addr, before);
+                    advance_one_by_one(&mut ppu, 114 * 2 - left);
+                    ppu.take_irqs(false);
+                    ppu.write(addr, after);
+                    // DMG では、STAT への書き込みそのものが割り込みを起こすことがある
+                    ppu.take_irqs(false);
+                    assert_eq!(count_stat_irqs(&mut ppu, left + 1), !in_time as u32, "cgb={cgb} {addr:X} left={left}");
+                    let written = ppu.read(addr);
+                    assert_eq!(if addr == 0xFF41 { written & 0x78 } else { written }, after, "割り込みの後で反映される");
+                }
+            }
+        }
     }
 
     /// パレット RAM は、STAT に見えるモード 3 より CPU の 1 M-cycle だけ遅れて閉じ、同じだけ遅れて開く。
@@ -2491,7 +2731,7 @@ mod tests {
                 }
                 assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (visible, 0), "scx={scx}");
                 if clear_if {
-                    ppu.on_if_write();
+                    ppu.on_if_write(0xFF);
                 }
                 ppu.emulate_cycle();
                 assert_eq!((ppu.irqs_visible_early(), ppu.take_irqs(false)), (0, if clear_if { 0 } else { 2 }));
@@ -2574,7 +2814,7 @@ mod tests {
         ppu.cgb_mode = cgb;
         ppu.write(0xFF4B, wx);
         ppu.write(0xFF40, 0xB1);
-        advance_one_by_one(&mut ppu, 114 + 19);
+        advance_one_by_one(&mut ppu, 114 + 20);
         let mut now = 0;
         while ppu.visible_mode() == Mode::Drawing {
             for &(_, addr, val) in writes.iter().filter(|w| w.0 == now) {
@@ -2584,7 +2824,7 @@ mod tests {
             now += 1;
         }
         // 行の長さは変わらない
-        advance_one_by_one(&mut ppu, 114 - 19 - now);
+        advance_one_by_one(&mut ppu, 114 - 20 - now);
         assert_eq!((ppu.ly, ppu.mode as u8), (2, Mode::OAMScan as u8));
         now
     }
@@ -2623,7 +2863,7 @@ mod tests {
             advance_one_by_one(&mut ppu, left + 60);
             ppu.window_triggered
         };
-        for (cgb, next) in [(false, 1), (true, 2)] {
+        for (cgb, next) in [(false, 0), (true, 1)] {
             assert!(triggered(cgb, next + 2, 99, 1), "今の行の比較に間に合う");
             assert!(!triggered(cgb, next + 1, 99, 1), "今の行の比較の後");
             assert!(!triggered(cgb, next + 1, 2, 99), "次の行の比較の前");
@@ -2657,7 +2897,7 @@ mod tests {
         // 再開すると必ず 0 行目から始まる
         count_stat_irqs(&mut ppu, 1000);
         ppu.write(0xFF40, PPU_ENABLE);
-        count_stat_irqs(&mut ppu, 113);
+        count_stat_irqs(&mut ppu, 112);
         assert_eq!(ppu.read(0xFF44), 0);
         count_stat_irqs(&mut ppu, 1);
         assert_eq!(ppu.read(0xFF44), 1);
@@ -2680,11 +2920,15 @@ mod tests {
     #[test]
     fn ly_reads_153_for_one_cycle_then_0() {
         let mut ppu = lcd_on();
-        count_stat_irqs(&mut ppu, 114 * 153);
+        count_stat_irqs(&mut ppu, 114 * 153 - 2);
+        assert_eq!(ppu.read(0xFF44), 152);
+        count_stat_irqs(&mut ppu, 1);
         assert_eq!(ppu.read(0xFF44), 153);
         count_stat_irqs(&mut ppu, 1);
         assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 1));
         count_stat_irqs(&mut ppu, 113);
+        assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 0), "VBlank の最後だけモード 0 に見える");
+        count_stat_irqs(&mut ppu, 1);
         assert_eq!((ppu.read(0xFF44), ppu.read(0xFF41) & 3), (0, 2));
     }
 
@@ -2714,7 +2958,7 @@ mod tests {
         let mut ppu = lcd_on();
         ppu.cgb_mode = true;
         ppu.write(0xFF41, OAM_SCAN_INT);
-        assert_eq!(count_stat_irqs(&mut ppu, 114 * 154), 145);
+        assert_eq!(count_stat_irqs(&mut ppu, 114 * 154 + 1), 145);
     }
 
     #[test]
@@ -2800,7 +3044,8 @@ mod tests {
             while ppu.ly != 5 {
                 ppu.emulate_cycle();
             }
-            ppu.stat_irq = false;
+            ppu.emulate_cycle();
+            assert!(core::mem::take(&mut ppu.stat_irq));
             ppu.write(0xFF40, 0);
             ppu.write(0xFF45, lyc_while_off);
             assert_ne!(ppu.read(0xFF41) & LYC_EQ_LY, 0, "OFF 中は比較が止まる");
