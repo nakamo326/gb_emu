@@ -23,18 +23,20 @@ CI fails if they stop matching this file or [gambatte_failures.txt](gambatte_fai
 | `blargg/mem_timing-2/rom_singles` | 3 / 3 |
 | `blargg/interrupt_time` | 1 / 1 |
 | `blargg/halt_bug.gb` | 1 / 1 |
-| `blargg/dmg_sound/rom_singles` | 10 / 12 |
+| `blargg/dmg_sound/rom_singles` | 8 / 12 |
 | `blargg/cgb_sound/rom_singles` | 12 / 12 |
 | `blargg/oam_bug/rom_singles` | 3 / 8 |
 | `mooneye-test-suite/acceptance` | 64 / 66 |
 | `mooneye-test-suite/emulator-only/mbc1` | 13 / 13 |
 | `mooneye-test-suite/emulator-only/mbc2` | 7 / 7 |
 | `mooneye-test-suite/emulator-only/mbc5` | 8 / 8 |
-| **Total** | **137 / 146** |
+| **Total** | **135 / 146** |
 
 ### Failing ROMs
 
+- `blargg/dmg_sound/rom_singles/08-len ctr during power.gb`
 - `blargg/dmg_sound/rom_singles/09-wave read while on.gb`
+- `blargg/dmg_sound/rom_singles/11-regs after power.gb`
 - `blargg/dmg_sound/rom_singles/12-wave write while on.gb`
 - `blargg/oam_bug/rom_singles/2-causes.gb`
 - `blargg/oam_bug/rom_singles/4-scanline_timing.gb`

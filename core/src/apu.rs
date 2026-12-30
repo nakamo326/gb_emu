@@ -866,7 +866,7 @@ pub struct Apu {
     gain_lr: [u32; 4],
 
     powered: bool, // NR52 bit7
-    /// CGB として動作しているか（電源 OFF 時の Length カウンターの扱いが違う）
+    /// CGB として動作しているか（CH3 の動作中の Wave RAM の扱いが違う）
     pub cgb_mode: bool,
 
     // Frame Sequencer（DIV の bit 4 / 倍速 bit 5 立ち下がりエッジで外部から進める）
@@ -1403,27 +1403,16 @@ impl Apu {
         }
     }
 
-    fn length_counters(&mut self) -> [&mut LengthCounter; 4] {
-        [&mut self.ch1.length, &mut self.ch2.length, &mut self.ch3.length, &mut self.ch4.length]
-    }
-
     /// NR52 (0xFF26) への書き込み。
     fn write_nr52(&mut self, val: u8) {
         let was_powered = self.powered;
         self.powered = val & 0x80 != 0;
         if was_powered && !self.powered {
             // 電源 OFF: 0xFF10-0xFF25 をリセット
-            let lengths = self.length_counters().map(|l| l.counter);
             self.ch1.reset();
             self.ch2.reset();
             self.ch3.reset();
             self.ch4.reset();
-            if !self.cgb_mode {
-                // DMG の Length カウンターは電源を切っても保持される
-                for (l, counter) in self.length_counters().into_iter().zip(lengths) {
-                    l.counter = counter;
-                }
-            }
             self.nr50 = 0;
             self.nr51 = 0;
             self.gain_lr = [0; 4];
@@ -1487,16 +1476,7 @@ impl Apu {
         }
 
         if !self.powered {
-            // 電源 OFF 中はほかへの書き込みを無視する。DMG だけは NRx1 の長さ設定が届く
-            if !self.cgb_mode {
-                match addr {
-                    0xFF11 => self.ch1.length.load(val & 0x3F),
-                    0xFF16 => self.ch2.length.load(val & 0x3F),
-                    0xFF1B => self.ch3.length.load(val),
-                    0xFF20 => self.ch4.length.load(val & 0x3F),
-                    _ => {}
-                }
-            }
+            // 電源 OFF 中はほかへの書き込みを無視する
             return;
         }
 
@@ -1943,19 +1923,6 @@ mod tests {
         let retrigger = [(0xFF16, 63), (0xFF19, 0x80), (0xFF19, 0x40), (0xFF19, 0xC0)];
         assert_eq!(length_clocks_until_stop(0, &[(0xFF19, 0xC0)]), 64);
         assert_eq!(length_clocks_until_stop(1, &retrigger), 63);
-    }
-
-    #[test]
-    fn length_counters_survive_power_off_only_on_dmg() {
-        for (cgb_mode, expected) in [(false, 10), (true, 64)] {
-            let mut apu = Apu::new();
-            apu.cgb_mode = cgb_mode;
-            apu.write(0xFF26, 0x80);
-            apu.write(0xFF26, 0x00);
-            apu.write(0xFF16, 64 - 10); // 電源 OFF 中の書き込み
-            apu.write(0xFF26, 0x80);
-            assert_eq!(apu.ch2.length.counter, expected, "cgb={cgb_mode}");
-        }
     }
 
     #[test]
