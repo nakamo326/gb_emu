@@ -24,9 +24,6 @@ const DUTY_MASKS: [u8; 4] = [0x80, 0x81, 0xE1, 0x7E];
 const CPU_M_CYCLES_PER_SEC: u32 = 1_048_576;
 const SAMPLE_RATE: u32 = 44100;
 
-// Frame Sequencer: 512 Hz = 2048 M-cycles ごとに1ステップ
-const FS_PERIOD: u32 = 2048;
-
 // ─── 共通サブ構造体 ───────────────────────────────────────────
 
 struct LengthCounter {
@@ -890,8 +887,7 @@ pub struct Apu {
     /// CGB として動作しているか（電源 OFF 時の Length カウンターの扱いが違う）
     pub cgb_mode: bool,
 
-    // Frame Sequencer
-    fs_counter: u32,
+    // Frame Sequencer（DIV の bit 4 / 倍速 bit 5 立ち下がりエッジで外部から進める）
     fs_step: u8,
 
     // サンプリング（分数カウンタ方式）
@@ -908,10 +904,9 @@ pub struct Apu {
     cur_lr: u32,
 }
 
-/// [`Apu::advance`] の間だけ使う、各タイマーの次回発火時刻（ループ開始からの M-cycle 数）。
+/// [`Apu::advance`] の間だけ使う、各チャンネルタイマーの次回発火時刻（ループ開始からの M-cycle 数）。
 /// 停止中チャンネルは [`IDLE`] とし、有効判定なしで一律に最小値・一致比較できるようにする。
 struct EventTimers {
-    fs: u32,
     ch1: u32,
     ch2: u32,
     ch3: u32,
@@ -935,7 +930,6 @@ impl Apu {
             gain_lr: [0; 4],
             powered: false,
             cgb_mode: false,
-            fs_counter: 0,
             fs_step: 0,
             sample_frac: 0,
             sample_rem: 24,
@@ -1032,16 +1026,9 @@ impl Apu {
             return;
         }
 
-        // 全チャンネル無効（無音）時は Frame Sequencer とサンプル生成を分離し、
-        // O(1) 乗算シフト＋単発 `push_raw_const(0, 0, count)` で一括処理する。
+        // 全チャンネル無効（無音）時は O(1) 乗算シフト＋単発 `push_raw_const(0, 0, count)` で一括処理する。
         if !self.ch1.enabled && !self.ch2.enabled && !self.ch3.enabled && !self.ch4.enabled {
             self.ch3.wave_just_read = false;
-            let mut fs_counter = self.fs_counter + n;
-            while fs_counter >= FS_PERIOD {
-                fs_counter -= FS_PERIOD;
-                self.clock_frame_sequencer();
-            }
-            self.fs_counter = fs_counter;
 
             let sample_frac = self.sample_frac;
             let sample_rem = self.sample_rem;
@@ -1087,7 +1074,7 @@ impl Apu {
         loop {
             // 次の発火サイクルの手前まで出力は一定。絶対時刻 `now` を使うことで
             // 各タイマーからの毎周回減算を省く。
-            let next_ev = end.min(t.fs.min(t.ch1).min(t.ch2).min(t.ch3).min(t.ch4));
+            let next_ev = end.min(t.ch1.min(t.ch2).min(t.ch3).min(t.ch4));
             let mut rem = next_ev - now;
             if rem < sample_rem {
                 acc_lr += cur_lr * rem;
@@ -1160,18 +1147,9 @@ impl Apu {
                 break;
             }
 
-            // 発火処理: FS → 4ch タイマー。単一チャンネルの出力変化は差分加算で mix を更新する。
+            // 発火処理: 4ch タイマー。単一チャンネルの出力変化は差分加算で mix を更新する。
             // 下位16bit(L)・上位16bit(R) とも結果は 0..=420 に収まるため、2の補数差分との
             // wrapping_mul / wrapping_add で左右を 1 演算で厳密に同時更新できる。
-            if t.fs == now {
-                // チャンネルの停止や周期変更が起きうるため、書き戻して読み直す
-                self.store_timers(&t, now);
-                self.clock_frame_sequencer();
-                self.refresh_mix();
-                cur_lr = self.cur_lr;
-                t = self.load_timers_at(now);
-                t.fs = now + FS_PERIOD;
-            }
             if t.ch1 == now {
                 let ch = &mut self.ch1;
                 t.ch1 = now + ch.period as u32;
@@ -1246,17 +1224,11 @@ impl Apu {
         self.acc_n = acc_n;
     }
 
+    /// 各チャンネルタイマーの次回発火時刻（ループ開始からの相対時刻で発火直前のサイクル数）を構築する。
     #[inline(always)]
     fn load_timers(&self) -> EventTimers {
-        self.load_timers_at(0)
-    }
-
-    /// 各タイマーの次回発火時刻（`base` からの相対時刻で発火直前のサイクル数）を構築する。
-    #[inline(always)]
-    fn load_timers_at(&self, base: u32) -> EventTimers {
-        let on = |enabled: bool, cycles: u32| if enabled { base + cycles.max(1) - 1 } else { IDLE };
+        let on = |enabled: bool, cycles: u32| if enabled { cycles.max(1) - 1 } else { IDLE };
         EventTimers {
-            fs: base + (FS_PERIOD - self.fs_counter) - 1,
             ch1: on(self.ch1.enabled, self.ch1.freq_timer as u32),
             ch2: on(self.ch2.enabled, self.ch2.freq_timer as u32),
             ch3: on(self.ch3.enabled, (self.ch3.freq_timer as u32 + 1) >> 1),
@@ -1268,7 +1240,6 @@ impl Apu {
 
     #[inline(always)]
     fn store_timers(&mut self, t: &EventTimers, now: u32) {
-        self.fs_counter = FS_PERIOD - (t.fs - now + 1);
         // 停止中チャンネルの値 (IDLE) は書き戻さない
         if t.ch1 < IDLE / 2 {
             self.ch1.freq_timer = (t.ch1 - now + 1) as u16;
@@ -1302,29 +1273,21 @@ impl Apu {
             return None;
         }
 
-        // 1. Frame Sequencer クロック
+        // 1. 各チャンネルの周波数タイマーを進める（キャッシュ済み出力が変わった場合のみ dirty）
         let mut dirty = false;
-        self.fs_counter += 1;
-        if self.fs_counter >= FS_PERIOD {
-            self.fs_counter = 0;
-            self.clock_frame_sequencer();
-            dirty = true;
-        }
-
-        // 2. 各チャンネルの周波数タイマーを進める（キャッシュ済み出力が変わった場合のみ dirty）
         dirty |= self.ch1.tick();
         dirty |= self.ch2.tick();
         dirty |= self.ch3.tick();
         dirty |= self.ch4.tick();
 
-        // 3. 出力が変化したサイクルだけステレオ合算を再計算し、毎サイクル整数積算
+        // 2. 出力が変化したサイクルだけステレオ合算を再計算し、毎サイクル整数積算
         if dirty {
             self.refresh_mix();
         }
         self.acc_lr += self.cur_lr;
         self.acc_n += 1;
 
-        // 4. サンプリング判定: 前回サンプル以降の積算値を出力する
+        // 3. サンプリング判定: 前回サンプル以降の積算値を出力する
         //    cur_l / cur_r の最大値は 4ch(各0..15) * vol(0..7) = 420。
         self.sample_frac += SAMPLE_RATE;
         self.sample_rem -= 1;
@@ -1354,8 +1317,26 @@ impl Apu {
         Some((acc_l as f32 * inv, acc_r as f32 * inv))
     }
 
+    /// 電源 ON 時に DIV-APU ビットが 1 だった場合の「初回イベントスキップ待ち」フラグ。
+    const FS_SKIP: u8 = 0x80;
+    /// 初回イベントをスキップ済みで、次のイベントから step 0 を実行する待ちフラグ。
+    const FS_SKIPPED: u8 = 0x40;
+
+    /// DIV-APU（DIV の bit 4、倍速時は bit 5 の立ち下がりエッジ）により Frame Sequencer を 1 ステップ進める。
     #[inline(never)]
-    fn clock_frame_sequencer(&mut self) {
+    pub fn clock_frame_sequencer(&mut self) {
+        if !self.powered {
+            return;
+        }
+        if self.fs_step & Self::FS_SKIP != 0 {
+            // DIV-APU ビットが 1 のときに電源 ON した直後の最初のイベントはスキップされる
+            // （extra length clock 用の bit 0 は 1 のまま保つ）
+            self.fs_step = Self::FS_SKIPPED | 1;
+            return;
+        }
+        if self.fs_step & Self::FS_SKIPPED != 0 {
+            self.fs_step = 0;
+        }
         match self.fs_step {
             0 | 4 => {
                 // Length カウンター
@@ -1384,6 +1365,7 @@ impl Apu {
             _ => {}
         }
         self.fs_step = (self.fs_step + 1) & 7;
+        self.refresh_mix();
     }
 
     pub fn read(&self, addr: u16) -> u8 {
@@ -1433,36 +1415,42 @@ impl Apu {
         [&mut self.ch1.length, &mut self.ch2.length, &mut self.ch3.length, &mut self.ch4.length]
     }
 
+    /// NR52 (0xFF26) への書き込み。`div_apu_high` は現在の DIV-APU ビット（通常 DIV bit 4 / 倍速 bit 5）。
+    pub fn write_nr52(&mut self, val: u8, div_apu_high: bool) {
+        let was_powered = self.powered;
+        self.powered = val & 0x80 != 0;
+        if was_powered && !self.powered {
+            // 電源 OFF: 0xFF10-0xFF25 をリセット
+            let lengths = self.length_counters().map(|l| l.counter);
+            self.ch1.reset();
+            self.ch2.reset();
+            self.ch3.reset();
+            self.ch4.reset();
+            if !self.cgb_mode {
+                // DMG の Length カウンターは電源を切っても保持される
+                for (l, counter) in self.length_counters().into_iter().zip(lengths) {
+                    l.counter = counter;
+                }
+            }
+            self.nr50 = 0;
+            self.nr51 = 0;
+            self.gain_lr = [0; 4];
+            self.cur_lr = 0;
+        } else if !was_powered && self.powered {
+            // 電源 ON: 次のステップが 0 になるよう Frame Sequencer をリセット（DIV 位相は保持）。
+            // ただし DIV-APU ビットが 1 の間に電源 ON すると最初のイベントがスキップされ、
+            // その間の extra length clock も有効になる。
+            self.fs_step = if div_apu_high { Self::FS_SKIP | 1 } else { 0 };
+            self.update_gains();
+            self.refresh_mix();
+        }
+    }
+
     pub fn write(&mut self, addr: u16, val: u8) {
         // NR52 と Wave RAM は電源 OFF でも書き込み可
         match addr {
             0xFF26 => {
-                let was_powered = self.powered;
-                self.powered = val & 0x80 != 0;
-                if was_powered && !self.powered {
-                    // 電源 OFF: 0xFF10-0xFF25 をリセット
-                    let lengths = self.length_counters().map(|l| l.counter);
-                    self.ch1.reset();
-                    self.ch2.reset();
-                    self.ch3.reset();
-                    self.ch4.reset();
-                    if !self.cgb_mode {
-                        // DMG の Length カウンターは電源を切っても保持される
-                        for (l, counter) in self.length_counters().into_iter().zip(lengths) {
-                            l.counter = counter;
-                        }
-                    }
-                    self.nr50 = 0;
-                    self.nr51 = 0;
-                    self.gain_lr = [0; 4];
-                    self.cur_lr = 0;
-                } else if !was_powered && self.powered {
-                    // 電源 ON: Frame Sequencer リセット
-                    self.fs_step = 0;
-                    self.fs_counter = 0;
-                    self.update_gains();
-                    self.refresh_mix();
-                }
+                self.write_nr52(val, false);
                 return;
             }
             0xFF30..=0xFF3F => {
@@ -1669,17 +1657,26 @@ mod tests {
         let chunks = [1u32, 7, 23, 64, 113, 256, 512, 1000];
         let mut remaining = 40_000u32;
         let mut idx = 0usize;
+        let mut div_rem = 2048u32;
         while remaining > 0 {
-            let n = chunks[idx % chunks.len()].min(remaining);
+            let n = chunks[idx % chunks.len()].min(remaining).min(div_rem);
             idx += 1;
             remaining -= n;
+            div_rem -= n;
             for _ in 0..n {
                 if let Some(s) = ref_apu.emulate_cycle() {
                     ref_out.push(s);
                 }
             }
             batch_apu.advance(n, &mut batch_out);
+            if div_rem == 0 {
+                ref_apu.clock_frame_sequencer();
+                batch_apu.clock_frame_sequencer();
+                div_rem = 2048;
+            }
         }
+        // 全チャンネルが Length 切れで無音化していることを確認
+        assert_eq!(ref_apu.read(0xFF26) & 0x0F, 0);
 
         // フェーズ 2: 無音区間から CH1 再トリガ + NR50/NR51/NR32/WaveRAM 途中書換 (10,000 M-cycles)
         write_both(&mut ref_apu, &mut batch_apu, 0xFF30, 0xF8);
@@ -1787,16 +1784,27 @@ mod tests {
             fast_apu.write(addr, val);
         }
 
-        for step in [17u32, 64, 256, 1024, 2048, 4096, 10_000, 10_000] {
-            for _ in 0..step {
-                if let Some((l, r)) = ref_apu.emulate_cycle() {
-                    ref_out.push((
-                        ((l * 0.2).clamp(-1.0, 1.0) * i16::MAX as f32) as i16,
-                        ((r * 0.2).clamp(-1.0, 1.0) * i16::MAX as f32) as i16,
-                    ));
+        let mut div_rem = 2048u32;
+        for mut step in [17u32, 64, 256, 1024, 2048, 4096, 10_000, 10_000] {
+            while step > 0 {
+                let n = step.min(div_rem);
+                step -= n;
+                div_rem -= n;
+                for _ in 0..n {
+                    if let Some((l, r)) = ref_apu.emulate_cycle() {
+                        ref_out.push((
+                            ((l * 0.2).clamp(-1.0, 1.0) * i16::MAX as f32) as i16,
+                            ((r * 0.2).clamp(-1.0, 1.0) * i16::MAX as f32) as i16,
+                        ));
+                    }
+                }
+                fast_apu.advance(n, &mut fast_out);
+                if div_rem == 0 {
+                    ref_apu.clock_frame_sequencer();
+                    fast_apu.clock_frame_sequencer();
+                    div_rem = 2048;
                 }
             }
-            fast_apu.advance(step, &mut fast_out);
         }
 
         assert_eq!(fast_out.0.len(), ref_out.len());
@@ -2077,5 +2085,30 @@ mod tests {
             apu.emulate_cycle();
         }
         assert_eq!((apu.ch1.duty_pos & 7, apu.ch1.out), (0, 15));
+    }
+
+    #[test]
+    fn nr52_power_on_while_div_apu_high_skips_first_event() {
+        let mut apu = Apu::new();
+        // DIV-APU ビットが 1 の状態で電源 ON → extra_length_clock=true、最初のイベントはスキップ
+        apu.write_nr52(0x80, true);
+        apu.write(0xFF16, 61); // CH2 length = 3
+        apu.write(0xFF17, 0xF0);
+        apu.write(0xFF19, 0xC0); // extra clock で 3 -> 2
+        assert_eq!(apu.ch2.length.counter, 2);
+        assert_eq!(apu.read(0xFF26) & 0x02, 0x02);
+
+        // 1 回目の DIV-APU イベントはスキップされ length が減らない
+        apu.clock_frame_sequencer();
+        assert_eq!(apu.ch2.length.counter, 2);
+
+        // 2 回目で step 0 (Length: 2 -> 1)、3 回目は step 1 (なし)、4 回目で step 2 (Length: 1 -> 0)
+        apu.clock_frame_sequencer();
+        assert_eq!(apu.ch2.length.counter, 1);
+        apu.clock_frame_sequencer();
+        assert_eq!(apu.ch2.length.counter, 1);
+        apu.clock_frame_sequencer();
+        assert_eq!(apu.ch2.length.counter, 0);
+        assert_eq!(apu.read(0xFF26) & 0x02, 0x00);
     }
 }

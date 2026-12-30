@@ -557,6 +557,10 @@ fn apu_advance_matches_emulate_cycle_on_random_writes() {
             let val = if reg == 0xFF26 { 0x80 } else { rng.byte() };
             reference.write(reg, val);
             fast.write(reg, val);
+            if rng.below(3) == 0 {
+                reference.clock_frame_sequencer();
+                fast.clock_frame_sequencer();
+            }
             let n = 1 + rng.below(1200);
             let (mut a, mut b) = (Samples::default(), Samples::default());
             for _ in 0..n {

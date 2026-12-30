@@ -38,6 +38,13 @@ impl Timer {
         self.counter
     }
 
+    /// APU の Frame Sequencer を駆動する DIV ビット（通常速度は DIV bit 4 = counter bit 10、
+    /// CGB 倍速は DIV bit 5 = counter bit 11）の現在値。立ち下がりで 1 ステップ進む。
+    #[inline(always)]
+    pub fn div_apu_bit(&self, double_speed: bool) -> bool {
+        (self.counter >> (10 + double_speed as u32)) & 1 != 0
+    }
+
     #[inline(always)]
     fn enabled(&self) -> bool {
         self.tac & 0x04 != 0
