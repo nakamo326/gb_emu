@@ -36,6 +36,7 @@
 //! | 走査 (モード 2) の途中で OAM DMA が始まるか終わると、転送中に順番が来たスプライトだけが消える。走査が終わるときに転送中かどうかで、行ごとに決める | gambatte `oamdma` の `late_sp*` |
 //! | CGB の 0xFEA0–0xFEFF は RAM か、番地で決まる値で、機種ごとに違う。使用禁止の領域なので 0 を返す | gambatte `oamdma` の `busypushFEA1` / `busypushFF01` |
 //! | HBlank DMA の始まりが、SCX の端数によって 1 M-cycle 遅れる。同じ M-cycle に割り込みを受け付けられるときは、割り込みが先になる | gambatte `dma` の `hdma_start`、`irq_precedence` の `late_hdma_vs_*` |
+//! | HBlank DMA は、HBlank に入ったときに実行していた命令が終わってから送る。それまでの書き込みは、そのブロックに間に合う | gambatte `dma` の `hdma_late_destl` / `hdma_late_length` / `hdma_late_wrambank` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!

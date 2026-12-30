@@ -354,7 +354,7 @@ fn build_hdma_halt_rom(rng: &mut Rng) -> Vec<u8> {
             }
             5 => code.extend([0x3C, 0xE0, rng.pick(&[0x11u8, 0x13, 0x14, 0x23, 0x30])]),
             6 => code.extend([0xF0, rng.pick(&[0x04u8, 0x05, 0x26, 0x41, 0x44, 0x55]), 0xE0, 0x90 + rng.below(16) as u8]),
-            // 要求されたブロックが送られる前に、転送先・長さ・VRAM バンクが変わるか、取り消される
+            // HBlank DMA の途中で、転送先・長さ・VRAM バンクが変わるか、取り消される
             7 => {
                 let (reg, val) = rng.pick(&[(0x54u8, 0xFFu8), (0x55, 0x03), (0x55, 0x83), (0x4F, 0x01)]);
                 code.extend(ldh(reg, rng.byte() & val | val & 0x80));

@@ -179,7 +179,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             }
             self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
             if self.mmu.ppu.hblank_trigger {
-                self.mmu.request_hblank_dma();
+                self.mmu.run_hblank_dma();
             }
         }
         if *pending_apu >= 1024 {
@@ -290,7 +290,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                     let quit = self.finish_vsync(pending_apu);
                     self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
                     if self.mmu.ppu.hblank_trigger {
-                        self.mmu.request_hblank_dma();
+                        self.mmu.run_hblank_dma();
                     }
                     return Some(StepResult {
                         frame_ready: true,
@@ -300,7 +300,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 }
                 self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
                 if self.mmu.ppu.hblank_trigger {
-                    self.mmu.request_hblank_dma();
+                    self.mmu.run_hblank_dma();
                 }
                 if *pending_apu >= 1024 {
                     self.mmu.apu.advance(*pending_apu, &mut self.audio);
@@ -319,7 +319,6 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     #[inline(never)]
     fn skip_hdma_stall(&mut self, pending_apu: &mut u32) -> Option<StepResult> {
         self.mmu.cancel_cart_prefetch();
-        self.mmu.run_requested_hblank_dma();
         let ds = self.mmu.double_speed();
         let skip = self.cycles_to_next_event(ds).min(self.mmu.hdma_stall);
         self.mmu.hdma_stall -= skip;
@@ -454,9 +453,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     pub fn step(&mut self) -> StepResult {
         let mut result = StepResult::default();
 
-        // HBlank DMA は命令の途中でも要求されるが、CPU が止まって転送が始まるのは命令の境界とする
+        // HBlank DMA は命令の途中でも始まるが、CPU が止まるのは命令の境界とする
         if self.hdma_stops_cpu() {
-            self.mmu.run_requested_hblank_dma();
             self.mmu.hdma_stall -= 1;
         } else {
             self.cpu.emulate_cycle(&mut self.mmu);
@@ -506,7 +504,7 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         self.mmu.if_ |= self.mmu.ppu.take_irqs(self.cpu.is_halted());
 
         if self.mmu.ppu.hblank_trigger {
-            self.mmu.request_hblank_dma();
+            self.mmu.run_hblank_dma();
         }
 
         result.double_speed = self.mmu.double_speed();
