@@ -1703,9 +1703,9 @@ impl Ppu {
         if self.mode != Mode::HBlank {
             return self.starts_line();
         }
-        let since_hblank = self.hblank_cycles() - self.hblank_remaining();
+        let since_hblank = 1 + (self.hblank_dot == LATE_HBLANK_DOT) as u8;
         self.has_hblank_irq()
-            && since_hblank == 1 + (self.hblank_dot == LATE_HBLANK_DOT) as u8
+            && self.hblank_remaining() + since_hblank == self.hblank_cycles()
             && (self.cgb_mode || matches!(self.hblank_dot, 1 | 2))
     }
 
