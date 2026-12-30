@@ -1,15 +1,18 @@
 //! game-boy-test-roms を展開したディレクトリの検証 ROM を実行し、合否の一覧を Markdown で出力する。
 //!
-//! 使い方: cargo run -p gb-host --release --example conformance <dir>
+//! 使い方: cargo run -p gb-host --release --example conformance <dir> <failures.txt>
 //!
-//! 通常は `tools/conformance.sh` から使う。画面でしか合否が分からない ROM は対象にしない。
+//! 通常は `tools/conformance.sh` から使う。数の多い gambatte の不合格は `<failures.txt>` に書き出す。
+
+mod gambatte;
+mod screen;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gb_core::bootrom::Bootrom;
 use gb_core::gameboy::GameBoy;
-use gb_core::input::NullInput;
+use gb_core::input::{ButtonState, NullInput};
 use gb_core::mmu::Mmu;
 use gb_core::platform::{NullAudio, NullDisplay};
 use gb_host::load_cartridge;
@@ -98,8 +101,61 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     results.into_iter().map(|(_, r)| r).collect()
 }
 
+/// 行の途中でレジスタを変える ROM。1 画素のずれまで問うので、合否ではなく不一致の画素数を出す。
+fn print_mealybug(root: &Path) {
+    const FRAMES: usize = 30;
+    let mut roms = vec![];
+    collect_roms(&root.join("mealybug-tearoom-tests/ppu"), &mut roms);
+    let expected = |rom: &Path| rom.with_extension("").to_str().unwrap().to_string() + "_dmg_blob.png";
+    roms.retain(|rom| Path::new(&expected(rom)).exists());
+    roms.sort();
+    assert!(!roms.is_empty());
+    let diffs = parallel_map(&roms, |rom| {
+        let output = screen::run(std::fs::read(rom).unwrap(), FRAMES, |_| ButtonState::default());
+        screen::count_diff(&output.screen, &screen::read_png(expected(rom).as_ref()), screen::dmg_color)
+    });
+    println!("\n## mealybug-tearoom-tests (DMG)\n");
+    println!("Pixels that differ from the reference image, out of 23,040.\n");
+    println!("| ROM | Different pixels |\n|---|---|");
+    for (rom, diff) in roms.iter().zip(&diffs) {
+        println!("| `{}` | {diff} |", rom.file_stem().unwrap().display());
+    }
+    println!("| **Total** | **{}** |", diffs.iter().sum::<usize>());
+}
+
+/// MBC3 の時計の ROM。メニューで試験を選び、終わるまで待って画面を比べる。
+fn print_rtc3test(root: &Path) {
+    /// 60 フレーム目から 20 フレームおきに下を `down` 回押し、140 フレーム目で A を押す。
+    fn select(frame: usize, down: usize) -> ButtonState {
+        let mut buttons = ButtonState::default();
+        buttons.down = (0..down).any(|i| (60 + i * 20..65 + i * 20).contains(&frame));
+        buttons.a = (140..145).contains(&frame);
+        buttons
+    }
+    // CGB の色は RGB555 の各 5bit を 8bit に広げたもの
+    let color = |c: u16| [c, c >> 5, c >> 10].map(|v| ((v & 31) << 3 | (v & 31) >> 2) as u8);
+    let dir = root.join("rtc3test");
+    let tests: [(&str, usize, fn(usize) -> ButtonState); 3] = [
+        ("basic-tests", 20, |f| select(f, 0)),
+        ("range-tests", 15, |f| select(f, 1)),
+        ("sub-second-writes", 35, |f| select(f, 2)),
+    ];
+    let passed = parallel_map(&tests, |&(name, seconds, buttons)| {
+        let output = screen::run(std::fs::read(dir.join("rtc3test.gb")).unwrap(), seconds * 60, buttons);
+        let expected = screen::read_png(&dir.join(format!("rtc3test-{name}-cgb.png")));
+        screen::count_diff(&output.screen, &expected, color) == 0
+    });
+    println!("\n## rtc3test (MBC3 clock)\n\n| Test | Result |\n|---|---|");
+    for ((name, ..), passed) in tests.iter().zip(passed) {
+        println!("| {name} | {} |", if passed { "pass" } else { "**fail**" });
+    }
+}
+
 fn main() {
-    let root = PathBuf::from(std::env::args().nth(1).expect("usage: conformance <dir>"));
+    let mut args = std::env::args().skip(1).map(PathBuf::from);
+    let (Some(root), Some(gambatte_failures)) = (args.next(), args.next()) else {
+        panic!("usage: conformance <dir> <failures.txt>");
+    };
     let mut summary = String::new();
     let mut failures = String::new();
     let (mut total_passed, mut total) = (0, 0);
@@ -118,5 +174,9 @@ fn main() {
         total += roms.len();
     }
     println!("| Suite | Passed |\n|---|---|\n{summary}| **Total** | **{total_passed} / {total}** |");
-    print!("\n## Failing ROMs\n\n{failures}");
+    print!("\n### Failing ROMs\n\n{failures}");
+    print_mealybug(&root);
+    print_rtc3test(&root);
+    let failures = gambatte::print_summary(&root.join("gambatte"));
+    std::fs::write(gambatte_failures, failures).unwrap();
 }
