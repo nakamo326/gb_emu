@@ -883,9 +883,8 @@ pub struct Apu {
 
     nr50: u8, // マスターボリューム / VIN (0xFF24)
     nr51: u8, // チャンネルパンニング (0xFF25)
-    /// NR50/NR51 から事前計算したチャンネル別 L/R ゲイン (0..=7)
-    gain_l: [u32; 4],
-    gain_r: [u32; 4],
+    /// NR50/NR51 から事前計算したチャンネル別 L/R ゲイン（下位16bit=L, 上位16bit=R、各 0..=7）
+    gain_lr: [u32; 4],
 
     powered: bool, // NR52 bit7
     /// CGB として動作しているか（電源 OFF 時の Length カウンターの扱いが違う）
@@ -900,19 +899,17 @@ pub struct Apu {
     /// 次のサンプル送出までの残り通常 M-cycle 数 (常に 1..=24。除算なしでイベント境界を算出)
     sample_rem: u32,
 
-    // ダウンサンプリング用のボックスフィルタ累積 (前回サンプル以降の mix 出力の整数総和)。
-    // 瞬時値の間引きだと矩形波/ノイズの高調波が折り返してエイリアシング (耳障りな
-    // ざらつき) になるため、サンプル間の全 M-cycle を整数で積算し出力時だけ f32 化する。
-    acc_l: u32,
-    acc_r: u32,
+    // ダウンサンプリング用のボックスフィルタ累積（下位16bit=L, 上位16bit=R）。
+    // 1 サンプルは最大 24 M-cycle、1 M-cycle の出力は最大 420 なので累積値は最大 10,080 < 65,536。
+    // 下位から上位へ桁上げしないため、1 本の u32 で左右同時に乗算・積算できる。
+    acc_lr: u32,
     acc_n: u32,
-    // 現在のステレオ出力キャッシュ (いずれかのチャンネル出力やレジスタが変わったときだけ再計算)
-    cur_l: u32,
-    cur_r: u32,
+    /// 現在のステレオ出力キャッシュ（下位16bit=L, 上位16bit=R、各 0..=420）
+    cur_lr: u32,
 }
 
-/// [`Apu::advance`] の間だけ使う、各タイマーの「発火サイクルを含む残り M-cycle 数」。
-/// 停止中チャンネルは [`IDLE`] とし、有効判定なしで一律に減算・比較できるようにする。
+/// [`Apu::advance`] の間だけ使う、各タイマーの次回発火時刻（ループ開始からの M-cycle 数）。
+/// 停止中チャンネルは [`IDLE`] とし、有効判定なしで一律に最小値・一致比較できるようにする。
 struct EventTimers {
     fs: u32,
     ch1: u32,
@@ -923,7 +920,7 @@ struct EventTimers {
     ch4: u32,
 }
 
-/// 1 回の `advance` では届かない残りサイクル数。
+/// 1 回の `advance` では届かない発火時刻。
 const IDLE: u32 = 1 << 30;
 
 impl Apu {
@@ -935,19 +932,16 @@ impl Apu {
             ch4: Channel4::new(),
             nr50: 0,
             nr51: 0,
-            gain_l: [0; 4],
-            gain_r: [0; 4],
+            gain_lr: [0; 4],
             powered: false,
             cgb_mode: false,
             fs_counter: 0,
             fs_step: 0,
             sample_frac: 0,
             sample_rem: 24,
-            acc_l: 0,
-            acc_r: 0,
+            acc_lr: 0,
             acc_n: 0,
-            cur_l: 0,
-            cur_r: 0,
+            cur_lr: 0,
         }
     }
 
@@ -958,8 +952,9 @@ impl Apu {
         let rv = (self.nr50 & 0x07) as u32;
         let nr51 = self.nr51;
         for i in 0..4 {
-            self.gain_l[i] = if (nr51 & (0x10 << i)) != 0 { lv } else { 0 };
-            self.gain_r[i] = if (nr51 & (0x01 << i)) != 0 { rv } else { 0 };
+            let l = if (nr51 & (0x10 << i)) != 0 { lv } else { 0 };
+            let r = if (nr51 & (0x01 << i)) != 0 { rv } else { 0 };
+            self.gain_lr[i] = l | (r << 16);
         }
     }
 
@@ -969,14 +964,10 @@ impl Apu {
         let c2 = self.ch2.out;
         let c3 = self.ch3.out;
         let c4 = self.ch4.out;
-        self.cur_l = c1 * self.gain_l[0]
-            + c2 * self.gain_l[1]
-            + c3 * self.gain_l[2]
-            + c4 * self.gain_l[3];
-        self.cur_r = c1 * self.gain_r[0]
-            + c2 * self.gain_r[1]
-            + c3 * self.gain_r[2]
-            + c4 * self.gain_r[3];
+        self.cur_lr = c1 * self.gain_lr[0]
+            + c2 * self.gain_lr[1]
+            + c3 * self.gain_lr[2]
+            + c4 * self.gain_lr[3];
     }
 
     /// 1_048_576 - 23 * 44_100 = 34_276: ラップ直後の sample_frac がこれ以上なら次サンプルは 23 サイクル後。
@@ -1023,8 +1014,7 @@ impl Apu {
         }
         if !self.powered {
             self.ch3.wave_just_read = false;
-            self.acc_l = 0;
-            self.acc_r = 0;
+            self.acc_lr = 0;
             self.acc_n = 0;
             let sample_frac = self.sample_frac;
             let sample_rem = self.sample_rem;
@@ -1066,10 +1056,9 @@ impl Apu {
             let first_acc_n = self.acc_n + sample_rem;
 
             let mut zero_count = 0u32;
-            if (self.acc_l | self.acc_r) != 0 {
-                audio.push_raw(self.acc_l, self.acc_r, first_acc_n);
-                self.acc_l = 0;
-                self.acc_r = 0;
+            if self.acc_lr != 0 {
+                audio.push_raw(self.acc_lr & 0xFFFF, self.acc_lr >> 16, first_acc_n);
+                self.acc_lr = 0;
             } else {
                 zero_count = 1;
             }
@@ -1087,108 +1076,131 @@ impl Apu {
         let mut t = self.load_timers();
         let mut sample_frac = self.sample_frac;
         let mut sample_rem = self.sample_rem;
-        let mut acc_l = self.acc_l;
-        let mut acc_r = self.acc_r;
+        let mut span_start = sample_rem;
+        let mut acc_lr = self.acc_lr;
         let mut acc_n = self.acc_n;
+        let mut cur_lr = self.cur_lr;
+        let end = n;
+        let mut now = 0u32;
         self.ch3.wave_just_read = false;
 
         loop {
-            // 次の発火サイクルの手前まで出力は一定。区間をまとめて積算し、
-            // O(1) 乗算シフト＋`push_raw_const` で複数サンプルを一括送出する。
-            let chunk = n.min(t.fs.min(t.ch1).min(t.ch2).min(t.ch3).min(t.ch4) - 1);
-            let cur_l = self.cur_l;
-            let cur_r = self.cur_r;
-            let mut rem = chunk;
+            // 次の発火サイクルの手前まで出力は一定。絶対時刻 `now` を使うことで
+            // 各タイマーからの毎周回減算を省く。
+            let next_ev = end.min(t.fs.min(t.ch1).min(t.ch2).min(t.ch3).min(t.ch4));
+            let mut rem = next_ev - now;
             if rem < sample_rem {
-                acc_l += cur_l * rem;
-                acc_r += cur_r * rem;
+                acc_lr += cur_lr * rem;
                 acc_n += rem;
-                sample_frac += SAMPLE_RATE * rem;
                 sample_rem -= rem;
             } else {
-                acc_l += cur_l * sample_rem;
-                acc_r += cur_r * sample_rem;
+                acc_lr += cur_lr * sample_rem;
                 acc_n += sample_rem;
                 rem -= sample_rem;
-                sample_frac = sample_frac + SAMPLE_RATE * sample_rem - CPU_M_CYCLES_PER_SEC;
-                audio.push_raw(acc_l, acc_r, acc_n);
+                sample_frac = sample_frac + SAMPLE_RATE * span_start - CPU_M_CYCLES_PER_SEC;
+                audio.push_raw(acc_lr & 0xFFFF, acc_lr >> 16, acc_n);
 
-                if A::BATCH_CONST_SAMPLES || (cur_l | cur_r) == 0 {
-                    let (count, new_frac, new_rem, rem_left) =
-                        Self::advance_sample_span(sample_frac, rem);
-                    if count > 0 {
-                        audio.push_raw_const(cur_l, cur_r, count);
+                let mut sr = Self::next_sample_rem(sample_frac);
+                if rem < sr {
+                    acc_lr = cur_lr * rem;
+                    acc_n = rem;
+                    span_start = sr;
+                    sample_rem = sr - rem;
+                } else if A::BATCH_CONST_SAMPLES || cur_lr == 0 {
+                    if rem < 72 {
+                        let mut count = 0u32;
+                        while rem >= sr {
+                            rem -= sr;
+                            if sr == 23 {
+                                sample_frac -= Self::STEP23_SUB;
+                                sr = 24;
+                            } else {
+                                sample_frac += Self::STEP24_ADD;
+                                sr = if sample_frac >= Self::STEP23_SUB { 23 } else { 24 };
+                            }
+                            count += 1;
+                        }
+                        audio.push_raw_const(cur_lr & 0xFFFF, cur_lr >> 16, count);
+                        acc_lr = cur_lr * rem;
+                        acc_n = rem;
+                        span_start = sr;
+                        sample_rem = sr - rem;
+                    } else {
+                        let (count, new_frac, new_rem, rem_left) =
+                            Self::advance_sample_span(sample_frac, rem);
+                        audio.push_raw_const(cur_lr & 0xFFFF, cur_lr >> 16, count);
+                        acc_lr = cur_lr * rem_left;
+                        acc_n = rem_left;
+                        sample_frac = new_frac;
+                        span_start = new_rem;
+                        sample_rem = new_rem;
                     }
-                    acc_l = cur_l * rem_left;
-                    acc_r = cur_r * rem_left;
-                    acc_n = rem_left;
-                    sample_frac = new_frac;
-                    sample_rem = new_rem;
                 } else {
-                    sample_rem = Self::next_sample_rem(sample_frac);
-                    while rem >= sample_rem {
-                        let s = sample_rem;
+                    while rem >= sr {
+                        let s = sr;
                         rem -= s;
                         if s == 23 {
                             sample_frac -= Self::STEP23_SUB;
-                            sample_rem = 24;
+                            sr = 24;
                         } else {
                             sample_frac += Self::STEP24_ADD;
-                            sample_rem = if sample_frac >= Self::STEP23_SUB { 23 } else { 24 };
+                            sr = if sample_frac >= Self::STEP23_SUB { 23 } else { 24 };
                         }
-                        audio.push_raw(cur_l * s, cur_r * s, s);
+                        let prod = cur_lr * s;
+                        audio.push_raw(prod & 0xFFFF, prod >> 16, s);
                     }
-                    acc_l = cur_l * rem;
-                    acc_r = cur_r * rem;
+                    acc_lr = cur_lr * rem;
                     acc_n = rem;
-                    sample_frac += SAMPLE_RATE * rem;
-                    sample_rem -= rem;
+                    span_start = sr;
+                    sample_rem = sr - rem;
                 }
             }
-            n -= chunk;
-            t.fs -= chunk;
-            t.ch1 -= chunk;
-            t.ch2 -= chunk;
-            t.ch3 -= chunk;
-            t.ch4 -= chunk;
-            if n == 0 {
+            now = next_ev;
+            if now == end {
                 break;
             }
 
-            // 発火処理: FS → 4ch タイマー → 出力変化時のみ mix 再計算。
-            // 発火サイクル自身は新しい出力で積算されるので、次の区間の先頭に含める（残り = 周期 + 1）。
-            let mut dirty = false;
-            if t.fs == 1 {
+            // 発火処理: FS → 4ch タイマー。単一チャンネルの出力変化は差分加算で mix を更新する。
+            // 下位16bit(L)・上位16bit(R) とも結果は 0..=420 に収まるため、2の補数差分との
+            // wrapping_mul / wrapping_add で左右を 1 演算で厳密に同時更新できる。
+            if t.fs == now {
                 // チャンネルの停止や周期変更が起きうるため、書き戻して読み直す
-                self.store_timers(&t);
+                self.store_timers(&t, now);
                 self.clock_frame_sequencer();
-                t = self.load_timers();
-                t.fs = FS_PERIOD + 1;
-                dirty = true;
+                self.refresh_mix();
+                cur_lr = self.cur_lr;
+                t = self.load_timers_at(now);
+                t.fs = now + FS_PERIOD;
             }
-            if t.ch1 == 1 {
+            if t.ch1 == now {
                 let ch = &mut self.ch1;
-                t.ch1 = ch.period as u32 + 1;
+                t.ch1 = now + ch.period as u32;
                 let pos = (ch.duty_pos + 1) & 7;
                 let high = (ch.duty_mask >> pos) & 1;
                 ch.duty_pos = pos | (high << 7);
                 let out = if high != 0 { ch.envelope.current_vol as u32 } else { 0 };
-                dirty |= out != ch.out;
-                ch.out = out;
+                if out != ch.out {
+                    let delta = out.wrapping_sub(ch.out);
+                    ch.out = out;
+                    cur_lr = cur_lr.wrapping_add(delta.wrapping_mul(self.gain_lr[0]));
+                }
             }
-            if t.ch2 == 1 {
+            if t.ch2 == now {
                 let ch = &mut self.ch2;
-                t.ch2 = ch.period as u32 + 1;
+                t.ch2 = now + ch.period as u32;
                 let pos = (ch.duty_pos + 1) & 7;
                 let high = (ch.duty_mask >> pos) & 1;
                 ch.duty_pos = pos | (high << 7);
                 let out = if high != 0 { ch.envelope.current_vol as u32 } else { 0 };
-                dirty |= out != ch.out;
-                ch.out = out;
+                if out != ch.out {
+                    let delta = out.wrapping_sub(ch.out);
+                    ch.out = out;
+                    cur_lr = cur_lr.wrapping_add(delta.wrapping_mul(self.gain_lr[1]));
+                }
             }
-            if t.ch3 == 1 {
+            if t.ch3 == now {
                 let ch = &mut self.ch3;
-                if n == 1 && (t.ch3_odd == 0 || ch.period == 1) {
+                if end - now == 1 && (t.ch3_odd == 0 || ch.period == 1) {
                     ch.wave_just_read = true;
                 }
                 let mut half = 2 - t.ch3_odd;
@@ -1200,42 +1212,51 @@ impl Apu {
                         ch.wave_pos = (ch.wave_pos + 1) & 31;
                     }
                 }
-                t.ch3 = ((half + 1) >> 1) + 1;
+                t.ch3 = now + ((half + 1) >> 1);
                 t.ch3_odd = half & 1;
                 let out = ch.calc_out_enabled();
-                dirty |= out != ch.out;
-                ch.out = out;
+                if out != ch.out {
+                    let delta = out.wrapping_sub(ch.out);
+                    ch.out = out;
+                    cur_lr = cur_lr.wrapping_add(delta.wrapping_mul(self.gain_lr[2]));
+                }
             }
-            if t.ch4 == 1 {
+            if t.ch4 == now {
                 let ch = &mut self.ch4;
-                t.ch4 = ch.period + 1;
+                t.ch4 = now + ch.period;
                 let xor_bit = (ch.lfsr & 1) ^ ((ch.lfsr >> 1) & 1);
                 ch.lfsr = (ch.lfsr >> 1) | (xor_bit << 14);
                 if ch.nr43 & 0x08 != 0 {
                     ch.lfsr = (ch.lfsr & !0x40) | (xor_bit << 6);
                 }
                 let out = if ch.lfsr & 1 == 0 { ch.envelope.current_vol as u32 } else { 0 };
-                dirty |= out != ch.out;
-                ch.out = out;
-            }
-            if dirty {
-                self.refresh_mix();
+                if out != ch.out {
+                    let delta = out.wrapping_sub(ch.out);
+                    ch.out = out;
+                    cur_lr = cur_lr.wrapping_add(delta.wrapping_mul(self.gain_lr[3]));
+                }
             }
         }
 
-        self.store_timers(&t);
-        self.sample_frac = sample_frac;
+        self.store_timers(&t, end);
+        self.cur_lr = cur_lr;
+        self.sample_frac = sample_frac + SAMPLE_RATE * (span_start - sample_rem);
         self.sample_rem = sample_rem;
-        self.acc_l = acc_l;
-        self.acc_r = acc_r;
+        self.acc_lr = acc_lr;
         self.acc_n = acc_n;
     }
 
     #[inline(always)]
     fn load_timers(&self) -> EventTimers {
-        let on = |enabled: bool, cycles: u32| if enabled { cycles.max(1) } else { IDLE };
+        self.load_timers_at(0)
+    }
+
+    /// 各タイマーの次回発火時刻（`base` からの相対時刻で発火直前のサイクル数）を構築する。
+    #[inline(always)]
+    fn load_timers_at(&self, base: u32) -> EventTimers {
+        let on = |enabled: bool, cycles: u32| if enabled { base + cycles.max(1) - 1 } else { IDLE };
         EventTimers {
-            fs: FS_PERIOD - self.fs_counter,
+            fs: base + (FS_PERIOD - self.fs_counter) - 1,
             ch1: on(self.ch1.enabled, self.ch1.freq_timer as u32),
             ch2: on(self.ch2.enabled, self.ch2.freq_timer as u32),
             ch3: on(self.ch3.enabled, (self.ch3.freq_timer as u32 + 1) >> 1),
@@ -1246,20 +1267,20 @@ impl Apu {
     }
 
     #[inline(always)]
-    fn store_timers(&mut self, t: &EventTimers) {
-        self.fs_counter = FS_PERIOD - t.fs;
-        // 停止中チャンネルの値 (IDLE から減ったもの) は書き戻さない
+    fn store_timers(&mut self, t: &EventTimers, now: u32) {
+        self.fs_counter = FS_PERIOD - (t.fs - now + 1);
+        // 停止中チャンネルの値 (IDLE) は書き戻さない
         if t.ch1 < IDLE / 2 {
-            self.ch1.freq_timer = t.ch1 as u16;
+            self.ch1.freq_timer = (t.ch1 - now + 1) as u16;
         }
         if t.ch2 < IDLE / 2 {
-            self.ch2.freq_timer = t.ch2 as u16;
+            self.ch2.freq_timer = (t.ch2 - now + 1) as u16;
         }
         if t.ch3 < IDLE / 2 {
-            self.ch3.freq_timer = (t.ch3 * 2 - t.ch3_odd) as u16;
+            self.ch3.freq_timer = ((t.ch3 - now + 1) * 2 - t.ch3_odd) as u16;
         }
         if t.ch4 < IDLE / 2 {
-            self.ch4.freq_timer = t.ch4;
+            self.ch4.freq_timer = t.ch4 - now + 1;
         }
     }
 
@@ -1269,8 +1290,7 @@ impl Apu {
         if !self.powered {
             self.ch3.wave_just_read = false;
             // 無音サンプルでカウンタを回す
-            self.acc_l = 0;
-            self.acc_r = 0;
+            self.acc_lr = 0;
             self.acc_n = 0;
             self.sample_frac += SAMPLE_RATE;
             self.sample_rem -= 1;
@@ -1301,8 +1321,7 @@ impl Apu {
         if dirty {
             self.refresh_mix();
         }
-        self.acc_l += self.cur_l;
-        self.acc_r += self.cur_r;
+        self.acc_lr += self.cur_lr;
         self.acc_n += 1;
 
         // 4. サンプリング判定: 前回サンプル以降の積算値を出力する
@@ -1312,9 +1331,8 @@ impl Apu {
         if self.sample_rem == 0 {
             self.sample_frac -= CPU_M_CYCLES_PER_SEC;
             self.sample_rem = Self::next_sample_rem(self.sample_frac);
-            let out = (self.acc_l, self.acc_r, self.acc_n);
-            self.acc_l = 0;
-            self.acc_r = 0;
+            let out = (self.acc_lr & 0xFFFF, self.acc_lr >> 16, self.acc_n);
+            self.acc_lr = 0;
             self.acc_n = 0;
             return Some(out);
         }
@@ -1436,10 +1454,8 @@ impl Apu {
                     }
                     self.nr50 = 0;
                     self.nr51 = 0;
-                    self.gain_l = [0; 4];
-                    self.gain_r = [0; 4];
-                    self.cur_l = 0;
-                    self.cur_r = 0;
+                    self.gain_lr = [0; 4];
+                    self.cur_lr = 0;
                 } else if !was_powered && self.powered {
                     // 電源 ON: Frame Sequencer リセット
                     self.fs_step = 0;
@@ -1496,6 +1512,16 @@ impl Apu {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn raw_acc_to_i16_slow<const VOL_PCT: u32>(acc: u32, n: u32) -> i16 {
+    if acc == 0 || n == 0 {
+        return 0;
+    }
+    let v = (acc as u64 * VOL_PCT as u64 * 32_767) / (84_000 * n as u64);
+    v.min(32_767) as i16
+}
+
 /// APU の整数積算値 `(acc, acc_n)` を、浮動小数点を使わずに `i16` PCM サンプルへ直接変換する。
 ///
 /// `VOL_PCT` は出力音量（0..=100、例: 20 = 0.2）。
@@ -1508,17 +1534,12 @@ pub fn raw_acc_to_i16<const VOL_PCT: u32>(acc: u32, acc_n: u32) -> i16 {
     }
     let scale_23 = const { ((VOL_PCT as u64 * 32_767 * 65_536 + 42_000 * 23) / (84_000 * 23)) as u32 };
     let scale_24 = const { ((VOL_PCT as u64 * 32_767 * 65_536 + 42_000 * 24) / (84_000 * 24)) as u32 };
-    if acc == 0 || acc_n == 0 {
-        return 0;
-    }
-    match acc_n {
-        23 => ((acc.saturating_mul(scale_23) + 32_768) >> 16).min(32_767) as i16,
-        24 => ((acc.saturating_mul(scale_24) + 32_768) >> 16).min(32_767) as i16,
-        n => {
-            let v = (acc as u64 * VOL_PCT as u64 * 32_767) / (84_000 * n as u64);
-            v.min(32_767) as i16
-        }
-    }
+    let scale = match acc_n {
+        23 => scale_23,
+        24 => scale_24,
+        n => return raw_acc_to_i16_slow::<VOL_PCT>(acc, n),
+    };
+    (((acc as u64 * scale as u64 + 32_768) >> 16).min(32_767)) as i16
 }
 
 /// 一定出力スパンにおける 1 M-cycle あたりの整数出力値 `cur` (0..=420) を
@@ -1529,10 +1550,7 @@ pub fn raw_const_to_i16<const VOL_PCT: u32>(cur: u32) -> i16 {
         assert!(VOL_PCT <= 100, "VOL_PCT must be <= 100");
     }
     let scale = const { ((VOL_PCT as u64 * 32_767 * 65_536 + 42_000) / 84_000) as u32 };
-    if cur == 0 {
-        return 0;
-    }
-    ((cur.saturating_mul(scale) + 32_768) >> 16).min(32_767) as i16
+    (((cur as u64 * scale as u64 + 32_768) >> 16).min(32_767)) as i16
 }
 
 #[cfg(test)]
