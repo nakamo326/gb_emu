@@ -59,6 +59,10 @@ pub trait MemoryBus {
     /// bit7（速度フラグ）は通常の write() 経由では変更できない内部状態のため、
     /// 専用メソッドとして公開する。
     fn perform_speed_switch(&mut self);
+    /// CPU が HALT に入った。
+    fn on_halt(&mut self);
+    /// CPU が HALT から復帰した。
+    fn on_unhalt(&mut self);
 }
 
 /// 0xFF00..=0xFFFF の各番地に 1bit を割り当てた集合を作る。
@@ -112,6 +116,16 @@ static IO_WRITE_STABLE: [u32; 8] = io_set(&[
     (0x70, 0x70), // SVBK
 ]);
 
+/// CPU が HALT 中か。HBlank DMA の停止と再開に使う。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Halt {
+    No,
+    /// HBlank 中に HALT に入った
+    InHblank,
+    /// HBlank 以外で HALT に入った
+    OutsideHblank,
+}
+
 /// フィールド順は意図的: ARM のロード/ストア即値オフセットは 4KB までしか届かないため、
 /// 毎命令触れる小さなフィールドを先頭に集め、大きな配列を持つ `wram` / `ppu` を末尾に置く。
 /// 既定の `repr(Rust)` では並びが保証されず、97KB 先への `movw/movt` が各所に展開される。
@@ -138,6 +152,8 @@ pub struct Mmu<C: CartridgeBus> {
     hdma_hblank_mode: bool,
     /// HDMA が CPU を止める残り CPU M-cycle 数。転送自体は開始時に済ませ、時間だけを後から進める
     pub hdma_stall: u32,
+    /// CPU の HALT 状態
+    halt: Halt,
     pub joypad: Joypad,
     pub cart: C,
     pub hram: HRam,
@@ -170,6 +186,7 @@ impl<C: CartridgeBus> Mmu<C> {
             hdma_remaining: 0,
             hdma_hblank_mode: false,
             hdma_stall: 0,
+            halt: Halt::No,
             if_: 0,
             ie: 0,
             #[cfg(feature = "test-harness")]
@@ -198,6 +215,7 @@ impl<C: CartridgeBus> Mmu<C> {
             core::ptr::addr_of_mut!((*dst).hdma_remaining).write(0);
             core::ptr::addr_of_mut!((*dst).hdma_hblank_mode).write(false);
             core::ptr::addr_of_mut!((*dst).hdma_stall).write(0);
+            core::ptr::addr_of_mut!((*dst).halt).write(Halt::No);
             core::ptr::addr_of_mut!((*dst).if_).write(0);
             core::ptr::addr_of_mut!((*dst).ie).write(0);
             core::ptr::addr_of_mut!((*dst).serial).write(Serial::new());
@@ -230,6 +248,19 @@ impl<C: CartridgeBus> Mmu<C> {
         if self.cgb_mode && self.key1 & 0x01 != 0 {
             self.key1 = (self.key1 ^ 0x80) & !0x01;
             self.timer.write(0xFF04, 0);
+        }
+    }
+
+    fn on_halt(&mut self) {
+        self.halt = if self.ppu.in_hblank() { Halt::InHblank } else { Halt::OutsideHblank };
+    }
+
+    /// HALT 中に HBlank に入り、まだ HBlank にいれば、止めていた HBlank DMA を 1 ブロック送る。
+    fn on_unhalt(&mut self) {
+        let entered_hblank = self.halt == Halt::OutsideHblank && self.ppu.in_hblank();
+        self.halt = Halt::No;
+        if entered_hblank {
+            self.step_hblank_dma();
         }
     }
 
@@ -298,10 +329,10 @@ impl<C: CartridgeBus> Mmu<C> {
         self.hdma_stall += blocks * if self.double_speed() { 16 } else { 8 };
     }
 
-    /// HBlank タイミングで 16 バイトブロックを VRAM に転送する（HBlank DMA）。
+    /// HBlank タイミングで 16 バイトブロックを VRAM に転送する（HBlank DMA）。CPU の HALT 中は止まる。
     /// PPU の hblank_trigger が立っているタイミングで GameBoy::step から呼ぶ。
     pub fn step_hblank_dma(&mut self) {
-        if !self.has_pending_hblank_dma() {
+        if !self.has_pending_hblank_dma() || self.halt != Halt::No {
             return;
         }
         self.copy_hdma_block(self.hdma_src, self.hdma_dst);
@@ -718,6 +749,14 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     fn perform_speed_switch(&mut self) {
         Mmu::perform_speed_switch(self)
     }
+    #[inline(always)]
+    fn on_halt(&mut self) {
+        Mmu::on_halt(self)
+    }
+    #[inline(always)]
+    fn on_unhalt(&mut self) {
+        Mmu::on_unhalt(self)
+    }
 }
 
 #[cfg(test)]
@@ -763,6 +802,35 @@ mod tests {
         mmu.write(0xFF55, 0x03);
         mmu.step_hblank_dma();
         assert_eq!((transferred_blocks(&mmu), mmu.read(0xFF55)), (1, 0x83));
+    }
+
+    /// HALT 中は止まり、HALT 中に入った HBlank で復帰したときだけ、その場で 1 ブロック送る。
+    #[test]
+    fn hblank_dma_pauses_while_cpu_is_halted() {
+        // モード 2 の先頭で HALT に入ってから、復帰するまでの M-cycle 数と、送られるブロック数
+        for (halted_cycles, expected) in [(40, 0), (100, 1), (114 + 10, 0), (114 + 100, 1)] {
+            let mut mmu = cgb_with_hdma_setup();
+            mmu.write(0xFF40, 0x80);
+            (0..114).for_each(|_| _ = mmu.ppu.emulate_cycle());
+            mmu.write(0xFF55, 0x84);
+            mmu.on_halt();
+            for _ in 0..halted_cycles {
+                mmu.ppu.hblank_trigger = false;
+                mmu.ppu.emulate_cycle();
+                if mmu.ppu.hblank_trigger {
+                    mmu.step_hblank_dma();
+                }
+            }
+            assert_eq!(transferred_blocks(&mmu), 0);
+            mmu.on_unhalt();
+            assert_eq!(transferred_blocks(&mmu), expected, "{halted_cycles}");
+        }
+        // HBlank 中に HALT に入ったときは、その HBlank の分は送り終えている
+        let mut mmu = cgb_with_hdma_setup();
+        mmu.write(0xFF55, 0x84); // LCD OFF はモード 0 なので、すぐに 1 ブロック送る
+        mmu.on_halt();
+        mmu.on_unhalt();
+        assert_eq!(transferred_blocks(&mmu), 1);
     }
 
     #[test]

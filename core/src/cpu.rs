@@ -84,6 +84,12 @@ impl Cpu {
         self.halted
     }
 
+    #[inline(always)]
+    fn leave_halt<B: MemoryBus>(&mut self, bus: &mut B) {
+        self.halted = false;
+        bus.on_unhalt();
+    }
+
     /// 命令単位の高速一括実行 (`run_fast`) に入れる状態か
     #[inline(always)]
     pub fn can_run_fast(&self, pending_irq: u8) -> bool {
@@ -146,7 +152,7 @@ impl Cpu {
             // HALT から割り込みで復帰
             if self.halted {
                 if pending != 0 {
-                    self.halted = false;
+                    self.leave_halt(bus);
                 } else {
                     // まだ HALT 中: 命令境界を維持して待機
                     return;

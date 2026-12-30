@@ -236,6 +236,10 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     fn step_strict_instruction(&mut self, pending_apu: &mut u32) -> Option<StepResult> {
         // APU レジスタ域 (0xFF10..=0xFF3F) に触りうる命令のときだけ毎サイクル APU を同期する。
         let sync_apu = self.cpu.strict_step_needs_apu_sync(&self.mmu);
+        if self.cpu.is_halted() {
+            // HALT から復帰すると HBlank DMA が始まることがある
+            self.sync_apu_for_hblank_dma(pending_apu);
+        }
         loop {
             if sync_apu && *pending_apu > 0 {
                 self.mmu.apu.advance(*pending_apu, &mut self.audio);
@@ -373,6 +377,9 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
 
             // 2. 割り込みディスパッチ (5 M-cycle) の一括高速実行
             if self.cpu.can_dispatch_interrupt_fast(pending) && self.cycles_to_next_event(ds) >= 5 {
+                if self.cpu.is_halted() {
+                    self.sync_apu_for_hblank_dma(&mut pending_apu);
+                }
                 if self.cpu.dispatch_interrupt_fast(&mut self.mmu) {
                     let (frame_ready, quit) = self.advance_timer_ppu(5, ds, &mut pending_apu);
                     if frame_ready || quit {

@@ -309,6 +309,70 @@ fn run_frame_matches_step_on_random_programs() {
     assert!(compared as u64 >= count * FRAMES as u64 / 2, "only {compared} frames compared");
 }
 
+/// HBlank DMA・HALT・速度の切り替え・APU への書き込みを短い間隔で繰り返すプログラム。
+/// 乱数の命令列では、これらが重なることも、割り込みなしで切り替えが終わることも少ない。
+fn build_hdma_halt_rom(rng: &mut Rng) -> Vec<u8> {
+    let mut rom = vec![0; ROM_BANKS * 0x4000];
+    for v in (0x40..=0x60).step_by(8) {
+        // ISR: HDMA5 を読んで WRAM に残す
+        rom[v..v + 8].copy_from_slice(&[0xF5, 0xF0, 0x55, 0xEA, rng.byte(), 0xC1, 0xF1, 0xD9]);
+    }
+    rom[0x100..0x103].copy_from_slice(&[0xC3, 0x50, 0x01]);
+    rom[0x143] = 0x80;
+    let ldh = |reg: u8, val: u8| [0x3E, val, 0xE0, reg];
+    let mut code = vec![0x31, 0xF0, 0xDF];
+    for (reg, val) in [
+        (0x26, 0x80),
+        (0x24, 0x77),
+        (0x25, 0xFF),
+        (0x07, 0x04 | rng.byte()),
+        (0x45, rng.byte() % 154),
+        (0x41, rng.byte() & 0x78),
+        (0x40, 0x91),
+        (0x43, rng.byte()),
+    ] {
+        code.extend(ldh(reg, val));
+    }
+    while code.len() < 0x1000 {
+        code.extend(std::iter::repeat_n(0, rng.below(40) as usize));
+        match rng.below(8) {
+            0..=1 => {
+                let src = rng.pick(&[0xC0u8, 0x40, 0xFF]);
+                code.extend(ldh(0x51, src));
+                code.extend(ldh(0x52, rng.byte()));
+                code.extend(ldh(0x55, 0x80 | rng.byte()));
+            }
+            // HALT から必ず復帰できるよう、VBlank か STAT を許可する
+            2..=3 => {
+                code.extend(ldh(0xFF, rng.pick(&[1u8, 3, 7])));
+                code.extend([rng.pick(&[0xF3u8, 0xFB]), 0x00, 0x76, 0x00]);
+            }
+            4 => {
+                code.extend(ldh(0xFF, rng.pick(&[0u8, 0, 1, 2, 4])));
+                code.extend(ldh(0x4D, 0x01));
+                code.extend([0x10, 0x00]);
+            }
+            5 => code.extend([0x3C, 0xE0, rng.pick(&[0x11u8, 0x13, 0x14, 0x23, 0x30])]),
+            6 => code.extend([0xF0, rng.pick(&[0x04u8, 0x05, 0x26, 0x41, 0x44, 0x55]), 0xE0, 0x90 + rng.below(16) as u8]),
+            _ => code.extend([0xAF, 0xE0, 0x0F]),
+        }
+    }
+    code.extend([0xC3, 0x50, 0x01]);
+    rom[0x150..0x150 + code.len()].copy_from_slice(&code);
+    rom
+}
+
+#[test]
+fn run_frame_matches_step_with_hblank_dma_halt_and_speed_switch() {
+    let (base, count) = (env_or("FUZZ_BASE", 1), env_or("FUZZ_SEEDS", default_seeds() / 5));
+    let seeds: Vec<u64> = (base..base + count).collect();
+    let compared = sum_over_seeds(&seeds, |seed| {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        compare_frames(&build_hdma_halt_rom(&mut rng), seed)
+    });
+    assert_eq!(compared as u64, count * FRAMES as u64);
+}
+
 #[test]
 fn apu_advance_matches_emulate_cycle_on_random_writes() {
     use crate::apu::Apu;

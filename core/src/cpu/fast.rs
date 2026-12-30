@@ -967,7 +967,9 @@ impl Cpu {
         }
         let bit = pending.trailing_zeros() as u8;
         let vector = 0x0040u16 + (bit as u16) * 0x08;
-        self.halted = false;
+        if self.halted {
+            self.leave_halt(bus);
+        }
         self.ime = false;
         bus.set_if(bus.if_() & !(1 << bit));
         let ret = self.regs.pc.wrapping_sub(1);

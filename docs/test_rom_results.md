@@ -99,7 +99,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `cgbpal_m3` | – | 16 / 44 |
 | `display_startstate` | 3 / 4 | 10 / 10 |
 | `div` | 2 / 2 | 6 / 6 |
-| `dma` | – | 109 / 229 |
+| `dma` | – | 113 / 229 |
 | `dmgpalette_during_m3` | 2 / 17 | – |
 | `enable_display` | 50 / 68 | 82 / 116 |
 | `halt` | 51 / 75 | 45 / 83 |
@@ -141,4 +141,4 @@ Pixels that differ from the reference image, out of 23,040.
 | `vram_m3` | 9 / 15 | 28 / 35 |
 | `vramw_m3end` | 12 / 12 | 18 / 24 |
 | `window` | 97 / 203 | 160 / 273 |
-| **Total** | **1057 / 1873** | **1841 / 3349** |
+| **Total** | **1057 / 1873** | **1845 / 3349** |

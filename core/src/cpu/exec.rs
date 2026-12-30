@@ -1121,6 +1121,7 @@ pub(crate) fn exec_halt<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
         cpu.halt_bug = true;
     } else {
         cpu.halted = true;
+        bus.on_halt();
     }
     true
 }
