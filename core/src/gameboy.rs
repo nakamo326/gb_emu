@@ -228,7 +228,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     #[inline(never)]
     fn step_strict_instruction(&mut self, pending_apu: &mut u32) -> Option<StepResult> {
         // APU レジスタ域 (0xFF10..=0xFF3F) に触りうる命令のときだけ毎サイクル APU を同期する。
-        let sync_apu = self.cpu.strict_step_needs_apu_sync(&self.mmu);
+        // OAM DMA 中は、先読みしたオペランドが実際に読むときの値と変わりうるので、常に同期する。
+        let sync_apu = self.mmu.oam_dma.is_busy() || self.cpu.strict_step_needs_apu_sync(&self.mmu);
         if self.cpu.is_halted() {
             // HALT から復帰すると HBlank DMA が始まることがある
             self.sync_apu_for_hblank_dma(pending_apu);
@@ -355,8 +356,14 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 continue;
             }
 
+            // OAM DMA と競合しうるアクセスは、1 M-cycle ずつ進めないと転送中のバイトが決まらない
+            let oam_dma_transferring = self.mmu.oam_dma.is_transferring();
+
             // 2. 割り込みディスパッチ (5 M-cycle) の一括高速実行
-            if self.cpu.can_dispatch_interrupt_fast(pending) && self.cycles_to_next_event(ds) >= 5 {
+            if !oam_dma_transferring
+                && self.cpu.can_dispatch_interrupt_fast(pending)
+                && self.cycles_to_next_event(ds) >= 5
+            {
                 if self.cpu.is_halted() {
                     self.sync_apu_for_hblank_dma(&mut pending_apu);
                 }
@@ -379,11 +386,15 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 // CPU から見えるモードはイベントの 1 M-cycle 前に変わるので、そこを次の回に分ける。
                 // 残り 1 M-cycle の回では、VRAM・OAM・STAT に触る命令はイベントをまたぐため厳密実行になる
                 let budget = if ds || budget == 1 { budget } else { budget - 1 };
+                let budget = if oam_dma_transferring {
+                    budget.min(self.cpu.hram_delay_loop_cycles(&self.mmu))
+                } else {
+                    budget
+                };
                 if budget > 0 {
                     let allow_overshoot = !self.mmu.ppu.next_event_is_exact()
                         && !self.mmu.has_pending_hblank_dma()
-                        // またいだ命令が転送元を書き換えると、コピーする内容が変わる
-                        && !self.mmu.oam_dma.is_starting()
+                        && !self.mmu.oam_dma.is_busy()
                         && self.mmu.timer.tma != 0xFF;
                     let spent = self.cpu.run_fast(&mut self.mmu, budget, allow_overshoot);
                     if spent > 0 {
