@@ -6,7 +6,7 @@
 //! ## メモリ配置 (Teensy 4.1 FlexRAM / OCRAM2 / Flash)
 //! - **ITCM (128 KB)**: `.text`（`gba-core` + HAL/DMA ドライバ）
 //! - **DTCM (384 KB, ゼロウェイト)**:
-//!   `IWRAM` (32 KB) + `VRAM` (96 KB) + `PALETTE` (1 KB) + `OAM` (1 KB) + `LINE_BUF` (960 B) + `Gba` (2.7 KB) + スタック (160 KB)
+//!   `IWRAM` (32 KB) + `VRAM` (96 KB) + `PALETTE` (1 KB) + `OAM` (1 KB) + `LINE_BUF` (960 B) + `Gba` (7 KB) + 音のリングバッファ (4 KB) + スタック (160 KB)
 //! - **OCRAM2 (512 KB, `.uninit`)**:
 //!   `EWRAM` (256 KB) + セーブメモリ (128 KB)
 //! - **Flash XIP (7.9 MB)**:
@@ -14,6 +14,9 @@
 #![no_std]
 #![no_main]
 
+// GB 用の `AudioSink` 実装は使わない
+#[allow(dead_code)]
+mod audio;
 mod display {
     #[allow(dead_code)]
     pub mod panel;
@@ -36,6 +39,7 @@ use gba_core::bus::{EWRAM_SIZE, GbaMemory, IWRAM_SIZE, SAVE_SIZE};
 use gba_core::gba::Gba;
 use gba_core::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
 
+use audio::{GbaResampler, SaiAudio};
 use display::panel::St7789;
 use gba_display::GbaDmaDisplay;
 use input::GpioInput;
@@ -52,6 +56,11 @@ fn USB_OTG1() {
             poller.poll();
         }
     }
+}
+
+#[bsp::rt::interrupt]
+fn SAI2() {
+    audio::on_sai2_interrupt();
 }
 
 // --- GBA 静的メモリ領域 ---
@@ -76,6 +85,8 @@ fn main() -> ! {
         usb,
         mut gpt1,
         lpspi4,
+        sai2,
+        mut ccm,
         flexpwm1,
         mut gpio1,
         mut gpio2,
@@ -158,6 +169,13 @@ fn main() -> ! {
     let dma_channel = dma[0].take().unwrap();
     let mut display = GbaDmaDisplay::<St7789, _, _>::new(spi, dc, dma_channel);
 
+    // SAI2 オーディオ (MAX98357A)
+    let mut audio = SaiAudio::new(&mut ccm, sai2, pins.p2, pins.p33, pins.p4, pins.p3);
+    unsafe {
+        cortex_m::peripheral::NVIC::unmask(bsp::interrupt::SAI2);
+    }
+    let mut resampler = GbaResampler::new();
+
     // ボタン入力 (既存 2×4 マトリクス: 十字 + A/B/Select/Start。L/R は将来拡張)
     let mut input = GpioInput::new(
         &mut gpio1, &mut gpio2, &mut gpio3, &mut gpio4, pins.p27, pins.p28, pins.p29, pins.p30,
@@ -189,7 +207,10 @@ fn main() -> ! {
 
     // 59.7275 Hz = 280,896 / 16,777,216 s ≈ 16,743 µs/frame
     const FRAME_US: u32 = 16_743;
-    let mut next_deadline = gpt1.count().wrapping_add(FRAME_US);
+    // 速さは音が決める: `GbaResampler::push` が SAI の消費を待つ。
+    // この締切は、音が止まったときに 5% 増しより速く走らないためだけにある (GB 版と同じ)。
+    const FRAME_US_CAP: u32 = FRAME_US * 100 / 105;
+    let mut next_deadline = gpt1.count().wrapping_add(FRAME_US_CAP);
 
     loop {
         let frame_start = gpt1.count();
@@ -207,16 +228,21 @@ fn main() -> ! {
         gba.set_keys(keys);
 
         gba.run_frame_with_sink(&mut display);
+        resampler.push(&mut audio, gba.bus.apu.samples());
+        gba.bus.apu.clear_samples();
 
-        let work_us = gpt1.count().wrapping_sub(frame_start);
+        let work_us = gpt1
+            .count()
+            .wrapping_sub(frame_start)
+            .saturating_sub(SaiAudio::take_blocked_us());
         display.finish_frame(work_us, FRAME_US);
 
         let now = gpt1.count();
         if (now.wrapping_sub(next_deadline) as i32) >= 0 {
-            next_deadline = now.wrapping_add(FRAME_US);
+            next_deadline = now.wrapping_add(FRAME_US_CAP);
         } else {
             while (gpt1.count().wrapping_sub(next_deadline) as i32) < 0 {}
-            next_deadline = next_deadline.wrapping_add(FRAME_US);
+            next_deadline = next_deadline.wrapping_add(FRAME_US_CAP);
         }
     }
 }
