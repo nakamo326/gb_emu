@@ -1198,13 +1198,16 @@ pub(crate) fn exec_interrupt<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
                 cpu.wz = 0x0000;
             } else {
                 let bit = pending.trailing_zeros() as u16;
-                bus.set_if(bus.if_() & !(1 << bit));
+                bus.acknowledge_irq(bit as u8);
                 cpu.wz = 0x0040 + bit * 0x08;
             }
             cpu.instr.step = 4;
             false
         }
         4 => {
+            if cpu.wz != 0x0000 {
+                bus.finish_acknowledging_irq(((cpu.wz - 0x0040) / 0x08) as u8);
+            }
             cpu.regs.pc = cpu.wz;
             true
         }
