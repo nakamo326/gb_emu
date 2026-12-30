@@ -282,8 +282,8 @@ const fn decode_one(opcode: u8) -> Instr {
         0xFE => alu(Op::Cp, IMM),
         0xFF => Instr::with(Operand::Rst(0x38), N, Op::Rst),
 
-        // 未定義オペコード: NOP として扱う
-        _ => Instr::simple(Op::Nop),
+        // 未定義オペコード
+        _ => Instr::simple(Op::Lock),
     }
 }
 

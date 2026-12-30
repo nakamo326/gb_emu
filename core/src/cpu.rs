@@ -123,10 +123,22 @@ impl Cpu {
             && !(self.ime && pending_irq != 0)
     }
 
+    /// HALT から割り込みに移るまでに、もう 1 M-cycle かかるか（gambatte の `tima` による推定）。
+    /// VBlank と STAT は、この遅れを含めた時刻に PPU が要求するので、ここでは待たない。
+    #[inline(always)]
+    fn waits_after_halt(pending_irq: u8) -> bool {
+        pending_irq != 0 && pending_irq & 0x03 == 0
+    }
+
     /// 割り込みディスパッチ (5 M-cycle) を一括高速実行できる状態か
     #[inline(always)]
     pub fn can_dispatch_interrupt_fast(&self, pending_irq: u8) -> bool {
-        self.done && !self.ei_delay && !self.halt_bug && self.ime && pending_irq != 0
+        self.done
+            && !self.ei_delay
+            && !self.halt_bug
+            && self.ime
+            && pending_irq != 0
+            && !(self.halted && Self::waits_after_halt(pending_irq))
     }
 
     /// デバッグ用: 現在の PC・HALT 状態・IME。
@@ -176,6 +188,9 @@ impl Cpu {
             if self.halted {
                 if pending != 0 || self.halt_remaining == 0 {
                     self.leave_halt(bus);
+                    if self.ime && Self::waits_after_halt(pending) {
+                        return;
+                    }
                 } else {
                     // まだ HALT 中: 命令境界を維持して待機
                     self.advance_halt(1);
@@ -428,14 +443,18 @@ mod tests {
         assert_eq!(m.read(STACK - 2), PROG as u8);
     }
 
-    /// 実機では CPU が停止し、電源を切るまで戻らない（`known_limitations_tests.rs` を参照）。
+    /// 未定義命令を実行した CPU は、割り込みがあっても電源を切るまで動かない。
     #[test]
-    fn undefined_opcodes_are_nops() {
+    fn undefined_opcodes_lock_the_cpu() {
         for opcode in [0xD3, 0xDB, 0xDD, 0xE3, 0xE4, 0xEB, 0xEC, 0xED, 0xF4, 0xFC, 0xFD] {
             let (mut c, mut m) = setup(&[opcode, 0x3C]); // <未定義>; INC A
-            let a = c.regs.a();
-            run(&mut c, &mut m, 2);
-            assert_eq!(c.regs.a(), a.wrapping_add(1), "{opcode:#04x}");
+            c.ime = true;
+            run(&mut c, &mut m, 1);
+            let locked = c.snapshot();
+            m.ie = 0x01;
+            m.if_ = 0x01;
+            run(&mut c, &mut m, 100);
+            assert_eq!((c.snapshot(), m.if_), (locked, 0x01), "{opcode:#04x}");
         }
     }
 
@@ -449,6 +468,51 @@ mod tests {
         assert!(!c.ime);
         run(&mut c, &mut m, 1); // NOP 完了。境界で IME 有効化されるが直後割り込みは次境界
         assert!(c.ime);
+    }
+
+    /// HALT からの割り込みは、VBlank と STAT 以外では 1 M-cycle 余分にかかる。IME=0 なら待たずに続ける。
+    #[test]
+    fn halt_takes_one_more_cycle_before_timer_and_serial_interrupts() {
+        for (irq, ime, cycles) in [(0x01, true, 5), (0x02, true, 5), (0x04, true, 6), (0x08, true, 6), (0x04, false, 1)] {
+            let (mut c, mut m) = setup(&[0x76, 0x3C]); // HALT; INC A
+            c.ime = ime;
+            m.ie = 0x1F;
+            run(&mut c, &mut m, 10);
+            assert!(c.halted);
+            m.if_ = irq;
+            let started = c.snapshot();
+            run(&mut c, &mut m, cycles - 1);
+            assert!(!c.done || c.snapshot() == started, "irq={irq:#04x}");
+            run(&mut c, &mut m, 1);
+            let expected = if ime { 0x0041 + 8 * irq.trailing_zeros() as u16 } else { PROG + 3 };
+            assert_eq!((c.regs.pc, c.done), (expected, true), "irq={irq:#04x} ime={ime}");
+        }
+    }
+
+    /// 割り込みに応じている間に次の要求が IF に見えると、IF を消す M-cycle までに見えたものは一緒に消える。
+    /// タイマーの要求では、CGB のほうが 1 M-cycle 長く消える。
+    #[test]
+    fn acknowledging_timer_irq_clears_requests_that_just_became_visible() {
+        for cgb in [false, true] {
+            for visible_at in 2..=8 {
+                let (mut c, mut m) = setup(&[]);
+                m.set_cgb_mode(cgb);
+                c.ime = true;
+                m.ie = 0x04;
+                m.if_ = 0x04;
+                // 1024 M-cycle 周期で、`visible_at` M-cycle 目の終わりに要求が見えるようにする
+                m.timer.set_counter(1024 - (visible_at - 1));
+                m.write(0xFF05, 0xFF);
+                m.write(0xFF07, 0x04);
+                for cycle in 1..=10 {
+                    c.emulate_cycle(&mut m);
+                    m.if_ |= (m.timer.emulate_cycle() as u8) << 2;
+                    assert!(cycle != visible_at || m.timer.irq_visible());
+                }
+                let last_cleared = if cgb { 4 } else { 3 };
+                assert_eq!(m.if_ & 0x04 != 0, visible_at > last_cleared, "cgb={cgb} visible_at={visible_at}");
+            }
+        }
     }
 
     #[test]

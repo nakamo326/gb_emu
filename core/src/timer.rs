@@ -19,11 +19,13 @@ pub struct Timer {
     pub tma: u8,
     tac: u8,
     reload: Reload,
+    /// 直前の M-cycle で割り込みを要求した。IF を読めば見えるが、CPU が受け付けるのは次の M-cycle から
+    irq_visible: bool,
 }
 
 impl Timer {
     pub fn new() -> Self {
-        Self { counter: 0, tima: 0, tma: 0, tac: 0, reload: Reload::None }
+        Self { counter: 0, tima: 0, tma: 0, tac: 0, reload: Reload::None, irq_visible: false }
     }
 
     /// システムカウンタを直接設定する（起動直後の DIV とその位相の再現用）。
@@ -58,10 +60,10 @@ impl Timer {
         self.enabled() && self.counter >> (self.shift() - 1) & 1 != 0
     }
 
-    /// 次のタイマー割り込みまでの M-cycle 数。タイマー無効時は `u32::MAX`。
+    /// 割り込みが IF に見えるか、CPU が受け付けるまでの M-cycle 数の、小さいほう。どちらもなければ `u32::MAX`。
     #[inline(always)]
-    pub fn cycles_to_irq(&self) -> u32 {
-        if self.reload == Reload::Pending {
+    pub fn cycles_to_next_event(&self) -> u32 {
+        if self.reload != Reload::None {
             return 1;
         }
         if !self.enabled() {
@@ -77,7 +79,7 @@ impl Timer {
         ((256 - self.tima as u32) << shift) - (self.counter & ((1 << shift) - 1))
     }
 
-    /// `n` M-cycle まとめて進める。タイマー割り込みが発生したら true を返す。
+    /// `n` M-cycle まとめて進める。CPU がタイマー割り込みを受け付けるようになったら true を返す。
     /// 1 回の呼び出しで割り込みが 2 回起きる `n` は渡さないこと。
     #[inline(always)]
     pub fn advance(&mut self, n: u32) -> bool {
@@ -105,6 +107,8 @@ impl Timer {
         self.tima = self.tma.wrapping_add((sum - 256) as u8);
         if since_overflow == 1 {
             self.reload = Reload::Loaded;
+            self.irq_visible = true;
+            return false;
         }
         true
     }
@@ -119,20 +123,32 @@ impl Timer {
         irq
     }
 
-    /// 1 M-cycle進める。タイマー割り込みが発生したら true を返す。
+    /// 1 M-cycle 進める。CPU がタイマー割り込みを受け付けるようになったら true を返す。
     #[inline(always)]
     pub fn emulate_cycle(&mut self) -> bool {
         let before = self.tick_signal();
         self.counter = self.counter.wrapping_add(1);
-        let irq = self.reload == Reload::Pending;
-        if irq {
+        let accepted = core::mem::replace(&mut self.irq_visible, self.reload == Reload::Pending);
+        self.reload = if self.irq_visible {
             self.tima = self.tma;
-        }
-        self.reload = if irq { Reload::Loaded } else { Reload::None };
+            Reload::Loaded
+        } else {
+            Reload::None
+        };
         if before && !self.tick_signal() {
             self.tick();
         }
-        irq
+        accepted
+    }
+
+    /// IF を読むと見える、まだ CPU が受け付けない割り込みがあるか。
+    pub fn irq_visible(&self) -> bool {
+        self.irq_visible
+    }
+
+    /// IF への書き込み。まだ CPU が受け付けていない割り込みは、書いた値に置き換わる。
+    pub fn on_if_write(&mut self) {
+        self.irq_visible = false;
     }
 
     fn tick(&mut self) {
@@ -202,7 +218,7 @@ mod tests {
             let chunks = [1u32, 3, 7, 15, 31, 64, 128, 255];
             let mut idx = 0usize;
             for _ in 0..200 {
-                let budget = batch_t.cycles_to_irq();
+                let budget = batch_t.cycles_to_next_event();
                 let n = chunks[idx % chunks.len()].min(budget);
                 idx += 1;
 
@@ -229,14 +245,23 @@ mod tests {
         t
     }
 
+    /// オーバーフローの 1 M-cycle 後に再ロードと割り込みの要求があり、その 1 M-cycle 後に CPU が受け付ける。
     #[test]
-    fn tma_reload_and_irq_come_one_cycle_after_overflow() {
-        let mut t = before_overflow();
-        assert!(!t.emulate_cycle());
-        assert_eq!(t.read(0xFF05), 0x00);
-        assert_eq!(t.cycles_to_irq(), 1);
-        assert!(t.emulate_cycle());
-        assert_eq!(t.read(0xFF05), 0x55);
+    fn cpu_accepts_irq_one_cycle_after_tma_reload() {
+        for clear_if in [false, true] {
+            let mut t = before_overflow();
+            assert!(!t.emulate_cycle());
+            assert_eq!((t.read(0xFF05), t.irq_visible()), (0x00, false));
+            assert_eq!(t.cycles_to_next_event(), 1);
+            assert!(!t.emulate_cycle());
+            assert_eq!((t.read(0xFF05), t.irq_visible()), (0x55, true));
+            assert_eq!(t.cycles_to_next_event(), 1);
+            if clear_if {
+                t.on_if_write();
+            }
+            assert_eq!(t.emulate_cycle(), !clear_if);
+            assert!(!t.irq_visible());
+        }
     }
 
     #[test]
@@ -292,7 +317,8 @@ mod tests {
                             let ctx = format!("{tac:#x} {tma:#x} {tima:#x} {chunk} {step}");
                             assert_eq!(irq, expected, "irq {ctx}");
                             assert_eq!(a.read(0xFF05), b.read(0xFF05), "TIMA {ctx}");
-                            assert_eq!(a.cycles_to_irq(), b.cycles_to_irq(), "{ctx}");
+                            assert_eq!(a.irq_visible(), b.irq_visible(), "IF {ctx}");
+                            assert_eq!(a.cycles_to_next_event(), b.cycles_to_next_event(), "{ctx}");
                         }
                     }
                 }

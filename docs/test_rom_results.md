@@ -26,11 +26,11 @@ CI fails if they stop matching this file or [gambatte_failures.txt](gambatte_fai
 | `blargg/dmg_sound/rom_singles` | 12 / 12 |
 | `blargg/cgb_sound/rom_singles` | 12 / 12 |
 | `blargg/oam_bug/rom_singles` | 2 / 8 |
-| `mooneye-test-suite/acceptance` | 62 / 66 |
+| `mooneye-test-suite/acceptance` | 63 / 66 |
 | `mooneye-test-suite/emulator-only/mbc1` | 13 / 13 |
 | `mooneye-test-suite/emulator-only/mbc2` | 7 / 7 |
 | `mooneye-test-suite/emulator-only/mbc5` | 8 / 8 |
-| **Total** | **136 / 146** |
+| **Total** | **137 / 146** |
 
 ### Failing ROMs
 
@@ -43,7 +43,6 @@ CI fails if they stop matching this file or [gambatte_failures.txt](gambatte_fai
 - `mooneye-test-suite/acceptance/ppu/hblank_ly_scx_timing-GS.gb`
 - `mooneye-test-suite/acceptance/ppu/lcdon_timing-GS.gb`
 - `mooneye-test-suite/acceptance/ppu/lcdon_write_timing-GS.gb`
-- `mooneye-test-suite/acceptance/serial/boot_sclk_align-dmgABCmgb.gb`
 
 ## mealybug-tearoom-tests (DMG)
 
@@ -92,14 +91,14 @@ Pixels that differ from the reference image, out of 23,040.
 | `bgen` | – | 1 / 2 |
 | `bgtiledata` | 8 / 16 | 7 / 18 |
 | `bgtilemap` | 16 / 16 | 12 / 24 |
-| `cgbpal_m3` | – | 16 / 44 |
+| `cgbpal_m3` | – | 35 / 44 |
 | `display_startstate` | 3 / 4 | 6 / 10 |
 | `div` | 2 / 2 | 6 / 6 |
-| `dma` | – | 118 / 229 |
+| `dma` | – | 144 / 229 |
 | `dmgpalette_during_m3` | 14 / 17 | – |
-| `enable_display` | 47 / 68 | 79 / 116 |
+| `enable_display` | 47 / 68 | 84 / 116 |
 | `halt` | 54 / 75 | 48 / 83 |
-| `irq_precedence` | 16 / 20 | 31 / 44 |
+| `irq_precedence` | 17 / 20 | 32 / 44 |
 | `lcd_offset` | – | 29 / 62 |
 | `lcdirq_precedence` | 28 / 31 | 28 / 31 |
 | `ly0` | 20 / 33 | 35 / 63 |
@@ -128,13 +127,13 @@ Pixels that differ from the reference image, out of 23,040.
 | `oamdma` | 388 / 393 | 406 / 418 |
 | `scx_during_m3` | 17 / 44 | 21 / 97 |
 | `scy` | 1 / 24 | 2 / 43 |
-| `serial` | 21 / 36 | 24 / 46 |
+| `serial` | 36 / 36 | 46 / 46 |
 | `sound` | 127 / 139 | 149 / 161 |
-| `speedchange` | 2 / 2 | 173 / 242 |
+| `speedchange` | 2 / 2 | 179 / 242 |
 | `sprites` | 72 / 96 | 292 / 380 |
-| `tima` | 64 / 113 | 66 / 119 |
-| `undef_ops` | 0 / 10 | 0 / 10 |
+| `tima` | 113 / 113 | 119 / 119 |
+| `undef_ops` | 10 / 10 | 10 / 10 |
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 185 / 203 | 236 / 273 |
-| **Total** | **1527 / 1873** | **2370 / 3349** |
+| **Total** | **1602 / 1873** | **2512 / 3349** |

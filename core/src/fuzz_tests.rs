@@ -335,7 +335,7 @@ fn build_hdma_halt_rom(rng: &mut Rng) -> Vec<u8> {
     }
     while code.len() < 0x1000 {
         code.extend(std::iter::repeat_n(0, rng.below(40) as usize));
-        match rng.below(8) {
+        match rng.below(9) {
             0..=1 => {
                 let src = rng.pick(&[0xC0u8, 0x40, 0xFF]);
                 code.extend(ldh(0x51, src));
@@ -354,6 +354,11 @@ fn build_hdma_halt_rom(rng: &mut Rng) -> Vec<u8> {
             }
             5 => code.extend([0x3C, 0xE0, rng.pick(&[0x11u8, 0x13, 0x14, 0x23, 0x30])]),
             6 => code.extend([0xF0, rng.pick(&[0x04u8, 0x05, 0x26, 0x41, 0x44, 0x55]), 0xE0, 0x90 + rng.below(16) as u8]),
+            // 要求されたブロックが送られる前に、転送先・長さ・VRAM バンクが変わるか、取り消される
+            7 => {
+                let (reg, val) = rng.pick(&[(0x54u8, 0xFFu8), (0x55, 0x03), (0x55, 0x83), (0x4F, 0x01)]);
+                code.extend(ldh(reg, rng.byte() & val | val & 0x80));
+            }
             _ => code.extend([0xAF, 0xE0, 0x0F]),
         }
     }
@@ -449,7 +454,14 @@ fn build_oam_dma_rom(rng: &mut Rng) -> Vec<u8> {
     /// ルーチンを置く HRAM の番地
     const HRAM: u8 = 0xA0;
 
-    let mut rom: Vec<u8> = (0..ROM_BANKS * 0x4000).map(|_| rng.byte()).collect();
+    // 転送中に割り込むと、この乱数を命令として実行する。CPU が止まって後の検査が無意味にならないよう、
+    // 未定義命令は除く
+    let mut rom: Vec<u8> = (0..ROM_BANKS * 0x4000)
+        .map(|_| match rng.byte() {
+            0xD3 | 0xDB | 0xDD | 0xE3 | 0xE4 | 0xEB | 0xEC | 0xED | 0xF4 | 0xFC | 0xFD => 0x00,
+            byte => byte,
+        })
+        .collect();
     for v in (0x40..=0x60).step_by(8) {
         rom[v] = 0xD9;
     }

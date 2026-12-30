@@ -971,7 +971,7 @@ impl Cpu {
             self.leave_halt(bus);
         }
         self.ime = false;
-        bus.set_if(bus.if_() & !(1 << bit));
+        bus.acknowledge_irq(bit);
         let ret = self.regs.pc.wrapping_sub(1);
         bus.write_without_conflict(sp1, (ret >> 8) as u8);
         bus.write_without_conflict(sp2, ret as u8);
