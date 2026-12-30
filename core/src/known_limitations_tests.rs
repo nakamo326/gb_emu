@@ -48,6 +48,7 @@
 //! | LY=WY の比較は、行末に今の行と次の行の番号で 1 度ずつ行われ、時刻が機種と速度で変わる。行の先頭と、WY か LCDC を書いたときに比べる | gambatte `window` の `late_wy_*` / `late_enable_afterVblank` |
 //! | Window に関わる書き込みが WX との比較に間に合うかは、レジスタと機種で 1〜3 ドット違う。Window を無効にして BG に戻る位置も、CGB では 2 ドット違う | mealybug-tearoom-tests `m3_lcdc_win_en_change_multiple_wx`、gambatte `window` の `late_disable` / `late_reenable` / `late_wx` |
 //! | 行の途中で Window を無効にしても、Window が画素の出力を止めていた 6 ドットまでの分だけ、その行の残りの画素とモード 3 の終わりが遅れる | gambatte `window` の `late_disable` / `late_reenable` |
+//! | DMG では、WX=166 で右端の 1 画素だけに出る Window はモード 3 を延ばさない | gambatte `window` の `m2int_wxA6_*` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!

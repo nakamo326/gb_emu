@@ -961,8 +961,6 @@ impl Ppu {
     /// Window の分を合わせて、モード 3 が最短より延びるドット数。
     fn extra_dots(&self) -> u8 {
         let window = self.line_wx.is_some() || self.window_will_start();
-        // DMG では、右端の 1 画素だけに出る Window はモード 3 を延ばさない（gambatte の期待値による）
-        let window = window && (self.cgb_mode || self.line_wx.unwrap_or(self.wx) != 166);
         self.fetch_dots + if window { WINDOW_START_DOTS } else { 0 }
     }
 
@@ -2345,9 +2343,8 @@ mod tests {
     }
 
     /// 2 行目でモード 3 が続く M-cycle 数。`sprites` は OAM の X 座標。
-    fn mode3_length(cgb: bool, lcdc: u8, scx: u8, wx: u8, sprites: &[u8]) -> usize {
+    fn mode3_length(lcdc: u8, scx: u8, wx: u8, sprites: &[u8]) -> usize {
         let mut ppu = Ppu::new();
-        ppu.cgb_mode = cgb;
         for (i, &x) in sprites.iter().enumerate() {
             for (offset, val) in [16, x, 0, 0].into_iter().enumerate() {
                 ppu.write(0xFE00 + (i * 4 + offset) as u16, val);
@@ -2368,22 +2365,19 @@ mod tests {
 
     #[test]
     fn mode3_length_depends_on_scx_window_and_sprites() {
-        for (cgb, base) in [(false, 43), (true, 43)] {
-            let length = |lcdc, scx, wx, sprites| mode3_length(cgb, lcdc, scx, wx, sprites) - base;
-            assert_eq!(length(0x01, 0, 0, &[]), 0);
-            assert_eq!(length(0x01, 3, 0, &[]), 0);
-            assert_eq!(length(0x01, 7, 0, &[]), 1);
-            assert_eq!(length(0x21, 0, 87, &[]), 1);
-            assert_eq!(length(0x21, 0, 166, &[]), cgb as usize, "右端の 1 画素だけの Window");
-            assert_eq!(length(0x21, 0, 167, &[]), 0, "画面外の Window");
-            // 期待値は mooneye の intr_2_mode0_timing_sprites による
-            assert_eq!(length(0x03, 0, 0, &[0]), 2);
-            assert_eq!(length(0x03, 0, 0, &[167]), 1);
-            assert_eq!(length(0x03, 0, 0, &[168]), 0);
-            assert_eq!(length(0x03, 0, 0, &[0; 10]), 16);
-            assert_eq!(length(0x03, 0, 0, &[7, 0]), 4, "並び順によらない");
-            assert_eq!(length(0x01, 0, 0, &[0; 10]), 0, "スプライトが無効");
-        }
+        let length = |lcdc, scx, wx, sprites| mode3_length(lcdc, scx, wx, sprites) - MIN_DRAWING_CYCLES as usize;
+        assert_eq!(length(0x01, 0, 0, &[]), 0);
+        assert_eq!(length(0x01, 3, 0, &[]), 0);
+        assert_eq!(length(0x01, 7, 0, &[]), 1);
+        assert_eq!(length(0x21, 0, 87, &[]), 1);
+        assert_eq!(length(0x21, 0, 167, &[]), 0, "画面外の Window");
+        // 期待値は mooneye の intr_2_mode0_timing_sprites による
+        assert_eq!(length(0x03, 0, 0, &[0]), 2);
+        assert_eq!(length(0x03, 0, 0, &[167]), 1);
+        assert_eq!(length(0x03, 0, 0, &[168]), 0);
+        assert_eq!(length(0x03, 0, 0, &[0; 10]), 16);
+        assert_eq!(length(0x03, 0, 0, &[7, 0]), 4, "並び順によらない");
+        assert_eq!(length(0x01, 0, 0, &[0; 10]), 0, "スプライトが無効");
     }
 
     #[test]
@@ -2414,9 +2408,8 @@ mod tests {
     }
 
     /// 2 行目のモード 3 で `writes` (モード 3 の開始からの M-cycle, 番地, 値) を行い、モード 3 の M-cycle 数を返す。
-    fn mode3_length_with_writes(cgb: bool, wx: u8, writes: &[(u32, u16, u8)]) -> u32 {
+    fn mode3_length_with_writes(wx: u8, writes: &[(u32, u16, u8)]) -> u32 {
         let mut ppu = Ppu::new();
-        ppu.cgb_mode = cgb;
         ppu.write(0xFF4B, wx);
         ppu.write(0xFF40, 0xB1);
         advance_one_by_one(&mut ppu, 114 + 20);
@@ -2437,21 +2430,19 @@ mod tests {
     /// Window が始まる前に動かすか、行の途中で消すと、モード 3 は延びない。
     #[test]
     fn mode3_length_follows_window_changes() {
-        for (cgb, base) in [(false, 43), (true, 43)] {
-            let length = |wx, writes: &[_]| mode3_length_with_writes(cgb, wx, writes) - base;
-            assert_eq!(length(7, &[]), 1);
-            assert_eq!(length(7, &[(2, 0xFF4B, 255)]), 0);
-            assert_eq!(length(7, &[(3, 0xFF4B, 255)]), 1);
-            assert_eq!(length(255, &[(2, 0xFF4B, 7)]), 1);
-            assert_eq!(length(255, &[(3, 0xFF4B, 7)]), 0);
-            assert_eq!(length(7, &[(2, 0xFF40, 0x91)]), 0);
-            assert_eq!(length(7, &[(4, 0xFF40, 0x91)]), 0);
-            assert_eq!(length(7, &[(0, 0xFF40, 0x91), (2, 0xFF40, 0xB1)]), 1);
-            assert_eq!(length(7, &[(0, 0xFF40, 0x91), (3, 0xFF40, 0xB1)]), 0);
-            assert_eq!(length(47, &[(20, 0xFF40, 0x91), (22, 0xFF4B, 120), (24, 0xFF40, 0xB1)]), 1);
-            // 行の終わり際に書いても、モード 3 は書き込みより前には終わらない
-            assert_eq!(length(165, &[(base, 0xFF4B, 255)]), 1);
-        }
+        let length = |wx, writes: &[_]| mode3_length_with_writes(wx, writes) - MIN_DRAWING_CYCLES as u32;
+        assert_eq!(length(7, &[]), 1);
+        assert_eq!(length(7, &[(2, 0xFF4B, 255)]), 0);
+        assert_eq!(length(7, &[(3, 0xFF4B, 255)]), 1);
+        assert_eq!(length(255, &[(2, 0xFF4B, 7)]), 1);
+        assert_eq!(length(255, &[(3, 0xFF4B, 7)]), 0);
+        assert_eq!(length(7, &[(2, 0xFF40, 0x91)]), 0);
+        assert_eq!(length(7, &[(4, 0xFF40, 0x91)]), 0);
+        assert_eq!(length(7, &[(0, 0xFF40, 0x91), (2, 0xFF40, 0xB1)]), 1);
+        assert_eq!(length(7, &[(0, 0xFF40, 0x91), (3, 0xFF40, 0xB1)]), 0);
+        assert_eq!(length(47, &[(20, 0xFF40, 0x91), (22, 0xFF4B, 120), (24, 0xFF40, 0xB1)]), 1);
+        // 行の終わり際に書いても、モード 3 は書き込みより前には終わらない
+        assert_eq!(length(165, &[(MIN_DRAWING_CYCLES as u32, 0xFF4B, 255)]), 1);
     }
 
     /// 行の途中で WY を今の行にすると、その行のまだ描いていない部分から Window が出る。
