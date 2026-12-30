@@ -125,7 +125,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `m2int_m3stat` | 10 / 10 | 24 / 31 |
 | `miscmstatirq` | 128 / 139 | 123 / 140 |
 | `oam_access` | 22 / 24 | 38 / 45 |
-| `oamdma` | 354 / 393 | 372 / 418 |
+| `oamdma` | 388 / 393 | 406 / 418 |
 | `scx_during_m3` | 17 / 44 | 21 / 97 |
 | `scy` | 1 / 24 | 2 / 43 |
 | `serial` | 21 / 36 | 24 / 46 |
@@ -137,4 +137,4 @@ Pixels that differ from the reference image, out of 23,040.
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 185 / 203 | 236 / 273 |
-| **Total** | **1472 / 1873** | **2303 / 3349** |
+| **Total** | **1506 / 1873** | **2337 / 3349** |
