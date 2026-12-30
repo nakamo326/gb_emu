@@ -15,6 +15,16 @@ use crate::wram::WRam;
 pub trait MemoryBus {
     fn read(&self, addr: u16) -> u8;
     fn write(&mut self, addr: u16, val: u8);
+    /// OAM DMA の転送中でないか、HRAM のように競合しない番地だと分かっているときの [`Self::read`]。
+    #[inline(always)]
+    fn read_without_conflict(&self, addr: u16) -> u8 {
+        self.read(addr)
+    }
+    /// OAM DMA の転送中でないか、HRAM のように競合しない番地だと分かっているときの [`Self::write`]。
+    #[inline(always)]
+    fn write_without_conflict(&mut self, addr: u16, val: u8) {
+        self.write(addr, val);
+    }
     /// HRAM (`0xFF80..=0xFFFE`) 直通読み出し（`offset` は `0x80..=0xFE`）。
     #[inline(always)]
     fn read_hram(&self, offset: u8) -> u8 {
@@ -303,7 +313,7 @@ impl<C: CartridgeBus> Mmu<C> {
         } else {
             let bytes: [u8; 0xA0] = core::array::from_fn(|i| match src {
                 0x8000..=0x9FFF => self.ppu.oam_dma_read_vram(src + i as u16),
-                _ => self.read(src + i as u16),
+                _ => self.read_without_conflict(src + i as u16),
             });
             self.ppu.oam_dma_copy_from(&bytes);
         }
@@ -322,7 +332,7 @@ impl<C: CartridgeBus> Mmu<C> {
             }
             0xC000..=0xFDFF => *vram = *self.wram.block(src),
             _ => {
-                let block: [u8; 16] = core::array::from_fn(|i| self.read(src + i as u16));
+                let block: [u8; 16] = core::array::from_fn(|i| self.read_without_conflict(src + i as u16));
                 if let Some(vram) = self.ppu.vram_block_mut(dst) {
                     *vram = block;
                 }
@@ -436,8 +446,14 @@ impl<C: CartridgeBus> Mmu<C> {
         }
     }
 
+    /// CPU から見た読み出し。
     #[inline(always)]
     pub fn read(&self, addr: u16) -> u8 {
+        self.read_without_conflict(addr)
+    }
+
+    #[inline(always)]
+    fn read_without_conflict(&self, addr: u16) -> u8 {
         if addr < 0x8000 {
             if addr >= 0x0100 || !self.bootrom.is_active() {
                 return self.cart.read_rom(addr);
@@ -493,7 +509,7 @@ impl<C: CartridgeBus> Mmu<C> {
         if addr >= 0xFF00 && !io_bit(&IO_READ_STABLE, addr) {
             return None;
         }
-        Some(self.read(addr))
+        Some(self.read_without_conflict(addr))
     }
 
     #[inline(never)]
@@ -517,12 +533,18 @@ impl<C: CartridgeBus> Mmu<C> {
                 return false;
             }
         }
-        self.write(addr, val);
+        self.write_without_conflict(addr, val);
         true
     }
 
+    /// CPU からの書き込み。
     #[inline(always)]
     pub fn write(&mut self, addr: u16, val: u8) {
+        self.write_without_conflict(addr, val);
+    }
+
+    #[inline(always)]
+    fn write_without_conflict(&mut self, addr: u16, val: u8) {
         if addr.wrapping_sub(0xC000) < 0x3E00 {
             self.wram.write(addr, val);
             return;
@@ -692,6 +714,14 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     #[inline(always)]
     fn write(&mut self, addr: u16, val: u8) {
         Mmu::write(self, addr, val)
+    }
+    #[inline(always)]
+    fn read_without_conflict(&self, addr: u16) -> u8 {
+        Mmu::read_without_conflict(self, addr)
+    }
+    #[inline(always)]
+    fn write_without_conflict(&mut self, addr: u16, val: u8) {
+        Mmu::write_without_conflict(self, addr, val)
     }
     #[inline(always)]
     fn read_hram(&self, offset: u8) -> u8 {

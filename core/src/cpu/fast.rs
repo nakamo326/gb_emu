@@ -47,7 +47,7 @@ fn is_safe_pc(pc: u32) -> bool {
 /// 各命令アームへ `Mmu::read` のアドレスデコードが重複展開されないよう 1 箇所に集約する。
 #[inline(never)]
 fn fetch_outside_rom<B: MemoryBus>(bus: &B, pc: u32) -> u8 {
-    bus.read(pc as u16)
+    bus.read_without_conflict(pc as u16)
 }
 
 /// WRAM 以外 (HRAM・SRAM 等) への `PUSH`。書き込めない番地なら何もせず `false`。
@@ -59,8 +59,8 @@ fn push_slow<B: MemoryBus>(bus: &mut B, sp2: u16, val: u16, within_budget: bool)
     if !ok(sp1) || !ok(sp2) {
         return false;
     }
-    bus.write(sp1, (val >> 8) as u8);
-    bus.write(sp2, val as u8);
+    bus.write_without_conflict(sp1, (val >> 8) as u8);
+    bus.write_without_conflict(sp2, val as u8);
     true
 }
 
@@ -73,7 +73,7 @@ fn pop_slow<B: MemoryBus>(bus: &B, sp0: u16, within_budget: bool) -> Option<u16>
     if !ok(sp0) || !ok(sp1) {
         return None;
     }
-    Some((bus.read(sp0) as u16) | ((bus.read(sp1) as u16) << 8))
+    Some((bus.read_without_conflict(sp0) as u16) | ((bus.read_without_conflict(sp1) as u16) << 8))
 }
 
 /// `0xFF00 + lo` へのアクセスが APU レジスタを読み書きしうるか。
@@ -604,8 +604,8 @@ impl Cpu {
                         break;
                     }
                     pc += 2;
-                    bus.write(addr, self.regs.sp as u8);
-                    bus.write(addr1, (self.regs.sp >> 8) as u8);
+                    bus.write_without_conflict(addr, self.regs.sp as u8);
+                    bus.write_without_conflict(addr1, (self.regs.sp >> 8) as u8);
                     5
                 }
 
@@ -973,13 +973,13 @@ impl Cpu {
         self.ime = false;
         bus.set_if(bus.if_() & !(1 << bit));
         let ret = self.regs.pc.wrapping_sub(1);
-        bus.write(sp1, (ret >> 8) as u8);
-        bus.write(sp2, ret as u8);
+        bus.write_without_conflict(sp1, (ret >> 8) as u8);
+        bus.write_without_conflict(sp2, ret as u8);
         self.regs.sp = sp2;
         self.opcode = if !bus.bootrom_active() {
             bus.read_rom(vector)
         } else {
-            bus.read(vector)
+            bus.read_without_conflict(vector)
         };
         self.regs.pc = vector.wrapping_add(1);
         true
