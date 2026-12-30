@@ -37,6 +37,7 @@
 //! | CGB の 0xFEA0–0xFEFF は RAM か、番地で決まる値で、機種ごとに違う。使用禁止の領域なので 0 を返す | gambatte `oamdma` の `busypushFEA1` / `busypushFF01` |
 //! | HBlank DMA の始まりが、SCX の端数によって 1 M-cycle 遅れる。同じ M-cycle に割り込みを受け付けられるときは、割り込みが先になる | gambatte `dma` の `hdma_start`、`irq_precedence` の `late_hdma_vs_*` |
 //! | HBlank DMA は、HBlank に入ったときに実行していた命令が終わってから送る。それまでの書き込みは、そのブロックに間に合う | gambatte `dma` の `hdma_late_destl` / `hdma_late_length` / `hdma_late_wrambank` |
+//! | LY が変わるのと同じ M-cycle に、LYC を今の行から次の行の番号へ変えると、割り込みが起きない | gambatte `lycEnable` の `ff45_enable_weirdpoint` / `lyc153_late_ff45_enable` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!

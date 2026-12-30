@@ -323,8 +323,6 @@ enum LateWrite {
     Stat(u8),
     /// LYC。書いた M-cycle の終わりに効く。[`Ppu::write_misses_hblank`] なら、さらに 1 M-cycle 遅れる
     Lyc(u8),
-    /// LY と同時に、今の行から次の行の番号へ変えた LYC。LY=LYC が途切れないので割り込みにならない（DMG でも起きる）
-    LycFollowsLy,
 }
 
 /// 即値オフセットで届くよう、大きな配列は末尾に置く（[`crate::mmu::Mmu`] と同じ理由）。
@@ -1570,15 +1568,10 @@ impl Ppu {
     fn update_stat_line_with_late_write(&mut self, pulse: u8, late: LateWrite) {
         self.late_write = None;
         let was_high = self.stat_line;
-        if matches!(late, LateWrite::LycFollowsLy) {
-            self.stat_line |= self.stat & LYC_EQ_LY_INT != 0;
-            return self.update_stat_line(pulse);
-        }
         self.update_stat_line(pulse);
         match late {
             LateWrite::Stat(val) => self.stat = (self.stat & LYC_EQ_LY) | (val & 0x78),
             LateWrite::Lyc(val) => self.lyc = val,
-            LateWrite::LycFollowsLy => {}
         }
         self.stat_line |= was_high;
         self.update_stat_line(0);
@@ -1607,10 +1600,6 @@ impl Ppu {
     /// LYC を変え、割り込み線が立ち上がったら true を返す。
     fn set_lyc(&mut self, val: u8) -> bool {
         let raises_irq = self.lyc_write_raises_irq(val);
-        if self.lyc == self.ly && val == self.ly + 1 && self.lyc_released() {
-            // gambatte の `ff45_enable_weirdpoint` と `lyc153_late_ff45_enable` による推定
-            self.late_write = Some(LateWrite::LycFollowsLy);
-        }
         self.lyc = val;
         if self.lcdc & PPU_ENABLE != 0 {
             self.compare_lyc();
@@ -2974,29 +2963,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// LY と同時に LYC を今の行から次の行へ変えると、LY=LYC が途切れないので割り込みは起きない。
-    #[test]
-    fn lyc_that_follows_ly_does_not_raise_irq() {
-        // 2 行目が始まる `left` M-cycle 前に、LYC を `from` から `to` に変えたときの割り込みの数
-        let irqs = |cgb, left: u32, from, to| {
-            let mut ppu = lcd_on();
-            ppu.cgb_mode = cgb;
-            ppu.write(0xFF45, from);
-            ppu.write(0xFF41, LYC_EQ_LY_INT);
-            advance_one_by_one(&mut ppu, 114 * 2 - left);
-            ppu.take_irqs(false);
-            ppu.write(0xFF45, to);
-            ppu.take_irqs(false);
-            count_stat_irqs(&mut ppu, left + 2)
-        };
-        for (cgb, same_time) in [(false, 1), (true, 2)] {
-            assert_eq!(irqs(cgb, same_time + 1, 1, 2), 1, "LY より早く変える");
-            assert_eq!(irqs(cgb, same_time, 1, 2), 0, "LY と同時に変える");
-            assert_eq!(irqs(cgb, same_time, 99, 2), 1, "もとの LYC が今の行と違う");
-        }
-        assert_eq!(irqs(true, 1, 1, 2), 1, "CGB では、境目の後で効く書き込みが割り込みを起こす");
     }
 
     #[test]

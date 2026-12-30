@@ -107,7 +107,7 @@ Pixels that differ from the reference image, out of 23,040.
 | `ly0` | 33 / 33 | 48 / 63 |
 | `lyc0int_m0irq` | 2 / 2 | 3 / 4 |
 | `lyc153int_m2irq` | 6 / 6 | 8 / 10 |
-| `lycEnable` | 76 / 78 | 113 / 147 |
+| `lycEnable` | 74 / 78 | 112 / 147 |
 | `lycint_ly` | 2 / 2 | 3 / 4 |
 | `lycint_lycflag` | 4 / 4 | 6 / 8 |
 | `lycint_lycirq` | 2 / 2 | 2 / 2 |
@@ -139,4 +139,4 @@ Pixels that differ from the reference image, out of 23,040.
 | `vram_m3` | 14 / 15 | 30 / 35 |
 | `vramw_m3end` | 12 / 12 | 22 / 24 |
 | `window` | 187 / 203 | 236 / 273 |
-| **Total** | **1476 / 1873** | **2401 / 3349** |
+| **Total** | **1474 / 1873** | **2400 / 3349** |
