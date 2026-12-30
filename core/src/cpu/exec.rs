@@ -1120,15 +1120,33 @@ pub(crate) fn exec_halt<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
         // HALT バグ: HALT に入らず、次の fetch で PC をインクリメントしない
         cpu.halt_bug = true;
     } else {
-        cpu.halted = true;
+        cpu.enter_halt(bus, u32::MAX);
     }
     true
 }
 
-pub(crate) fn exec_stop<B: MemoryBus>(_cpu: &mut Cpu, bus: &mut B) -> bool {
-    // CGB: KEY1 (0xFF4D) bit0 が立っていればダブルスピード切替。
-    // bit7（速度フラグ）は通常の write() では変更できない内部状態のため専用メソッドを使う。
+/// 速度の切り替えにかかる M-cycle 数（切り替え後の速度で数える）。通常速度なら約 31 ms、倍速なら約 16 ms。
+const SPEED_SWITCH_CYCLES: u32 = 0x8001;
+
+/// STOP。速度の切り替え（KEY1 bit0 が立っている CGB）以外は再現せず、何もしない。
+///
+/// 切り替えの間、CPU は HALT と同じく割り込みを待ち、PPU や Timer は動き続ける。
+pub(crate) fn exec_stop<B: MemoryBus>(cpu: &mut Cpu, bus: &mut B) -> bool {
+    if cpu.instr.step == 0 {
+        if !bus.speed_switch_requested() {
+            return true;
+        }
+        if bus.ie() & bus.if_() & 0x1F != 0 {
+            // 待たずに切り替わり、オペランドは次の命令として実行される
+            bus.perform_speed_switch();
+            return true;
+        }
+        cpu.regs.pc = cpu.regs.pc.wrapping_add(1);
+        cpu.instr.step = 1;
+        return false;
+    }
     bus.perform_speed_switch();
+    cpu.enter_halt(bus, SPEED_SWITCH_CYCLES);
     true
 }
 

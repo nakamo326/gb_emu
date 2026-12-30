@@ -967,7 +967,9 @@ impl Cpu {
         }
         let bit = pending.trailing_zeros() as u8;
         let vector = 0x0040u16 + (bit as u16) * 0x08;
-        self.halted = false;
+        if self.halted {
+            self.leave_halt(bus);
+        }
         self.ime = false;
         bus.set_if(bus.if_() & !(1 << bit));
         let ret = self.regs.pc.wrapping_sub(1);
@@ -994,7 +996,7 @@ impl Cpu {
             return true;
         }
         let pending = bus.ie() & bus.if_() & 0x1F;
-        if self.halted && pending == 0 {
+        if self.halted && pending == 0 && self.halt_remaining > 0 {
             return false;
         }
         if self.ime && pending != 0 && !self.ei_delay {

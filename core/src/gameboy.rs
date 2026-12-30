@@ -26,7 +26,8 @@ pub struct StepResult {
 #[repr(C)]
 pub struct GameBoy<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> {
     cpu: Cpu,
-    /// CGB ダブルスピード時に PPU/APU を 1 step おきに進めるための位相フラグ。
+    /// CGB ダブルスピード時に PPU/APU を 1 step おきに進めるための位相フラグ。通常速度では常に false で、
+    /// 倍速に入ったときの位相は、それまでに実行したサイクル数によらない。
     av_phase: bool,
     mmu: Mmu<C>,
     input: I,
@@ -153,7 +154,6 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             self.av_phase ^= (cpu_cycles & 1) != 0;
             av
         } else {
-            self.av_phase ^= (cpu_cycles & 1) != 0;
             cpu_cycles
         };
 
@@ -198,12 +198,17 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     /// HBlank DMA を 1 ブロック進める。転送元が I/O 域なら APU レジスタも読むため、先に同期する。
     #[inline(always)]
     fn step_hblank_dma(&mut self, pending_apu: &mut u32) {
+        self.sync_apu_for_hblank_dma(pending_apu);
+        self.mmu.step_hblank_dma();
+    }
+
+    #[inline(always)]
+    fn sync_apu_for_hblank_dma(&mut self, pending_apu: &mut u32) {
         if self.mmu.hblank_dma_reads_io() && *pending_apu > 0 {
             self.mmu.cancel_cart_prefetch();
             self.mmu.apu.advance(*pending_apu, &mut self.audio);
             *pending_apu = 0;
         }
-        self.mmu.step_hblank_dma();
     }
 
     /// VSync (フレーム完成・60Hz) 時の APU フラッシュ・画面描画・入力ポーリング。
@@ -231,6 +236,10 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
     fn step_strict_instruction(&mut self, pending_apu: &mut u32) -> Option<StepResult> {
         // APU レジスタ域 (0xFF10..=0xFF3F) に触りうる命令のときだけ毎サイクル APU を同期する。
         let sync_apu = self.cpu.strict_step_needs_apu_sync(&self.mmu);
+        if self.cpu.is_halted() {
+            // HALT から復帰すると HBlank DMA が始まることがある
+            self.sync_apu_for_hblank_dma(pending_apu);
+        }
         loop {
             if sync_apu && *pending_apu > 0 {
                 self.mmu.apu.advance(*pending_apu, &mut self.audio);
@@ -247,8 +256,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             }
             self.mmu.advance_oam_dma(1);
 
-            self.av_phase = !self.av_phase;
-            if !(self.mmu.double_speed() && self.av_phase) {
+            self.av_phase = self.mmu.double_speed() && !self.av_phase;
+            if !self.av_phase {
                 *pending_apu += 1;
                 self.mmu.cart.advance_clock(1);
 
@@ -352,9 +361,10 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             let pending = self.mmu.ie & self.mmu.if_ & 0x1F;
 
             // 1. HALT 中かつ割り込み未発生: 次の PPU/Timer イベントまで丸ごとスキップ
-            if self.cpu.is_halted() && self.cpu.is_done() && pending == 0 {
+            if self.cpu.is_halted() && self.cpu.is_done() && pending == 0 && self.cpu.halt_remaining() > 0 {
                 self.mmu.cancel_cart_prefetch();
-                let skip = self.cycles_to_next_event(ds).min(2048).max(1);
+                let skip = self.cycles_to_next_event(ds).min(2048).min(self.cpu.halt_remaining()).max(1);
+                self.cpu.advance_halt(skip);
                 let (frame_ready, quit) = self.advance_timer_ppu(skip, ds, &mut pending_apu);
                 if frame_ready || quit {
                     return StepResult {
@@ -368,6 +378,9 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
 
             // 2. 割り込みディスパッチ (5 M-cycle) の一括高速実行
             if self.cpu.can_dispatch_interrupt_fast(pending) && self.cycles_to_next_event(ds) >= 5 {
+                if self.cpu.is_halted() {
+                    self.sync_apu_for_hblank_dma(&mut pending_apu);
+                }
                 if self.cpu.dispatch_interrupt_fast(&mut self.mmu) {
                     let (frame_ready, quit) = self.advance_timer_ppu(5, ds, &mut pending_apu);
                     if frame_ready || quit {
@@ -443,8 +456,8 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
 
         // PPU/APU のクロックは実機ではダブルスピード切替の影響を受けない。
         // ダブルスピード時の 1 step は実時間で半 M-cycle 相当なので、1 step おきに進める。
-        self.av_phase = !self.av_phase;
-        if self.mmu.double_speed() && self.av_phase {
+        self.av_phase = self.mmu.double_speed() && !self.av_phase;
+        if self.av_phase {
             result.double_speed = true;
             return result;
         }
@@ -713,6 +726,66 @@ mod tests {
     fn run_frame_matches_step_exactly_cgb_double_speed() {
         let rom = build_polling_rom(true);
         assert_step_and_run_frame_identical(&rom, 3, true);
+    }
+
+    /// 速度の切り替えは、切り替え後の速度で 0x8001 M-cycle かかる。その間も DIV は 0 から進み、
+    /// 割り込みがあれば早く終わる。
+    #[test]
+    fn speed_switch_halts_cpu_until_done_or_interrupted() {
+        for (from_double, irq_at, halted) in [(false, None, 0x8001), (true, None, 0x8001), (true, Some(100), 100)] {
+            let mut rom = vec![0; 0x8000];
+            rom[0x143] = 0x80;
+            rom[0x100..0x103].copy_from_slice(&[0x10, 0x04, 0x0C]); // STOP; INC C
+            let mut gb = GameBoy::new(
+                Mmu::new(Bootrom::disabled(), VecCart(rom)),
+                CaptureDisplay { frames: Vec::new() },
+                CaptureAudio { samples: Vec::new() },
+                NullInput,
+            );
+            if from_double {
+                gb.mmu.write(0xFF4D, 1);
+                crate::mmu::MemoryBus::perform_speed_switch(&mut gb.mmu);
+            }
+            gb.mmu.write(0xFF4D, 1);
+            gb.mmu.if_ = 0;
+            while !gb.debug_cpu().1 {
+                gb.step();
+            }
+            assert_eq!(gb.mmu.double_speed(), !from_double);
+            assert_eq!(gb.mmu.timer.counter(), 1);
+            let mut cycles = 0;
+            while gb.debug_cpu().1 {
+                if irq_at == Some(cycles) {
+                    (gb.mmu.ie, gb.mmu.if_) = (4, 4);
+                }
+                gb.step();
+                cycles += 1;
+            }
+            assert_eq!(cycles - 1, halted, "最後の 1 回は次の INC C");
+            assert_eq!(gb.mmu.timer.counter(), halted + 2);
+            // オペランドの 0x04 (INC B) は実行しない
+            assert_eq!(gb.cpu_snapshot()[1], 0x0001);
+        }
+    }
+
+    /// PPU を進める位相は、倍速に入るまでに実行したサイクル数の偶奇によらない。
+    #[test]
+    fn double_speed_phase_does_not_depend_on_elapsed_cycles() {
+        let phases = [0, 1].map(|cycles| {
+            let mut gb = GameBoy::new(
+                Mmu::new(Bootrom::disabled(), VecCart([vec![0; 0x143], vec![0x80], vec![0; 0x7000]].concat())),
+                CaptureDisplay { frames: Vec::new() },
+                CaptureAudio { samples: Vec::new() },
+                NullInput,
+            );
+            (0..cycles).for_each(|_| _ = gb.step());
+            gb.mmu.write(0xFF4D, 1);
+            crate::mmu::MemoryBus::perform_speed_switch(&mut gb.mmu);
+            let before = gb.mmu.ppu.cycles_to_next_event();
+            gb.step();
+            before - gb.mmu.ppu.cycles_to_next_event()
+        });
+        assert_eq!(phases[0], phases[1]);
     }
 
     /// 汎用 DMA の転送中は CPU が止まり、その間も DIV は進む。
