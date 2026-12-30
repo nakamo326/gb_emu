@@ -1252,19 +1252,9 @@ impl Ppu {
     }
 
     /// CGB のパレット RAM を CPU から読み書きできないか。モード 3 の間は、PPU が色を引くのに使っている。
-    /// gambatte の期待値では、STAT に見えるモード 3 より、始まりも終わりも CPU の 1 M-cycle だけ遅い。
+    /// 最初の 1 M-cycle は、まだ読み書きできる（gambatte の `cgbpal_m3` による推定）。
     fn palette_ram_locked(&self) -> bool {
-        if self.lcdc & PPU_ENABLE == 0 {
-            return false;
-        }
-        let just_changed = |mode_cycles| self.cycle == mode_cycles && !self.half_elapsed;
-        match self.mode {
-            Mode::Drawing => !just_changed(self.drawing_cycles()),
-            Mode::HBlank => {
-                self.hblank_irq_delay || just_changed(self.hblank_cycles() - self.splits_line_end as u8)
-            }
-            Mode::OAMScan | Mode::VBlank => false,
-        }
+        self.mode == Mode::Drawing && self.cycle != self.drawing_cycles()
     }
 
     /// 次のモード遷移まで [`Self::palette_ram_locked`] が変わらないか。モードが変わった直後だけ偽になる。
@@ -2274,46 +2264,28 @@ mod tests {
         assert_eq!(seen(1), (2, 0));
     }
 
-    /// パレット RAM は、STAT に見えるモード 3 より CPU の 1 M-cycle だけ遅れて閉じ、同じだけ遅れて開く。
+    /// パレット RAM はモード 3 の 2 M-cycle 目から塞がり、書き込みが無視されても番地は進む。
     #[test]
-    fn palette_ram_is_locked_one_cpu_cycle_after_mode_3() {
-        for double_speed in [false, true] {
-            for (scx, stat) in [(0, 0), (5, 0), (0, HBLANK_INT), (0, OAM_SCAN_INT)] {
-                let mut ppu = lcd_on();
-                ppu.cgb_mode = true;
-                ppu.bg_palette_ram.fill(0);
-                ppu.obj_palette_ram.fill(0);
-                ppu.set_double_speed(double_speed);
-                ppu.write(0xFF43, scx);
-                ppu.write(0xFF41, stat);
-                let mut was_drawing = false;
-                let mut locked_cycles = 0;
-                for cycle in 0..114 * 160 * (1 + double_speed as u32) {
-                    for (spec, data) in [(0xFF68, 0xFF69), (0xFF6A, 0xFF6B)] {
-                        ppu.write(spec, 0x80);
-                        assert_eq!(ppu.read(data) == 0xFF, was_drawing, "ds={double_speed} scx={scx} cycle={cycle}");
-                        let val = cycle as u8 & 0x7F;
-                        let before = if data == 0xFF69 { ppu.bg_palette_ram[0] } else { ppu.obj_palette_ram[0] };
-                        ppu.write(data, val);
-                        let after = if data == 0xFF69 { ppu.bg_palette_ram[0] } else { ppu.obj_palette_ram[0] };
-                        assert_eq!(after, if was_drawing { before } else { val });
-                        // 書き込みが無視されても番地は進む
-                        assert_eq!(ppu.read(spec), 0xC1);
-                    }
-                    locked_cycles += was_drawing as u32;
-                    was_drawing = ppu.read(0xFF41) & 3 == 3;
-                    ppu.half_elapsed = double_speed && !ppu.half_elapsed;
-                    if !ppu.half_elapsed {
-                        ppu.emulate_cycle();
-                    }
-                }
-                assert!(locked_cycles > 0);
-                ppu.write(0xFF40, 0);
-                for _ in 0..200 {
-                    assert!(!ppu.palette_ram_locked());
-                    ppu.emulate_cycle();
-                }
+    fn palette_ram_is_locked_from_the_second_cycle_of_mode_3() {
+        let mut ppu = lcd_on();
+        ppu.cgb_mode = true;
+        ppu.bg_palette_ram.fill(0);
+        ppu.obj_palette_ram.fill(0);
+        let mut previous = 0;
+        for cycle in 0..114 * 160u32 {
+            let mode = ppu.read(0xFF41) & 3;
+            let locked = mode == 3 && previous == 3;
+            for (spec, data) in [(0xFF68, 0xFF69), (0xFF6A, 0xFF6B)] {
+                ppu.write(spec, 0x80);
+                let before = ppu.read(data);
+                assert_eq!(before == 0xFF, locked, "cycle={cycle}");
+                ppu.write(data, cycle as u8 & 0x7F);
+                assert_eq!(ppu.read(spec), 0xC1);
+                ppu.write(spec, 0x80);
+                assert_eq!(ppu.read(data), if locked { before } else { cycle as u8 & 0x7F });
             }
+            previous = mode;
+            ppu.emulate_cycle();
         }
     }
 

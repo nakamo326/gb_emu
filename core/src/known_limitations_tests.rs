@@ -49,6 +49,7 @@
 //! | Window に関わる書き込みが WX との比較に間に合うかは、レジスタと機種で 1〜3 ドット違う。Window を無効にして BG に戻る位置も、CGB では 2 ドット違う | mealybug-tearoom-tests `m3_lcdc_win_en_change_multiple_wx`、gambatte `window` の `late_disable` / `late_reenable` / `late_wx` |
 //! | 行の途中で Window を無効にしても、Window が画素の出力を止めていた 6 ドットまでの分だけ、その行の残りの画素とモード 3 の終わりが遅れる | gambatte `window` の `late_disable` / `late_reenable` |
 //! | DMG では、WX=166 で右端の 1 画素だけに出る Window はモード 3 を延ばさない | gambatte `window` の `m2int_wxA6_*` |
+//! | CGB のパレット RAM は、モード 3 より CPU の 1 M-cycle だけ遅れて塞がり、同じだけ遅れて開く。モード 3 が終わればすぐ開くものとし、倍速でも最初の 1 M-cycle（通常速度）を空ける | gambatte `cgbpal_m3` |
 //!
 //! シリアルの相手がいないことは `serial.rs` のテストが表す。
 //!
