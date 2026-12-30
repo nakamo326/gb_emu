@@ -361,9 +361,10 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
             let pending = self.mmu.ie & self.mmu.if_ & 0x1F;
 
             // 1. HALT 中かつ割り込み未発生: 次の PPU/Timer イベントまで丸ごとスキップ
-            if self.cpu.is_halted() && self.cpu.is_done() && pending == 0 {
+            if self.cpu.is_halted() && self.cpu.is_done() && pending == 0 && self.cpu.halt_remaining() > 0 {
                 self.mmu.cancel_cart_prefetch();
-                let skip = self.cycles_to_next_event(ds).min(2048).max(1);
+                let skip = self.cycles_to_next_event(ds).min(2048).min(self.cpu.halt_remaining()).max(1);
+                self.cpu.advance_halt(skip);
                 let (frame_ready, quit) = self.advance_timer_ppu(skip, ds, &mut pending_apu);
                 if frame_ready || quit {
                     return StepResult {
@@ -725,6 +726,46 @@ mod tests {
     fn run_frame_matches_step_exactly_cgb_double_speed() {
         let rom = build_polling_rom(true);
         assert_step_and_run_frame_identical(&rom, 3, true);
+    }
+
+    /// 速度の切り替えは、切り替え後の速度で 0x8001 M-cycle かかる。その間も DIV は 0 から進み、
+    /// 割り込みがあれば早く終わる。
+    #[test]
+    fn speed_switch_halts_cpu_until_done_or_interrupted() {
+        for (from_double, irq_at, halted) in [(false, None, 0x8001), (true, None, 0x8001), (true, Some(100), 100)] {
+            let mut rom = vec![0; 0x8000];
+            rom[0x143] = 0x80;
+            rom[0x100..0x103].copy_from_slice(&[0x10, 0x04, 0x0C]); // STOP; INC C
+            let mut gb = GameBoy::new(
+                Mmu::new(Bootrom::disabled(), VecCart(rom)),
+                CaptureDisplay { frames: Vec::new() },
+                CaptureAudio { samples: Vec::new() },
+                NullInput,
+            );
+            if from_double {
+                gb.mmu.write(0xFF4D, 1);
+                crate::mmu::MemoryBus::perform_speed_switch(&mut gb.mmu);
+            }
+            gb.mmu.write(0xFF4D, 1);
+            gb.mmu.if_ = 0;
+            while !gb.debug_cpu().1 {
+                gb.step();
+            }
+            assert_eq!(gb.mmu.double_speed(), !from_double);
+            assert_eq!(gb.mmu.timer.counter(), 1);
+            let mut cycles = 0;
+            while gb.debug_cpu().1 {
+                if irq_at == Some(cycles) {
+                    (gb.mmu.ie, gb.mmu.if_) = (4, 4);
+                }
+                gb.step();
+                cycles += 1;
+            }
+            assert_eq!(cycles - 1, halted, "最後の 1 回は次の INC C");
+            assert_eq!(gb.mmu.timer.counter(), halted + 2);
+            // オペランドの 0x04 (INC B) は実行しない
+            assert_eq!(gb.cpu_snapshot()[1], 0x0001);
+        }
     }
 
     /// PPU を進める位相は、倍速に入るまでに実行したサイクル数の偶奇によらない。

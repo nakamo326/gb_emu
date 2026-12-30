@@ -17,6 +17,8 @@ pub struct Cpu {
     ei_delay: bool,
     /// HALT 状態フラグ
     halted: bool,
+    /// 割り込みがなくても HALT が終わるまでの M-cycle 数。速度の切り替え以外では `u32::MAX`
+    halt_remaining: u32,
     /// HALT バグ: 次の fetch() で PC をインクリメントしない
     halt_bug: bool,
     /// 実行中の命令ユニット（step を内包）
@@ -36,6 +38,7 @@ impl Cpu {
             ime: false,
             ei_delay: false,
             halted: false,
+            halt_remaining: u32::MAX,
             halt_bug: false,
             instr: Instr::nop(),
             wz: 0,
@@ -82,6 +85,26 @@ impl Cpu {
     #[inline(always)]
     pub fn is_halted(&self) -> bool {
         self.halted
+    }
+
+    /// 割り込みがなくても HALT が終わるまでの M-cycle 数。
+    #[inline(always)]
+    pub fn halt_remaining(&self) -> u32 {
+        self.halt_remaining
+    }
+
+    /// HALT のまま `n` M-cycle 進める。`n` は [`Self::halt_remaining`] を超えない値であること。
+    #[inline(always)]
+    pub fn advance_halt(&mut self, n: u32) {
+        if self.halt_remaining != u32::MAX {
+            self.halt_remaining -= n;
+        }
+    }
+
+    fn enter_halt<B: MemoryBus>(&mut self, bus: &mut B, remaining: u32) {
+        self.halted = true;
+        self.halt_remaining = remaining;
+        bus.on_halt();
     }
 
     #[inline(always)]
@@ -149,12 +172,13 @@ impl Cpu {
 
             let pending = bus.ie() & bus.if_() & 0x1F;
 
-            // HALT から割り込みで復帰
+            // HALT から割り込みか時間切れで復帰
             if self.halted {
-                if pending != 0 {
+                if pending != 0 || self.halt_remaining == 0 {
                     self.leave_halt(bus);
                 } else {
                     // まだ HALT 中: 命令境界を維持して待機
+                    self.advance_halt(1);
                     return;
                 }
             }

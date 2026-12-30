@@ -55,9 +55,10 @@ pub trait MemoryBus {
     fn if_(&self) -> u8;
     fn set_if(&mut self, val: u8);
     fn ie(&self) -> u8;
-    /// STOP 命令によるダブルスピード切替（KEY1 bit0 が立っている場合のみ）。
-    /// bit7（速度フラグ）は通常の write() 経由では変更できない内部状態のため、
-    /// 専用メソッドとして公開する。
+    /// 速度の切り替えが準備されているか（KEY1 bit0）。
+    fn speed_switch_requested(&self) -> bool;
+    /// STOP 命令によるダブルスピード切替。bit7（速度フラグ）は通常の write() 経由では
+    /// 変更できない内部状態のため、専用メソッドとして公開する。
     fn perform_speed_switch(&mut self);
     /// CPU が HALT に入った。
     fn on_halt(&mut self);
@@ -241,14 +242,15 @@ impl<C: CartridgeBus> Mmu<C> {
         self.key1 & 0x80 != 0
     }
 
-    /// STOP 命令によるダブルスピード切替を実行する。
-    /// bit0（切替準備）が立っている場合のみ bit7（速度）を反転し、bit0 をクリアする。
-    /// STOP は DIV もリセットする。
+    /// 速度の切り替えが準備されているか（KEY1 bit0）
+    fn speed_switch_requested(&self) -> bool {
+        self.key1 & 0x01 != 0
+    }
+
+    /// STOP 命令によるダブルスピード切替を実行する。STOP は DIV もリセットする。
     fn perform_speed_switch(&mut self) {
-        if self.cgb_mode && self.key1 & 0x01 != 0 {
-            self.key1 = (self.key1 ^ 0x80) & !0x01;
-            self.timer.write(0xFF04, 0);
-        }
+        self.key1 = (self.key1 ^ 0x80) & !0x01;
+        self.timer.write(0xFF04, 0);
     }
 
     fn on_halt(&mut self) {
@@ -744,6 +746,10 @@ impl<C: CartridgeBus> MemoryBus for Mmu<C> {
     #[inline(always)]
     fn ie(&self) -> u8 {
         self.ie
+    }
+    #[inline(always)]
+    fn speed_switch_requested(&self) -> bool {
+        Mmu::speed_switch_requested(self)
     }
     #[inline(always)]
     fn perform_speed_switch(&mut self) {

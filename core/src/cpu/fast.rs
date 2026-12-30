@@ -996,7 +996,7 @@ impl Cpu {
             return true;
         }
         let pending = bus.ie() & bus.if_() & 0x1F;
-        if self.halted && pending == 0 {
+        if self.halted && pending == 0 && self.halt_remaining > 0 {
             return false;
         }
         if self.ime && pending != 0 && !self.ei_delay {
