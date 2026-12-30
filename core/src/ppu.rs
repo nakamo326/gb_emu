@@ -1262,25 +1262,20 @@ impl Ppu {
         self.palette_ram_locked() == (self.mode == Mode::Drawing)
     }
 
-    /// HBlank の残り M-cycle 数。
-    fn hblank_remaining(&self) -> u8 {
-        self.cycle + self.splits_line_end as u8
-    }
-
     /// モード 2 の割り込みが有効なら、行末の 1 M-cycle 前で HBlank を区切る。
     #[inline(always)]
     fn split_line_end(&mut self) {
         if self.mode != Mode::HBlank || self.hblank_irq_delay || self.lcdc & PPU_ENABLE == 0 {
             return;
         }
-        let remaining = self.hblank_remaining();
-        // 残り 1 M-cycle で有効にしても間に合わない。
-        let in_time = remaining > 1;
-        self.splits_line_end = !self.double_speed && self.stat & OAM_SCAN_INT != 0 && in_time;
+        let remaining = self.cycle + self.splits_line_end as u8;
+        // 残り 1 M-cycle で有効にしても間に合わない
+        self.splits_line_end = !self.double_speed && self.stat & OAM_SCAN_INT != 0 && remaining > 1;
         self.cycle = remaining - self.splits_line_end as u8;
     }
 
-    /// LY=WY の比較。行の先頭と、WY か LCDC を書いたときに行う。一度でも一致すれば、以後 WY を変えても次の VBlank まで Window は出続ける。
+    /// LY=WY の比較。行の先頭と、WY か LCDC を書いたときに行う。
+    /// 一度でも一致すれば、以後 WY を変えても次の VBlank まで Window は出続ける。
     #[inline(always)]
     fn compare_wy(&mut self) {
         self.window_triggered |= self.lcdc & WINDOW_ENABLE != 0 && self.ly == self.wy;
@@ -1329,9 +1324,8 @@ impl Ppu {
 
     /// モードか LY が変わった後に呼び、割り込み線の立ち上がりを検出する。`pulse` は一瞬だけ立つ要因。
     fn update_stat_line(&mut self, pulse: u8) {
-        let matches = self.ly == self.lyc;
-        self.stat = self.stat & !LYC_EQ_LY | if matches { LYC_EQ_LY } else { 0 };
-        let level = self.stat_level(self.stat, matches);
+        self.compare_lyc();
+        let level = self.stat_level(self.stat, self.matches_lyc(self.lyc));
         if !self.stat_line && (level || self.stat & pulse != 0) {
             self.raised_irqs |= STAT_IRQ;
         }

@@ -90,10 +90,10 @@ fn io_bit(set: &[u32; 8], addr: u16) -> bool {
 
 /// 次の Timer / Serial / OAM DMA / PPU イベントまで値が変わらない I/O レジスタ。
 /// CGB のパレット RAM (0x69, 0x6B) は [`Mmu::read_stable_slow`] で個別判定する。
-/// SB (0x01) は転送中に 1 bit ずつ、DIV/TIMA (0x04–0x05) と APU (0x10–0x3F) はサイクルごとに進むため含めない。
+/// DIV/TIMA (0x04–0x05) と APU (0x10–0x3F) はサイクルごとに進むため含めない。
 static IO_READ_STABLE: [u32; 8] = io_set(&[
     (0x00, 0x00), // P1（ボタン状態はフレーム完成時にしか更新されない）
-    (0x02, 0x02), // SC
+    (0x01, 0x02), // SB / SC
     (0x0F, 0x0F), // IF
     (0x40, 0x4B), // PPU レジスタ
     (0x4D, 0x4D), // KEY1
@@ -105,13 +105,12 @@ static IO_READ_STABLE: [u32; 8] = io_set(&[
 ]);
 
 /// 書き込んでも次の Timer / Serial / OAM DMA / PPU イベントの時刻・割り込み要求が変わらない I/O レジスタ。
-/// - SB (0x01) は、転送中に書くと、そのとき何 bit ずれていたかで後の値が変わるため含めない。
 /// - LCDC (0x40)・STAT (0x41)・LYC (0x45)・CGB のパレット RAM (0x69, 0x6B) は値や時刻次第なので [`Mmu::write_stable_slow`] で個別判定する。
 /// - HDMA5 (0x55) は HBlank DMA の開始で `run_fast` の境界またぎ可否が変わるため含めない。
 /// - OAM DMA (0x46) は書き込みが次のイベントの時刻を決めるため含めない。
 /// - IF / IE は書き込み直後に割り込みが成立しうるため含めない。
 static IO_WRITE_STABLE: [u32; 8] = io_set(&[
-    (0x00, 0x00), // P1
+    (0x00, 0x01), // P1 / SB
     (0x42, 0x43), // SCY / SCX
     (0x47, 0x4B), // DMG パレット / WY / WX
     (0x4D, 0x4D), // KEY1（速度が変わるのは STOP 実行時）

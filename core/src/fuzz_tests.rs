@@ -444,7 +444,6 @@ fn run_frame_matches_step_with_window_changes() {
 }
 
 /// OAM DMA の転送中に、HRAM のプログラムから読み書き・HALT・転送のやり直し・バンクの切り替えをするプログラム。
-/// 乱数の命令列は ROM で動くため、ROM や WRAM からの転送が始まると、競合で命令が化けて長く続かない。
 fn build_oam_dma_rom(rng: &mut Rng) -> Vec<u8> {
     const ROUTINES: usize = 0x1000;
     const ROUTINE_LEN: usize = 0x58;
