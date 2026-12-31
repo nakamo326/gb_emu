@@ -91,8 +91,8 @@ fn assert_gba_state_eq(a: &mut Gba, fb_a: &[u16], b: &mut Gba, fb_b: &[u16], con
     assert_eq!(a.cpu.cpsr, b.cpu.cpsr, "{context}: cpu.cpsr mismatch");
     assert_eq!(a.cpu.halted, b.cpu.halted, "{context}: cpu.halted mismatch");
     assert_eq!(
-        a.cpu.intr_wait_mask, b.cpu.intr_wait_mask,
-        "{context}: cpu.intr_wait_mask mismatch"
+        a.cpu.intr_wait, b.cpu.intr_wait,
+        "{context}: cpu.intr_wait mismatch"
     );
     assert_eq!(a.bus.ie, b.bus.ie, "{context}: bus.ie mismatch");
     assert_eq!(a.bus.if_, b.bus.if_, "{context}: bus.if_ mismatch");

@@ -4,7 +4,7 @@
 //! ROM 側にあり、BIOS の音の関数では SoundBias と MidiKey2Freq だけを使う。IntrWait 系は BIOS 割り込みフラグ (0x03007FF8) の
 //! 規約に従う: ユーザーハンドラがフラグを立て、ここで照合・クリアする。
 
-use super::Cpu;
+use super::{Cpu, IntrWait};
 use crate::bus::Bus;
 use core::f64::consts::{PI, TAU};
 
@@ -71,6 +71,7 @@ fn soft_reset(cpu: &mut Cpu, bus: &mut Bus) {
     cpu.regs[14] = 0;
     cpu.regs[15] = if flag == 0 { 0x0800_0000 } else { 0x0200_0000 };
     cpu.branched = true;
+    bus.batch_break = true;
 }
 
 fn register_ram_reset(cpu: &mut Cpu, bus: &mut Bus) {
@@ -128,7 +129,9 @@ fn intr_wait(cpu: &mut Cpu, bus: &mut Bus, discard_old: bool, mask: u16) {
     if discard_old {
         bus.write16(BIOS_IRQ_FLAGS, flags & !mask);
     }
-    cpu.intr_wait_mask = Some(mask);
+    // ここではまだ、この命令の次の番地になっていない
+    let size = if cpu.thumb() { 2 } else { 4 };
+    cpu.intr_wait = Some(IntrWait { mask, resume: cpu.regs[15].wrapping_sub(size) });
     cpu.halted = true;
 }
 
