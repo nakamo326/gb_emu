@@ -26,7 +26,6 @@ pub mod dma;
 pub mod gba;
 pub mod ppu;
 pub mod resample;
-#[cfg(feature = "alloc")]
 pub mod rtc;
 pub mod save;
 pub mod timer;

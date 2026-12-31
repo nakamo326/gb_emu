@@ -80,13 +80,19 @@ impl Rtc {
         self.pins_changed(old, self.pins());
     }
 
-    /// ROM の 0xC4 からの 6 バイトとして見える値
-    pub(crate) fn rom_bytes(&self) -> [u8; 6] {
-        if !self.readable {
-            return [0; 6];
-        }
+    /// GPIO のレジスタを ROM の番地から読めるか。読めない間は ROM の中身が見える
+    pub(crate) fn is_readable(&self) -> bool {
+        self.readable
+    }
+
+    /// GPIO のレジスタ (0xC4 / 0xC6 / 0xC8) を読む。
+    pub(crate) fn read(&self, off: usize) -> u16 {
         let device = if self.sio_out { SIO } else { 0 };
-        [self.pins() | device & !self.direction, 0, self.direction, 0, 1, 0]
+        match off {
+            0xC4 => (self.pins() | device & !self.direction) as u16,
+            0xC6 => self.direction as u16,
+            _ => 1,
+        }
     }
 
     /// ゲーム側が出している線の値
@@ -196,7 +202,7 @@ impl Rtc {
 }
 
 /// ゲームのライブラリと同じ手順で GPIO から読み書きする。
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use crate::gba::Gba;
 
