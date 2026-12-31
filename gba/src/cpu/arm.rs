@@ -922,6 +922,7 @@ impl Cpu {
     pub(super) fn do_swi(&mut self, bus: &mut Bus, num: u32) {
         if self.hle_bios {
             super::swi::execute(self, bus, num);
+            self.bios_bus = super::bios_bus::SWI;
         } else {
             let lr = self.regs[15].wrapping_sub(if self.thumb() { 2 } else { 4 });
             self.exception(MODE_SVC, 0x08, lr);

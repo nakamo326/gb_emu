@@ -43,6 +43,14 @@ fn multiply_cycles(rs: u32) -> u32 {
     significant.div_ceil(8).max(1)
 }
 
+/// BIOS を抜けるときに、先読みされて残る命令。jsmolka の `bios.gba` が実機の値として調べる
+mod bios_bus {
+    pub const BOOT: u32 = 0xE129_F000;
+    pub const SWI: u32 = 0xE3A0_2004;
+    pub const IRQ: u32 = 0xE25E_F004;
+    pub const IRQ_RETURN: u32 = 0xE55E_C002;
+}
+
 /// HLE の BIOS 関数の残り時間。結果は先に書いてあり、時間だけを後から進める。
 /// その間も割り込みは受け、ハンドラから `resume` へ戻ったら残りを続ける。
 #[derive(Default)]
@@ -81,6 +89,8 @@ pub struct Cpu {
     /// 実行している場所の [`crate::timing::Code::class`]
     class: u8,
     busy: Busy,
+    /// BIOS が最後に取り込んだ命令。HLE では [`bios_bus`] の値で代える
+    bios_bus: u32,
 }
 
 /// モード → バンク添字 (0:usr/sys 1:fiq 2:irq 3:svc 4:abt 5:und)
@@ -110,6 +120,7 @@ impl Cpu {
             extra_cycles: 0,
             class: 0,
             busy: Busy::default(),
+            bios_bus: bios_bus::BOOT,
         }
     }
 
@@ -232,6 +243,7 @@ impl Cpu {
         self.regs[0] = 0x0400_0000;
         self.regs[14] = HLE_IRQ_RETURN;
         self.regs[15] = bus.read32(0x0300_7FFC) & !3;
+        self.bios_bus = bios_bus::IRQ;
     }
 
     /// HLE IRQ ハンドラからの復帰（レジスタ復元 + SUBS PC, LR, #4 相当）。
@@ -256,6 +268,7 @@ impl Cpu {
             }
         }
         self.busy.check = true;
+        self.bios_bus = bios_bus::IRQ_RETURN;
         HLE_IRQ_CYCLES + bus.timing.code(self.regs[15], self.thumb()).refill as u32
     }
 
@@ -286,19 +299,55 @@ impl Cpu {
 
     // ---- ロード命令の読み出し ----
 
+    /// 何もつながっていない番地と、外からは読めない BIOS で、バスに残っている値を返す
+    /// (GBATEK "GBA Unpredictable Things")。ほかの番地なら `None`。
+    ///
+    /// ポインタが 0 のまま読むゲームがあり、値によってその後の動作が変わる。
+    #[cold]
+    fn open_bus(&self, bus: &mut Bus, addr: u32) -> Option<u32> {
+        match addr {
+            0..0x4000 if self.hle_bios => return Some(self.bios_bus),
+            0x4000..0x0200_0000 | 0x1000_0000.. => {}
+            _ => return None,
+        }
+        // 実行中の r15 は、先読みしている命令を指す
+        let pc = self.regs[15];
+        if !self.thumb() {
+            return Some(bus.fetch32_fast(pc));
+        }
+        // 16bit のバスでは同じ半語が両側に見え、32bit のバスでは隣の半語が残る
+        let mut half = |addr| bus.fetch16_fast(addr) as u32;
+        let (lo, hi) = match (pc >> 24, pc & 2) {
+            (0x7, 0) => (half(pc), half(pc + 2)),
+            (0x3, 0) => (half(pc), half(pc - 2)),
+            (0x3 | 0x7, _) => (half(pc - 2), half(pc)),
+            _ => (half(pc), half(pc)),
+        };
+        Some(hi << 16 | lo)
+    }
+
     #[inline(always)]
     fn load8(&self, bus: &mut Bus, addr: u32) -> u8 {
-        bus.read8_or(addr, Bus::read8_slow)
+        bus.read8_or(addr, |bus, addr| match self.open_bus(bus, addr) {
+            Some(word) => (word >> (8 * (addr & 3))) as u8,
+            None => bus.read8_slow(addr),
+        })
     }
 
     #[inline(always)]
     fn load16(&self, bus: &mut Bus, addr: u32) -> u16 {
-        bus.read16_or(addr, Bus::read16_slow)
+        bus.read16_or(addr, |bus, addr| match self.open_bus(bus, addr) {
+            Some(word) => (word >> (8 * (addr & 2))) as u16,
+            None => bus.read16_slow(addr),
+        })
     }
 
     #[inline(always)]
     fn load32(&self, bus: &mut Bus, addr: u32) -> u32 {
-        bus.read32_or(addr, Bus::read32_slow)
+        bus.read32_or(addr, |bus, addr| match self.open_bus(bus, addr) {
+            Some(word) => word,
+            None => bus.read32_slow(addr),
+        })
     }
 
     /// 1 命令実行し、消費サイクル（概算）を返す。
@@ -645,7 +694,7 @@ pub(crate) fn shift_by_register(val: u32, ty: u32, amount: u32, carry: &mut bool
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use crate::cpu::{MODE_IRQ, MODE_SYS};
-    use crate::test_util::{IWRAM, setup, step_gba};
+    use crate::test_util::{IWRAM, setup, step, step_gba};
 
     #[test]
     fn hle_irq_dispatch_and_return() {
@@ -666,5 +715,38 @@ mod tests {
         step_gba(&mut gba);
         assert_eq!(gba.cpu.cpsr & 0x1F, MODE_SYS);
         assert_eq!(gba.cpu.regs[15], IWRAM); // 中断された NOP へ復帰
+    }
+
+    /// 先読みした命令が見える。GBATEK "Reading from Unused Memory"
+    #[test]
+    fn unmapped_address_reads_prefetched_opcode() {
+        const UNMAPPED: u32 = 0x1000_0000;
+        let run = |code: u32, thumb: bool, ops: &[u32]| {
+            let mut gba = setup(&[]);
+            for (i, &op) in ops.iter().enumerate() {
+                gba.bus.write32(code + i as u32 * 4, op);
+            }
+            gba.cpu.regs[1] = UNMAPPED;
+            gba.cpu.regs[15] = code;
+            if thumb {
+                gba.cpu.cpsr |= crate::cpu::FLAG_T;
+            }
+            step(&mut gba, 1);
+            gba
+        };
+        // LDR r0, [r1] の 2 つ先
+        let arm = run(IWRAM, false, &[0xE591_0000, 0x1111_1111, 0x2222_2222]);
+        assert_eq!(arm.cpu.regs[0], 0x2222_2222);
+        // LDRB r0, [r1, #1]
+        assert_eq!(run(IWRAM, false, &[0xE5D1_0001, 0, 0x1234_5678]).cpu.regs[0], 0x56);
+
+        // LDR r0, [r1]; 0x46C0; 0x1234; 0x5678
+        let thumb = [0x46C0_6808, 0x5678_1234];
+        assert_eq!(run(0x0200_0000, true, &thumb).cpu.regs[0], 0x1234_1234);
+        assert_eq!(run(IWRAM, true, &thumb).cpu.regs[0], 0x46C0_1234);
+        // 4 の倍数でない番地の命令
+        let mut gba = run(IWRAM, true, &[0x6808_46C0, 0x5678_1234]);
+        step(&mut gba, 1);
+        assert_eq!(gba.cpu.regs[0], 0x5678_1234);
     }
 }
