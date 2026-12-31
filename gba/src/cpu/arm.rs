@@ -5,9 +5,11 @@
 //! 最頻出のデータ処理・ロード/ストア・ブロック転送・分岐を特化ディスパッチする。
 
 use super::{
-    Cpu, FLAG_C, FLAG_T, MODE_SVC, MODE_USR, shift_by_immediate, shift_by_register,
+    Cpu, FLAG_C, FLAG_T, MODE_SVC, MODE_USR, multiply_cycles, shift_by_immediate,
+    shift_by_register,
 };
 use crate::bus::Bus;
+use crate::timing::Access;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,7 +397,7 @@ impl Cpu {
                 if rd == 15 {
                     self.branched = true;
                 }
-                self.extra_cycles += 1;
+                self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
             }
             ArmOp::StrImm => {
                 let pre = op & (1 << 24) != 0;
@@ -412,7 +414,7 @@ impl Cpu {
                 if !pre || wb {
                     self.regs[rn] = target;
                 }
-                self.extra_cycles += 1;
+                self.extra_cycles += bus.timing.data(self.class, Access::Store32, addr);
             }
             ArmOp::LdrbImm => {
                 let pre = op & (1 << 24) != 0;
@@ -432,7 +434,7 @@ impl Cpu {
                 if rd == 15 {
                     self.branched = true;
                 }
-                self.extra_cycles += 1;
+                self.extra_cycles += bus.timing.data(self.class, Access::Load16, addr);
             }
             ArmOp::StrbImm => {
                 let pre = op & (1 << 24) != 0;
@@ -449,7 +451,7 @@ impl Cpu {
                 if !pre || wb {
                     self.regs[rn] = target;
                 }
-                self.extra_cycles += 1;
+                self.extra_cycles += bus.timing.data(self.class, Access::Store16, addr);
             }
             ArmOp::SingleTransferReg => self.arm_single_transfer(bus, op),
             ArmOp::Ldm => self.arm_ldm(bus, op),
@@ -596,7 +598,8 @@ impl Cpu {
         let rn = (op >> 12 & 0xF) as usize;
         let rs = (op >> 8 & 0xF) as usize;
         let rm = (op & 0xF) as usize;
-        let mut r = self.regs[rm].wrapping_mul(self.regs[rs]);
+        let rs_val = self.regs[rs];
+        let mut r = self.regs[rm].wrapping_mul(rs_val);
         if op & 1 << 21 != 0 {
             r = r.wrapping_add(self.regs[rn]);
         }
@@ -604,7 +607,7 @@ impl Cpu {
         if op & 1 << 20 != 0 {
             self.set_nz(r);
         }
-        self.extra_cycles += 2;
+        self.extra_cycles += multiply_cycles(rs_val) + (op >> 21 & 1);
     }
 
     fn arm_multiply_long(&mut self, op: u32) {
@@ -612,6 +615,7 @@ impl Cpu {
         let rdlo = (op >> 12 & 0xF) as usize;
         let rs = (op >> 8 & 0xF) as usize;
         let rm = (op & 0xF) as usize;
+        let rs_val = self.regs[rs];
         let mut r = if op & 1 << 22 != 0 {
             (self.regs[rm] as i32 as i64).wrapping_mul(self.regs[rs] as i32 as i64) as u64
         } else {
@@ -627,7 +631,7 @@ impl Cpu {
                 | if r == 0 { super::FLAG_Z } else { 0 }
                 | ((r >> 32) as u32 & super::FLAG_N);
         }
-        self.extra_cycles += 3;
+        self.extra_cycles += multiply_cycles(rs_val) + 1 + (op >> 21 & 1);
     }
 
     fn arm_swap(&mut self, bus: &mut Bus, op: u32) {
@@ -644,7 +648,8 @@ impl Cpu {
             bus.write32(addr, self.regs[rm]);
             self.regs[rd] = v;
         }
-        self.extra_cycles += 2;
+        self.extra_cycles +=
+            bus.timing.data(self.class, Access::Load32, addr) + bus.timing.data(self.class, Access::Store32, addr);
     }
 
     fn arm_mrs(&mut self, op: u32) {
@@ -725,7 +730,8 @@ impl Cpu {
                 self.regs[rn] = target;
             }
         }
-        self.extra_cycles += 1;
+        let access = if load { Access::Load16 } else { Access::Store16 };
+        self.extra_cycles += bus.timing.data(self.class, access, addr);
     }
 
     fn arm_single_transfer(&mut self, bus: &mut Bus, op: u32) {
@@ -772,7 +778,13 @@ impl Cpu {
                 self.regs[rn] = target;
             }
         }
-        self.extra_cycles += 1;
+        let access = match (load, byte) {
+            (true, true) => Access::Load16,
+            (true, false) => Access::Load32,
+            (false, true) => Access::Store16,
+            (false, false) => Access::Store32,
+        };
+        self.extra_cycles += bus.timing.data(self.class, access, addr);
     }
 
     #[inline]
@@ -800,7 +812,7 @@ impl Cpu {
             if wb {
                 self.regs[rn] = new_base;
             }
-            self.extra_cycles += 2;
+            self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
             return;
         }
         let n = list.count_ones();
@@ -839,7 +851,7 @@ impl Cpu {
                 self.set_user_reg(r, v);
             }
         }
-        self.extra_cycles += n + 1;
+        self.extra_cycles += bus.timing.multiple(self.class, Access::Load32, base, n);
     }
 
     #[inline]
@@ -863,7 +875,7 @@ impl Cpu {
             if wb {
                 self.regs[rn] = new_base;
             }
-            self.extra_cycles += 2;
+            self.extra_cycles += bus.timing.data(self.class, Access::Store32, addr);
             return;
         }
         let n = list.count_ones();
@@ -904,7 +916,7 @@ impl Cpu {
         if wb {
             self.regs[rn] = new_base;
         }
-        self.extra_cycles += n + 1;
+        self.extra_cycles += bus.timing.multiple(self.class, Access::Store32, base, n);
     }
 
     pub(super) fn do_swi(&mut self, bus: &mut Bus, num: u32) {

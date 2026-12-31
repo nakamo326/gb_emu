@@ -63,29 +63,67 @@ impl Gba {
 
     #[inline(always)]
     fn step_inner<F: FnMut(&mut Ppu, u32) -> PpuEvents>(&mut self, mut step_ppu: F) -> bool {
-        // 割り込みがもう来ていれば、HALT はすぐに解ける
+        self.poll_irq();
+        let wait = self.take_wait();
+        let cycles = if wait != 0 {
+            wait
+        } else if self.cpu.halted {
+            16 // halt 中は割り込みチェック粒度だけ時間を進める
+        } else {
+            self.cpu.step(&mut self.bus)
+        };
+        self.advance(cycles, &mut step_ppu)
+    }
+
+    /// HALT の要求と割り込みを受ける。
+    #[inline(always)]
+    fn poll_irq(&mut self) {
         if self.bus.halt_request {
             self.bus.halt_request = false;
             self.cpu.halted = true;
         }
-        let pending = self.bus.ie & self.bus.if_ != 0;
-        if pending {
+        // 割り込みがもう来ていれば、HALT はすぐに解ける
+        if self.bus.ie & self.bus.if_ != 0 {
             self.cpu.halted = false;
             if self.bus.ime {
                 self.cpu.irq(&mut self.bus);
             }
         }
-        let cycles = if self.cpu.halted {
-            16 // halt 中は割り込みチェック粒度だけ時間を進める
-        } else {
-            self.cpu.step(&mut self.bus)
-        };
+    }
 
+    /// CPU を動かさずに周辺だけを進める。フレーム完成で true を返す。
+    #[inline(always)]
+    fn advance<F: FnMut(&mut Ppu, u32) -> PpuEvents>(&mut self, cycles: u32, step_ppu: &mut F) -> bool {
         self.bus.apu.step(cycles);
         self.bus.step_timers(cycles);
         self.bus.dma_service();
         let ev = step_ppu(&mut self.bus.ppu, cycles);
         self.apply_ppu_events(ev)
+    }
+
+    fn cycles_to_next_event(&self) -> u32 {
+        self.bus.ppu.cycles_to_next_event().min(self.bus.timers.cycles_to_next_overflow())
+    }
+
+    /// DMA と BIOS の関数に CPU を取られていれば、次のイベントまでに進める時間を返す。割り込みを受けた後に呼ぶ。
+    #[inline(always)]
+    fn take_wait(&mut self) -> u32 {
+        if self.cpu.halted {
+            // 止まっている CPU を、DMA がさらに待たせることはない
+            self.bus.dma_stall = 0;
+            return 0;
+        }
+        let next = self.cycles_to_next_event();
+        let left = if self.bus.dma_stall != 0 {
+            &mut self.bus.dma_stall
+        } else if let Some(busy) = self.cpu.busy() {
+            &mut busy.cycles
+        } else {
+            return 0;
+        };
+        let cycles = next.min(*left);
+        *left -= cycles;
+        cycles
     }
 
     /// PPU のイベントを割り込みと DMA へつなぐ。フレーム完成で true を返す。
@@ -122,27 +160,19 @@ impl Gba {
     #[inline(always)]
     fn run_frame_inner<F: FnMut(&mut Ppu, u32) -> PpuEvents>(&mut self, mut step_ppu: F) {
         loop {
-            // 1. HALT 要求・割り込みのチェック
-            // 割り込みがもう来ていれば、HALT はすぐに解ける
-            if self.bus.halt_request {
-                self.bus.halt_request = false;
-                self.cpu.halted = true;
-            }
-            let pending_irq = self.bus.ie & self.bus.if_ != 0;
-            if pending_irq {
-                self.cpu.halted = false;
-                if self.bus.ime {
-                    self.cpu.irq(&mut self.bus);
+            // 1. HALT 要求・割り込みのチェックと、DMA や BIOS の関数の残り時間
+            self.poll_irq();
+            let wait = self.take_wait();
+            if wait != 0 {
+                if self.advance(wait, &mut step_ppu) {
+                    return;
                 }
+                continue;
             }
 
             // 2. HALT 中: 16 サイクル刻みのイベント前区間を O(1) 一括ワープ
             if self.cpu.halted {
-                let dist = self
-                    .bus
-                    .ppu
-                    .cycles_to_next_event()
-                    .min(self.bus.timers.cycles_to_next_overflow());
+                let dist = self.cycles_to_next_event();
                 if dist > 16 && self.bus.dma.pending_mask == 0 {
                     // step() の 16 サイクル刻みと同じ余りになるよう 16 の倍数で境界直前までワープ
                     let warp = ((dist - 1) >> 4) << 4;
@@ -151,11 +181,7 @@ impl Gba {
                     self.bus.ppu.advance_no_event(warp);
                 }
                 // 境界を踏む 1 ステップ（16 サイクル）
-                self.bus.apu.step(16);
-                self.bus.step_timers(16);
-                self.bus.dma_service();
-                let ev = step_ppu(&mut self.bus.ppu, 16);
-                if self.apply_ppu_events(ev) {
+                if self.advance(16, &mut step_ppu) {
                     return;
                 }
                 continue;
@@ -165,22 +191,14 @@ impl Gba {
             //    残り、解けるときに CPU がバッチを止めるので、ここで分ける必要はない
             if self.bus.dma.pending_mask != 0 {
                 let cycles = self.cpu.step(&mut self.bus);
-                self.bus.apu.step(cycles);
-                self.bus.step_timers(cycles);
-                self.bus.dma_service();
-                let ev = step_ppu(&mut self.bus.ppu, cycles);
-                if self.apply_ppu_events(ev) {
+                if self.advance(cycles, &mut step_ppu) {
                     return;
                 }
                 continue;
             }
 
             // 4. 通常ホットパス: 次イベント境界まで CPU をタイトに連続実行
-            let budget = self
-                .bus
-                .ppu
-                .cycles_to_next_event()
-                .min(self.bus.timers.cycles_to_next_overflow());
+            let budget = self.cycles_to_next_event();
             self.bus.batch_break = false;
             self.bus.pending_cycles = 0;
 
@@ -365,6 +383,47 @@ mod tests {
         };
         assert_eq!(run(true).len(), 240 * 160);
         assert!(run(true) == run(false));
+    }
+
+    #[test]
+    fn irq_runs_during_long_bios_function_and_dma() {
+        // 1 フレームを超える CpuSet の間も VBlank のハンドラは走り、呼び出し元は終わるまで進まない
+        let count_until_done = |code: &[u32]| {
+            let mut gba = setup(code);
+            let handler = [
+                0xE280_1C02, // add r1, r0, #0x200
+                0xE3A0_2001, // mov r2, #1
+                0xE1C1_20B2, // strh r2, [r1, #2]
+                0xE286_6001, // add r6, #1
+                0xE12F_FF1E, // bx lr
+            ];
+            for (i, op) in handler.into_iter().enumerate() {
+                gba.bus.write32(IWRAM + 0x100 + i as u32 * 4, op);
+            }
+            gba.bus.write32(0x0300_7FFC, IWRAM + 0x100);
+            gba.bus.write16(0x0400_0004, 0x0008);
+            gba.bus.write16(0x0400_0200, 1);
+            gba.bus.write16(0x0400_0208, 1);
+            gba.cpu.regs[0] = 0x0200_0000;
+            gba.cpu.regs[1] = 0x0200_0000;
+            gba.cpu.regs[2] = 0x0400_8000; // 32bit を 0x8000 個
+            gba.cpu.regs[3] = 0x0400_00D4;
+            gba.cpu.regs[4] = 0x8400_8000; // 同じ量の DMA3
+            let mut frames = 0;
+            while gba.cpu.regs[5] == 0 {
+                run_frame(&mut gba);
+                frames += 1;
+                assert!(frames < 10);
+            }
+            (frames, gba.cpu.regs[6])
+        };
+        // 最初の `run_frame` は VBlank までの 160 行 (197,120 サイクル) で終わる。
+        // (7 + 6 + 6) * 0x8000 = 622,592 サイクル = VBlank 2 回の後
+        assert_eq!(count_until_done(&[0xEF0B_0000, 0xE3A0_5001, 0xEAFF_FFFE]), (3, 2));
+        // 6 * 2 * 0x8000 = 393,216 サイクル = VBlank 1 回の後。その間 CPU は止まる
+        let dma = [0xE583_0000, 0xE583_1004, 0xE583_4008, 0xE3A0_5001, 0xEAFF_FFFE];
+        let (frames, _) = count_until_done(&dma);
+        assert_eq!(frames, 2);
     }
 
     fn run_frame(gba: &mut Gba) {
