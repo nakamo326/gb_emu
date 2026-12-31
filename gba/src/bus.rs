@@ -788,17 +788,22 @@ impl Bus {
             {
                 src = src.wrapping_add(bytes as u32);
                 dst = dst.wrapping_add(bytes as u32);
+                ch.latch = if unit == 4 { self.read32(src - 4) } else { self.read16(src - 2) as u32 * 0x1_0001 };
             } else if unit == 4 {
                 for _ in 0..ch.remaining {
-                    let v = self.read32(src);
-                    self.write32(dst, v);
+                    if is_dma_readable(src) {
+                        ch.latch = self.read32(src);
+                    }
+                    self.write32(dst, ch.latch);
                     src = src.wrapping_add_signed(src_step);
                     dst = dst.wrapping_add_signed(dst_step);
                 }
             } else {
                 for _ in 0..ch.remaining {
-                    let v = self.read16(src);
-                    self.write16(dst, v);
+                    if is_dma_readable(src) {
+                        ch.latch = self.read16(src) as u32 * 0x1_0001;
+                    }
+                    self.write16(dst, (ch.latch >> (8 * (dst & 2))) as u16);
                     src = src.wrapping_add_signed(src_step);
                     dst = dst.wrapping_add_signed(dst_step);
                 }
@@ -927,6 +932,11 @@ impl Bus {
         }
         ok
     }
+}
+
+/// DMA は、BIOS と何もつながっていない番地を読めない
+fn is_dma_readable(addr: u32) -> bool {
+    (0x0200_0000..0x1000_0000).contains(&addr)
 }
 
 /// DMA のアドレス増分 (0:inc 1:dec 2:fixed 3:inc-reload)

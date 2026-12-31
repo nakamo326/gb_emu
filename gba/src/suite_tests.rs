@@ -4,6 +4,7 @@
 //! - `arm.gba`: ARM7TDMI ARM 命令全般（条件・分岐・フラグ・シフト・ALU・PSR・乗算・転送・SWP・LDM/STM）
 //! - `thumb.gba`: ARM7TDMI Thumb 命令全般（論理・シフト・算術・分岐・メモリ・LDM/STM）
 //! - `memory.gba`: メモリミラー・VRAM/Palette/OAM バイト書込仕様
+//! - `bios.gba`: 外から BIOS を読んだときの値（起動後・SWI 後・割り込み中・割り込み後）
 //! - `sram.gba`: SRAM 8bit バス（未初期化 0xFF・ミラー・16/32bit 読出複製・回転単一バイト書込）
 //! - `flash64.gba` / `flash128.gba`: Flash セーブ（ID・書き込み・消去・バンク切り替え）
 //! - `ppu_hello.gba`: Mode 4 テキスト描画 ("Hello world!")
@@ -110,6 +111,11 @@ fn jsmolka_thumb() {
 #[test]
 fn jsmolka_memory() {
     assert_jsmolka_pass("memory", include_bytes!("../testdata/jsmolka/memory.gba"), 12);
+}
+
+#[test]
+fn jsmolka_bios() {
+    assert_jsmolka_pass("bios", include_bytes!("../testdata/jsmolka/bios.gba"), 12);
 }
 
 #[test]
