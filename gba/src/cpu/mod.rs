@@ -30,6 +30,15 @@ pub const FLAG_T: u32 = 1 << 5;
 /// マジック値として使い、フェッチされたら復帰処理を行う
 const HLE_IRQ_RETURN: u32 = 0x0000_0138;
 
+/// HLE の IntrWait で待っている状態
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IntrWait {
+    /// 待つ割り込み。ユーザーのハンドラが BIOS フラグに立てる
+    mask: u16,
+    /// 待ち終えたときに進む番地
+    resume: u32,
+}
+
 pub struct Cpu {
     pub regs: [u32; 16],
     pub cpsr: u32,
@@ -40,8 +49,8 @@ pub struct Cpu {
     bank_r13_14: [[u32; 2]; 6],
     spsr: [u32; 6],
     pub halted: bool,
-    /// HLE IntrWait 待機中の割り込みマスク（BIOS フラグ 0x03007FF8 と照合）
-    pub intr_wait_mask: Option<u16>,
+    /// HLE の IntrWait で待っている割り込み
+    pub(crate) intr_wait: Option<IntrWait>,
     /// 実 BIOS 非搭載時に SWI と IRQ ディスパッチを HLE する
     pub hle_bios: bool,
     /// この命令で r15 が書き換えられた（次命令アドレスの自動加算を抑止）
@@ -72,7 +81,7 @@ impl Cpu {
             bank_r13_14: [[0; 2]; 6],
             spsr: [0; 6],
             halted: false,
-            intr_wait_mask: None,
+            intr_wait: None,
             hle_bios: false,
             branched: false,
             extra_cycles: 0,
@@ -154,7 +163,9 @@ impl Cpu {
     }
 
     /// SPSR を CPSR へ復帰する（例外からの復帰）。モードバンクも切り替わる。
-    fn restore_cpsr(&mut self) {
+    /// 割り込みの禁止が解けたかもしれないので、バッチを止めて保留中の割り込みを見させる。
+    fn restore_cpsr(&mut self, bus: &mut Bus) {
+        bus.batch_break = true;
         let spsr = self.spsr();
         self.set_mode(spsr & 0x1F);
         self.cpsr = spsr;
@@ -207,11 +218,17 @@ impl Cpu {
         }
         self.regs[13] = sp;
         self.regs[15] = self.regs[14].wrapping_sub(4);
-        self.restore_cpsr();
-        // IntrWait 待機が未解決のまま戻ってきたら再度 halt する
-        // （待機対象でない割り込みで起こされたケース）
-        if self.intr_wait_mask.is_some() {
-            self.halted = true;
+        self.restore_cpsr(bus);
+        // BIOS の IntrWait は、ハンドラから戻るたびにフラグを見て、待っていた割り込みでなければ
+        // また HALT する。多重割り込みの内側から戻ったときは、まだハンドラの途中なので見ない
+        if let Some(wait) = self.intr_wait.as_ref().filter(|w| w.resume == self.regs[15]) {
+            let flags = bus.read16(swi::BIOS_IRQ_FLAGS);
+            if flags & wait.mask != 0 {
+                bus.write16(swi::BIOS_IRQ_FLAGS, flags & !wait.mask);
+                self.intr_wait = None;
+            } else {
+                self.halted = true;
+            }
         }
     }
 

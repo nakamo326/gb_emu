@@ -11,7 +11,6 @@ use crate::bus::Bus;
 #[cfg(not(feature = "alloc"))]
 pub use crate::bus::GbaMemory;
 use crate::cpu::Cpu;
-use crate::cpu::swi::BIOS_IRQ_FLAGS;
 use crate::ppu::{Ppu, PpuEvents, ScanlineSink};
 
 pub const CYCLES_PER_FRAME: u32 = 280_896;
@@ -76,16 +75,6 @@ impl Gba {
                 self.cpu.irq(&mut self.bus);
             }
         }
-        // HLE IntrWait: ユーザーハンドラが BIOS フラグを立てたら待機解除
-        if let Some(mask) = self.cpu.intr_wait_mask {
-            let flags = self.bus.read16(BIOS_IRQ_FLAGS);
-            if flags & mask != 0 {
-                self.bus.write16(BIOS_IRQ_FLAGS, flags & !mask);
-                self.cpu.intr_wait_mask = None;
-                self.cpu.halted = false;
-            }
-        }
-
         let cycles = if self.cpu.halted {
             16 // halt 中は割り込みチェック粒度だけ時間を進める
         } else {
@@ -133,7 +122,7 @@ impl Gba {
     #[inline(always)]
     fn run_frame_inner<F: FnMut(&mut Ppu, u32) -> PpuEvents>(&mut self, mut step_ppu: F) {
         loop {
-            // 1. HALT 要求・割り込み・IntrWait のチェック
+            // 1. HALT 要求・割り込みのチェック
             // 割り込みがもう来ていれば、HALT はすぐに解ける
             if self.bus.halt_request {
                 self.bus.halt_request = false;
@@ -144,14 +133,6 @@ impl Gba {
                 self.cpu.halted = false;
                 if self.bus.ime {
                     self.cpu.irq(&mut self.bus);
-                }
-            }
-            if let Some(mask) = self.cpu.intr_wait_mask {
-                let flags = self.bus.read16(BIOS_IRQ_FLAGS);
-                if flags & mask != 0 {
-                    self.bus.write16(BIOS_IRQ_FLAGS, flags & !mask);
-                    self.cpu.intr_wait_mask = None;
-                    self.cpu.halted = false;
                 }
             }
 
@@ -180,12 +161,9 @@ impl Gba {
                 continue;
             }
 
-            // 3. 特殊状態（IntrWait ハンドラ実行中 / I フラグでマスク中の保留 IRQ / 保留 DMA）は
-            //    1 命令単位の厳密ステップにフォールバック
-            if self.cpu.intr_wait_mask.is_some()
-                || (pending_irq && self.bus.ime)
-                || self.bus.dma.pending_mask != 0
-            {
+            // 3. 保留中の DMA は 1 命令ごとに調べる。保留中の割り込みは I フラグで禁止されている間だけ
+            //    残り、解けるときに CPU がバッチを止めるので、ここで分ける必要はない
+            if self.bus.dma.pending_mask != 0 {
                 let cycles = self.cpu.step(&mut self.bus);
                 self.bus.apu.step(cycles);
                 self.bus.step_timers(cycles);
@@ -274,6 +252,49 @@ mod tests {
             step_gba(&mut gba);
         }
         assert_eq!(gba.cpu.regs[5], 1);
+    }
+
+    #[test]
+    fn intr_wait_ignores_return_from_nested_irq() {
+        // VBlank を待つ間に来た VCOUNT のハンドラが、多重割り込みを許して中で別の割り込みを受ける。
+        // 内側から戻っても外側のハンドラを最後まで実行し、VBlank まで待ち続ける
+        let mut gba = setup(&[
+            0xEF05_0000, // swi VBlankIntrWait
+            0xE3A0_5001, // mov r5, #1
+            0xEAFF_FFFE,
+        ]);
+        let handler = [
+            0xE59F_1040, // ldr r1, [pc, #0x40] (0x04000200)
+            0xE1D1_20B2, // ldrh r2, [r1, #2]
+            0xE1C1_20B2, // strh r2, [r1, #2] (IF を消す)
+            0xE59F_3038, // ldr r3, [pc, #0x38] (0x03007FF8)
+            0xE1C3_20B0, // strh r2, [r3]
+            0xE312_0004, // tst r2, #4
+            0x012F_FF1E, // bxeq lr
+            0xE14F_0000, // mrs r0, spsr
+            0xE92D_4001, // push {r0, lr}
+            0xE3A0_009F, // mov r0, #0x9F
+            0xE129_F000, // msr cpsr, r0 (SYS、禁止のまま)
+            0xE3A0_001F, // mov r0, #0x1F
+            0xE129_F000, // msr cpsr, r0 (許可)
+            0xE286_6001, // add r6, #1
+            0xE3A0_0092, // mov r0, #0x92
+            0xE129_F000, // msr cpsr, r0 (IRQ に戻る)
+            0xE8BD_4001, // pop {r0, lr}
+            0xE12F_FF1E, // bx lr
+            0x0400_0200,
+            0x0300_7FF8,
+        ];
+        for (i, op) in handler.into_iter().enumerate() {
+            gba.bus.write32(IWRAM + 0x100 + i as u32 * 4, op);
+        }
+        gba.bus.write32(0x0300_7FFC, IWRAM + 0x100);
+        gba.bus.write16(0x0400_0004, 100 << 8 | 0x38); // VCOUNT 100、HBlank、VBlank
+        gba.bus.write16(0x0400_0200, 0x0007);
+        run_frame(&mut gba);
+        assert_eq!((gba.cpu.regs[5], gba.cpu.regs[6]), (0, 1));
+        run_frame(&mut gba);
+        assert_eq!((gba.cpu.regs[5], gba.cpu.regs[6]), (1, 2));
     }
 
     #[test]

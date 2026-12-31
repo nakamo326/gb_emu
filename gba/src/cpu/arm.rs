@@ -184,7 +184,7 @@ impl Cpu {
                 self.regs[rd] = r;
                 if rd == 15 {
                     self.branched = true;
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::SubImm => {
@@ -204,7 +204,7 @@ impl Cpu {
                 self.regs[rd] = r;
                 if rd == 15 {
                     self.branched = true;
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::MovImm => {
@@ -227,7 +227,7 @@ impl Cpu {
                 self.regs[rd] = op2;
                 if rd == 15 {
                     self.branched = true;
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::AndImm => {
@@ -268,7 +268,7 @@ impl Cpu {
                     self.set_nz(r);
                 }
                 if (op >> 12 & 0xF) == 15 {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::CmpImm => {
@@ -276,7 +276,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.sub_flags(self.regs[rn], op2, true);
                 if (op >> 12 & 0xF) == 15 {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::AddReg => {
@@ -296,7 +296,7 @@ impl Cpu {
                 self.regs[rd] = r;
                 if rd == 15 {
                     self.branched = true;
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::SubReg => {
@@ -316,7 +316,7 @@ impl Cpu {
                 self.regs[rd] = r;
                 if rd == 15 {
                     self.branched = true;
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::EorReg => {
@@ -365,7 +365,7 @@ impl Cpu {
                 );
                 self.set_nzc(self.regs[rn] & op2, carry);
                 if (op >> 12 & 0xF) == 15 {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::CmpReg => {
@@ -373,10 +373,10 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.sub_flags(self.regs[rn], op2, true);
                 if (op >> 12 & 0xF) == 15 {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
-            ArmOp::DpGeneric => self.arm_data_processing(op),
+            ArmOp::DpGeneric => self.arm_data_processing(bus, op),
             ArmOp::LdrImm => {
                 let pre = op & (1 << 24) != 0;
                 let up = op & (1 << 23) != 0;
@@ -472,7 +472,7 @@ impl Cpu {
                 if op & 0x0FFF_FFF0 == 0x012F_FF10 {
                     self.arm_bx(op);
                 } else {
-                    self.arm_data_processing(op);
+                    self.arm_data_processing(bus, op);
                 }
             }
             ArmOp::SwapOrHalfword => {
@@ -486,21 +486,21 @@ impl Cpu {
                 if op & 0x0FBF_0FFF == 0x010F_0000 {
                     self.arm_mrs(op);
                 } else {
-                    self.arm_data_processing(op);
+                    self.arm_data_processing(bus, op);
                 }
             }
             ArmOp::MsrRegOrDp => {
                 if op & 0x0FB0_FFF0 == 0x0120_F000 {
-                    self.arm_msr(op, false);
+                    self.arm_msr(bus, op, false);
                 } else {
-                    self.arm_data_processing(op);
+                    self.arm_data_processing(bus, op);
                 }
             }
             ArmOp::MsrImmOrDp => {
                 if op & 0x0FB0_F000 == 0x0320_F000 {
-                    self.arm_msr(op, true);
+                    self.arm_msr(bus, op, true);
                 } else {
-                    self.arm_data_processing(op);
+                    self.arm_data_processing(bus, op);
                 }
             }
             ArmOp::Swi => self.do_swi(bus, op >> 16 & 0xFF),
@@ -537,7 +537,7 @@ impl Cpu {
         }
     }
 
-    fn arm_data_processing(&mut self, op: u32) {
+    fn arm_data_processing(&mut self, bus: &mut Bus, op: u32) {
         let opcode = op >> 21 & 0xF;
         let s = op & 1 << 20 != 0;
         let rn = (op >> 16 & 0xF) as usize;
@@ -582,11 +582,11 @@ impl Cpu {
             if rd == 15 {
                 self.branched = true;
                 if s {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
         } else if rd == 15 && s {
-            self.restore_cpsr();
+            self.restore_cpsr(bus);
         }
     }
 
@@ -652,7 +652,7 @@ impl Cpu {
         self.regs[rd] = if op & 1 << 22 != 0 { self.spsr() } else { self.cpsr };
     }
 
-    fn arm_msr(&mut self, op: u32, imm: bool) {
+    fn arm_msr(&mut self, bus: &mut Bus, op: u32, imm: bool) {
         let val = if imm {
             (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2)
         } else {
@@ -676,6 +676,7 @@ impl Cpu {
             // T ビットは MSR で変更できない
             let mask = mask & !FLAG_T;
             self.cpsr = self.cpsr & !mask | val & mask;
+            bus.batch_break = true;
         }
     }
 
@@ -794,7 +795,7 @@ impl Cpu {
             self.regs[15] = bus.read32(addr);
             self.branched = true;
             if s {
-                self.restore_cpsr();
+                self.restore_cpsr(bus);
             }
             if wb {
                 self.regs[rn] = new_base;
@@ -825,7 +826,7 @@ impl Cpu {
                 self.regs[15] = bus.read32(addr);
                 self.branched = true;
                 if s {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
         } else {
