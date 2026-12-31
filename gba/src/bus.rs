@@ -27,7 +27,6 @@ use crate::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
 #[cfg(all(not(feature = "alloc"), not(feature = "scanline-only")))]
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::ppu::Ppu;
-#[cfg(feature = "alloc")]
 use crate::rtc::Rtc;
 use crate::save::{Backup, SaveBuf, SaveKind};
 use crate::timer::Timers;
@@ -117,8 +116,7 @@ pub struct Bus {
     iwram: RamBuf<IWRAM_SIZE>,
     pub rom: RomBuf,
     pub backup: Backup,
-    /// カートリッジの時計。確保なしの構成では ROM を書き換えられないので、対応しない
-    #[cfg(feature = "alloc")]
+    /// カートリッジの時計
     pub rtc: Option<Rtc>,
 
     pub ppu: Ppu,
@@ -216,7 +214,6 @@ impl Bus {
             }
         }
         Self {
-            #[cfg(feature = "alloc")]
             rtc: Rtc::detect(&rom),
             bios,
             ewram,
@@ -410,6 +407,10 @@ impl Bus {
         match addr >> 24 {
             0x8..=0xD => {
                 let a = addr as usize & 0x1FF_FFFE;
+                // 時計のライブラリは半語で読むので、ほかの幅では判定しない
+                if (0xC4..0xCA).contains(&a) {
+                    return self.read_gpio(a);
+                }
                 if let Some(c) = self.rom.get(a..a + 2) {
                     u16::from_le_bytes([c[0], c[1]])
                 } else {
@@ -425,6 +426,14 @@ impl Bus {
                 u16::from_le_bytes([self.ewram[a], self.ewram[a + 1]])
             }
             _ => self.read16_slow(addr),
+        }
+    }
+
+    #[cold]
+    fn read_gpio(&self, a: usize) -> u16 {
+        match &self.rtc {
+            Some(rtc) if rtc.is_readable() => rtc.read(a),
+            _ => self.rom.get(a..a + 2).map_or(0, |c| u16::from_le_bytes([c[0], c[1]])),
         }
     }
 
@@ -587,12 +596,9 @@ impl Bus {
             0x6 => write_le16(&mut *self.ppu.vram, vram_index(addr), val),
             0x7 => write_le16(&mut *self.ppu.oam, addr as usize & 0x3FE, val),
             0x8..=0xD if self.is_eeprom(addr) => self.backup.eeprom_write(val),
-            // 読み出し側に判定を足すと ROM の読み出しがすべて遅くなるので、ROM の中身を書き換える
-            #[cfg(feature = "alloc")]
             0x8 => {
                 if let Some(rtc) = &mut self.rtc {
                     rtc.write(addr as usize & 0xFF_FFFF, val);
-                    self.rom[0xC4..0xCA].copy_from_slice(&rtc.rom_bytes());
                 }
             }
             // SRAM は 8bit バス: raw_addr の下位 1bit で選択した 1 バイトだけを非アラインアドレスへ書く
