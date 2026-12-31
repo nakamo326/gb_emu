@@ -5,7 +5,7 @@
 //! 最頻出のデータ処理・ロード/ストア・ブロック転送・分岐を特化ディスパッチする。
 
 use super::{
-    Cpu, FLAG_C, FLAG_T, MODE_SVC, MODE_USR, multiply_cycles, shift_by_immediate,
+    BRANCHED, Cpu, FLAG_C, FLAG_T, MODE_SVC, MODE_USR, multiply_cycles, shift_by_immediate,
     shift_by_register,
 };
 use crate::bus::Bus;
@@ -175,7 +175,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn].wrapping_add(op2);
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::AddImmS => {
@@ -185,7 +185,7 @@ impl Cpu {
                 let r = self.add_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                     self.restore_cpsr(bus);
                 }
             }
@@ -195,7 +195,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn].wrapping_sub(op2);
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::SubImmS => {
@@ -205,7 +205,7 @@ impl Cpu {
                 let r = self.sub_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                     self.restore_cpsr(bus);
                 }
             }
@@ -214,7 +214,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::MovImmS => {
@@ -228,7 +228,7 @@ impl Cpu {
                 }
                 self.regs[rd] = op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                     self.restore_cpsr(bus);
                 }
             }
@@ -238,7 +238,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn] & op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::EorImm => {
@@ -247,7 +247,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn] ^ op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::OrrImm => {
@@ -256,7 +256,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn] | op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::TstImm => {
@@ -287,7 +287,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn].wrapping_add(op2);
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::AddRegS => {
@@ -297,7 +297,7 @@ impl Cpu {
                 let r = self.add_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                     self.restore_cpsr(bus);
                 }
             }
@@ -307,7 +307,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn].wrapping_sub(op2);
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::SubRegS => {
@@ -317,7 +317,7 @@ impl Cpu {
                 let r = self.sub_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                     self.restore_cpsr(bus);
                 }
             }
@@ -327,7 +327,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn] ^ op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::AndReg => {
@@ -336,7 +336,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn] & op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::OrrReg => {
@@ -345,7 +345,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn] | op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::MovReg => {
@@ -353,7 +353,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::TstReg => {
@@ -395,7 +395,7 @@ impl Cpu {
                 }
                 self.regs[rd] = v;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
                 self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
             }
@@ -432,7 +432,7 @@ impl Cpu {
                 }
                 self.regs[rd] = v;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
                 self.extra_cycles += bus.timing.data(self.class, Access::Load16, addr);
             }
@@ -459,13 +459,13 @@ impl Cpu {
             ArmOp::B => {
                 let off = ((op as i32) << 8 >> 6) as u32;
                 self.regs[15] = self.regs[15].wrapping_add(off);
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
             }
             ArmOp::Bl => {
                 let off = ((op as i32) << 8 >> 6) as u32;
                 self.regs[14] = self.regs[15].wrapping_sub(4);
                 self.regs[15] = self.regs[15].wrapping_add(off);
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
             }
             ArmOp::Multiply => self.arm_multiply(op),
             ArmOp::MultiplyLong => self.arm_multiply_long(op),
@@ -519,7 +519,7 @@ impl Cpu {
             self.cpsr &= !FLAG_T;
             self.regs[15] = v & !3;
         }
-        self.branched = true;
+        self.extra_cycles |= BRANCHED;
     }
 
     /// オペランド 2 のレジスタシフト形。シフト量レジスタ指定時は r15 が +12 で読める。
@@ -582,7 +582,7 @@ impl Cpu {
         if !(0x8..=0xB).contains(&opcode) {
             self.regs[rd] = result;
             if rd == 15 {
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
                 if s {
                     self.restore_cpsr(bus);
                 }
@@ -681,7 +681,7 @@ impl Cpu {
             // T ビットは MSR で変更できない
             let mask = mask & !FLAG_T;
             self.cpsr = self.cpsr & !mask | val & mask;
-            bus.batch_break = true;
+            bus.batch.stop();
         }
     }
 
@@ -720,7 +720,7 @@ impl Cpu {
             }
             self.regs[rd] = v;
             if rd == 15 {
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
             }
         } else {
             // STRH のみ（SH=2,3 のストアは ARMv4 では未定義）
@@ -764,7 +764,7 @@ impl Cpu {
             }
             self.regs[rd] = v;
             if rd == 15 {
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
             }
         } else {
             // STR r15 は PC+12 を格納する
@@ -805,7 +805,7 @@ impl Cpu {
                 (if pre { low } else { low.wrapping_add(4) }, low)
             };
             self.regs[15] = bus.read32(addr);
-            self.branched = true;
+            self.extra_cycles |= BRANCHED;
             if s {
                 self.restore_cpsr(bus);
             }
@@ -836,7 +836,7 @@ impl Cpu {
             }
             if list & 0x8000 != 0 {
                 self.regs[15] = bus.read32(addr);
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
                 if s {
                     self.restore_cpsr(bus);
                 }

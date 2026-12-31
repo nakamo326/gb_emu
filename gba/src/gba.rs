@@ -7,7 +7,7 @@
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-use crate::bus::Bus;
+use crate::bus::{Batch, Bus};
 #[cfg(not(feature = "alloc"))]
 pub use crate::bus::GbaMemory;
 use crate::cpu::Cpu;
@@ -199,14 +199,14 @@ impl Gba {
 
             // 4. 通常ホットパス: 次イベント境界まで CPU をタイトに連続実行
             let budget = self.cycles_to_next_event();
-            self.bus.batch_break = false;
-            self.bus.pending_cycles = 0;
-
-            let elapsed = self.cpu.run_batch(&mut self.bus, budget);
+            self.bus.batch = Batch::start(budget);
+            self.cpu.run_batch(&mut self.bus, budget);
 
             // バッチ終了後に Timer / DMA / PPU を一括同期
+            let elapsed = self.bus.batch.elapsed();
             self.bus.apu.step(elapsed);
             self.bus.flush_timers();
+            self.bus.batch = Batch::default();
             self.bus.dma_service();
             let ev = step_ppu(&mut self.bus.ppu, elapsed);
             if self.apply_ppu_events(ev) {
