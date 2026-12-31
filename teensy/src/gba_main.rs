@@ -6,9 +6,9 @@
 //! ## メモリ配置 (Teensy 4.1 FlexRAM / OCRAM2 / Flash)
 //! - **ITCM (128 KB)**: `.text`（`gba-core` + HAL/DMA ドライバ）
 //! - **DTCM (384 KB, ゼロウェイト)**:
-//!   `IWRAM` (32 KB) + `VRAM` (96 KB) + `PALETTE` (1 KB) + `OAM` (1 KB) + `LINE_BUF` (960 B) + `Gba` (7 KB) + 音のリングバッファ (4 KB) + スタック (160 KB)
+//!   `IWRAM` (32 KB) + `VRAM` (96 KB) + `PALETTE` (1 KB) + `OAM` (1 KB) + `Gba` (7 KB) + 音のリングバッファ (4 KB) + スタック (160 KB)
 //! - **OCRAM2 (512 KB, `.uninit`)**:
-//!   `EWRAM` (256 KB) + セーブメモリ (128 KB)
+//!   `EWRAM` (256 KB) + セーブメモリ (128 KB) + 画面の送信待ち (75 KB)
 //! - **Flash XIP (7.9 MB)**:
 //!   埋め込み ROM (`include_bytes!`, 最大 ~7 MB; 8〜16 MB 級 ROM は将来の PSRAM + SD ロードで拡張予定)
 #![no_std]
@@ -42,7 +42,7 @@ use gba_core::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
 
 use audio::{GbaResampler, SaiAudio};
 use display::panel::St7789;
-use gba_display::GbaDmaDisplay;
+use gba_display::{GbaDmaDisplay, Sender, SenderCell};
 use input::GpioInput;
 
 // --- USB シリアルログ ---
@@ -62,6 +62,15 @@ fn USB_OTG1() {
 #[bsp::rt::interrupt]
 fn SAI2() {
     audio::on_sai2_interrupt();
+}
+
+type LcdSpi = bsp::hal::lpspi::Lpspi<(), 4>;
+type LcdDc = bsp::hal::gpio::Output<bsp::pins::t41::P9>;
+static LCD: SenderCell<St7789, LcdSpi, LcdDc> = SenderCell::new();
+
+#[bsp::rt::interrupt]
+fn DMA0_DMA16() {
+    gba_display::on_interrupt(&LCD);
 }
 
 // --- GBA 静的メモリ領域 ---
@@ -101,7 +110,7 @@ fn main() -> ! {
     let mut cp = cortex_m::Peripherals::take().unwrap();
 
     // L1 I/D キャッシュ有効化（Flash XIP の ROM フェッチおよび OCRAM2 EWRAM アクセスを高速化）。
-    // DMA ソース (LINE_BUF) は非キャッシュの DTCM にあるためコヒーレンシ問題は起きない。
+    // DMA が読む画面の行は、`gba_display` が書くたびに書き戻す。
     cp.SCB.enable_icache();
     cp.SCB.enable_dcache(&mut cp.CPUID);
     cp.DCB.enable_trace();
@@ -168,7 +177,7 @@ fn main() -> ! {
 
     let dc = gpio2.output(pins.p9);
     let dma_channel = dma[0].take().unwrap();
-    let mut display = GbaDmaDisplay::<St7789, _, _>::new(spi, dc, dma_channel);
+    let mut display = GbaDmaDisplay::start(&LCD, Sender::new(spi, dc, dma_channel));
 
     // SAI2 オーディオ (MAX98357A)
     let mut audio = SaiAudio::new(&mut ccm, sai2, pins.p2, pins.p33, pins.p4, pins.p3);
@@ -237,7 +246,7 @@ fn main() -> ! {
             .wrapping_sub(frame_start)
             .saturating_sub(SaiAudio::take_blocked_us())
             .saturating_sub(display.take_blocked_us());
-        display.finish_frame(work_us, FRAME_US);
+        display.finish_frame(work_us, FRAME_US, false);
 
         let now = gpt1.count();
         if (now.wrapping_sub(next_deadline) as i32) >= 0 {

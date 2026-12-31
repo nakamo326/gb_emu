@@ -14,9 +14,9 @@ class LoadLine(unittest.TestCase):
         return "[INFO gba_teensy]: " + template.format(*values) + "\r\n"
 
     def test_only_overload_is_shown(self):
-        self.assertFalse(serial_log.is_worth_showing(self.line(59, 7, 40, 100, 0)))
-        self.assertTrue(serial_log.is_worth_showing(self.line(59, 7, 40, 101, 0)))
-        self.assertTrue(serial_log.is_worth_showing(self.line(58, 1, 40, 90, 2)))
+        self.assertFalse(serial_log.is_worth_showing(self.line(59, 7, 40, 100, 0, 0)))
+        self.assertTrue(serial_log.is_worth_showing(self.line(59, 7, 40, 101, 0, 0)))
+        self.assertTrue(serial_log.is_worth_showing(self.line(58, 1, 40, 90, 2, 2)))
 
     def test_other_lines_are_shown(self):
         self.assertTrue(serial_log.is_worth_showing("[WARN gb_teensy]: SAI2 stalled: audio pacing disabled\r\n"))
