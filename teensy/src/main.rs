@@ -5,6 +5,8 @@ mod audio;
 #[cfg(feature = "real-cart")]
 mod cartridge;
 mod display;
+#[cfg(not(feature = "real-cart"))]
+mod embedded_rom;
 mod input;
 #[cfg(not(feature = "real-cart"))]
 mod flash_cart;
@@ -74,7 +76,7 @@ use input::GpioInput;
 // デフォルトは roms/game.gb。GB_ROM 環境変数または Makefile の ROM 変数で上書き可能:
 //   make ROM=/path/to/game.gbc build
 #[cfg(not(feature = "real-cart"))]
-static ROM: &[u8] = include_bytes!(env!("GB_ROM_PATH"));
+embedded_rom::embed_rom!("GB_ROM_PATH");
 
 /// ヘッダチェックサム (0x14D) を検証する。実カートでは未挿入・配線不良・タイミング不足の検出に使う。
 fn header_checksum_ok(cart: &impl CartridgeBus) -> bool {
