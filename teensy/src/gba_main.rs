@@ -222,6 +222,10 @@ fn main() -> ! {
     const FRAME_US_CAP: u32 = FRAME_US * 100 / 105;
     let mut next_deadline = gpt1.count().wrapping_add(FRAME_US_CAP);
 
+    // 処理が遅れたら描画だけを省いて追いつく。速さと音を保つため、映像は最悪で 20fps まで落とす
+    const MAX_SKIPS: u32 = 2;
+    let mut skips = 0;
+
     loop {
         let frame_start = gpt1.count();
 
@@ -246,7 +250,10 @@ fn main() -> ! {
             .wrapping_sub(frame_start)
             .saturating_sub(SaiAudio::take_blocked_us())
             .saturating_sub(display.take_blocked_us());
-        display.finish_frame(work_us, FRAME_US, false);
+        display.finish_frame(work_us, FRAME_US);
+
+        skips = if GbaResampler::is_behind() && skips < MAX_SKIPS { skips + 1 } else { 0 };
+        display.set_skip(skips > 0);
 
         let now = gpt1.count();
         if (now.wrapping_sub(next_deadline) as i32) >= 0 {

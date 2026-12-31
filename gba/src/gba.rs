@@ -316,6 +316,36 @@ mod tests {
         assert_eq!(gba.cpu.regs[3], 200);
     }
 
+    #[test]
+    fn skipping_rendering_keeps_affine_lines_in_step() {
+        // 1 フレーム目の描画を省いても、2 フレーム目の行ごとの回転拡縮は同じ位置から始まる
+        struct Sink(bool, Vec<u16>);
+        impl crate::ppu::ScanlineSink for Sink {
+            fn on_scanline(&mut self, _y: usize, line: &[u16; crate::ppu::WIDTH]) {
+                assert!(!self.0);
+                self.1.extend(line);
+            }
+            fn skips_rendering(&self) -> bool {
+                self.0
+            }
+        }
+        let run = |skip| {
+            let mut gba = setup(&[0xEAFF_FFFE]);
+            gba.bus.write16(0x0400_0000, 0x0403); // モード 3、BG2
+            gba.bus.write16(0x0400_0022, 0x0080); // PB: 1 行ごとに右へ 0.5 画素
+            for i in 0..0x9600 {
+                gba.bus.write16(0x0600_0000 + i * 2, (i * 7) as u16);
+            }
+            let mut sink = Sink(skip, vec![]);
+            gba.run_frame_with_sink(&mut sink);
+            sink = Sink(false, vec![]);
+            gba.run_frame_with_sink(&mut sink);
+            sink.1
+        };
+        assert_eq!(run(true).len(), 240 * 160);
+        assert!(run(true) == run(false));
+    }
+
     fn run_frame(gba: &mut Gba) {
         #[cfg(not(feature = "scanline-only"))]
         gba.run_frame();

@@ -266,6 +266,14 @@ impl GbaResampler {
         Self(gba_core::resample::Resampler::new(SAI_RATE))
     }
 
+    /// 溜まっている音が次の 1 フレームの処理に足りないか。
+    /// 余裕は最大でも 1024 サンプル (23ms) で、1 フレームは 738 サンプル。処理が予算を超えると
+    /// 満杯から減るので、続けて超えても途切れないうちに知らせる。
+    pub fn is_behind() -> bool {
+        let queued = RING.head.load(Ordering::Relaxed).wrapping_sub(RING.tail.load(Ordering::Relaxed));
+        (queued as usize) < RING_SIZE * 7 / 8
+    }
+
     /// リングバッファが一杯なら空くまで待つので、エミュレーションの速さは SAI に揃う。
     pub fn push(&mut self, audio: &mut SaiAudio, samples: &[[i16; 2]]) {
         self.0.push(samples, |s| {
