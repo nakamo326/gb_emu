@@ -172,23 +172,16 @@ impl<D: BlockDevice> Card<D> {
         })
     }
 
-    /// ROM を `dst` に読む。長さを返す。`progress` には読んだバイト数を渡す。
-    pub fn load_rom(
-        &self,
-        rom: &RomEntry,
-        dst: &mut [u8],
-        mut progress: impl FnMut(usize),
-    ) -> Result<usize, Error<D::Error>> {
+    /// ROM を `dst` に読む。長さを返す。
+    pub fn load_rom(&self, rom: &RomEntry, dst: &mut [u8]) -> Result<usize, Error<D::Error>> {
         let file = self.volumes.open_file_in_dir(self.root, rom.name, Mode::ReadOnly)?;
         let mut len = 0;
         let result = loop {
-            let end = (len + 0x1_0000).min(dst.len());
-            match self.volumes.read(file, &mut dst[len..end]) {
+            match self.volumes.read(file, &mut dst[len..]) {
                 Ok(0) => break Ok(len),
                 Ok(n) => len += n,
                 Err(e) => break Err(e),
             }
-            progress(len);
         };
         self.volumes.close_file(file)?;
         result

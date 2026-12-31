@@ -4,13 +4,17 @@
 //! 書き込み: `cd teensy && make GBA_ROM=/path/to/game.gba gba-flash`
 //!
 //! ## メモリ配置 (Teensy 4.1 FlexRAM / OCRAM2 / Flash)
-//! - **ITCM (128 KB)**: `.text`（`gba-core` + HAL/DMA ドライバ）
-//! - **DTCM (384 KB, ゼロウェイト)**:
-//!   `IWRAM` (32 KB) + `VRAM` (96 KB) + `PALETTE` (1 KB) + `OAM` (1 KB) + `Gba` (7 KB) + 音のリングバッファ (4 KB) + スタック (160 KB)
+//! - **ITCM (192 KB)**: `.text`（`gba-core` + HAL/DMA ドライバ）
+//! - **DTCM (320 KB, ゼロウェイト)**:
+//!   `IWRAM` (32 KB) + `VRAM` (96 KB) + `PALETTE` (1 KB) + `OAM` (1 KB) + `Gba` (7 KB) + 音のリングバッファ (4 KB) + スタック (96 KB)
 //! - **OCRAM2 (512 KB, `.uninit`)**:
 //!   `EWRAM` (256 KB) + セーブメモリ (128 KB) + 画面の送信待ち (75 KB)
-//! - **Flash XIP (7.9 MB)**:
-//!   埋め込み ROM (`include_bytes!`, 最大 ~7 MB; 8〜16 MB 級 ROM は将来の PSRAM + SD ロードで拡張予定)
+//! - **PSRAM (8〜16 MB, 裏面に増設)**: SD カードから読んだ ROM
+//! - **Flash XIP (7.9 MB)**: 埋め込み ROM (`include_bytes!`, 最大 ~7 MB)
+//!
+//! ## 起動の流れ
+//! microSD カードのルートに `.gba` があり、PSRAM が付いていれば、選んだ ROM を PSRAM に読んで動かす。
+//! そうでなければ埋め込み ROM を動かす。どちらも、セーブは SD カードに書く ([`gba_storage`])。
 #![no_std]
 #![no_main]
 
@@ -19,9 +23,12 @@
 mod audio;
 mod display {
     #[allow(dead_code)]
+    pub mod font;
+    #[allow(dead_code)]
     pub mod panel;
 }
 mod embedded_rom;
+mod gba;
 mod gba_display;
 mod input;
 
@@ -35,15 +42,22 @@ use bsp::board;
 #[allow(unused_imports)]
 use bsp::interrupt;
 
-use gb_core::input::InputSource;
 use gba_core::bus::{EWRAM_SIZE, GbaMemory, IWRAM_SIZE, SAVE_SIZE};
 use gba_core::gba::Gba;
 use gba_core::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
 
 use audio::{GbaResampler, SaiAudio};
 use display::panel::St7789;
+use gba::buttons::GbaButtons;
+use gba::saver::Saver;
+use gba::sd::SdCard;
+use gba::{clock, psram, screen};
 use gba_display::{GbaDmaDisplay, Sender, SenderCell};
+use gba_storage::{Card, RomEntry, RomList};
 use input::GpioInput;
+
+/// 59.7275 Hz = 280,896 / 16,777,216 s
+const FRAME_US: u32 = 16_743;
 
 // --- USB シリアルログ ---
 struct UsbPollerCell(core::cell::UnsafeCell<Option<imxrt_log::Poller>>);
@@ -89,7 +103,9 @@ static mut GBA_SAVE: MaybeUninit<[u8; SAVE_SIZE]> = MaybeUninit::uninit();
 // 埋め込み GBA ROM (Flash XIP, 最大 ~7 MB)
 embedded_rom::embed_rom!("GBA_ROM_PATH");
 
+/// 起動の処理。1 回しか動かないので、狭い ITCM ではなく Flash に置く
 #[bsp::rt::entry]
+#[unsafe(link_section = ".xip.boot")]
 fn main() -> ! {
     let board::Resources {
         usb,
@@ -179,18 +195,32 @@ fn main() -> ! {
     let dma_channel = dma[0].take().unwrap();
     let mut display = GbaDmaDisplay::start(&LCD, Sender::new(spi, dc, dma_channel));
 
-    // SAI2 オーディオ (MAX98357A)
-    let mut audio = SaiAudio::new(&mut ccm, sai2, pins.p2, pins.p33, pins.p4, pins.p3);
-    unsafe {
-        cortex_m::peripheral::NVIC::unmask(bsp::interrupt::SAI2);
-    }
-    let mut resampler = GbaResampler::new();
-
-    // ボタン入力 (既存 2×4 マトリクス: 十字 + A/B/Select/Start。L/R は将来拡張)
-    let mut input = GpioInput::new(
+    let pad = GpioInput::new(
         &mut gpio1, &mut gpio2, &mut gpio3, &mut gpio4, pins.p27, pins.p28, pins.p29, pins.p30,
         pins.p31, pins.p32,
     );
+    let mut buttons = GbaButtons::new(pad, &mut gpio1, pins.p24, pins.p25);
+
+    clock::init();
+    let mut next_poll = gpt1.count();
+    let mut poll_keys = || {
+        while (gpt1.count().wrapping_sub(next_poll) as i32) < 0 {}
+        next_poll = gpt1.count().wrapping_add(FRAME_US);
+        buttons.poll()
+    };
+    let card = SdCard::new()
+        .map_err(gba_storage::Error::DeviceError)
+        .and_then(Card::open)
+        .inspect_err(|e| log::warn!("sd: {:?}", e))
+        .ok();
+    let loaded = card.as_ref().and_then(|card| {
+        // Safety: ここで 1 回だけ呼ぶ
+        load_from_card(card, &mut display, &mut poll_keys, &mut || unsafe { psram::init(&mut cp.SCB) })
+    });
+    let (rom, entry) = match loaded {
+        Some((rom, entry)) => (rom, Some(entry)),
+        None => (ROM, None),
+    };
 
     // OCRAM2 (.uninit) の EWRAM (0 初期化) / セーブメモリ (0xFF 初期化) を起動時に確定させる
     let mem = unsafe {
@@ -210,42 +240,72 @@ fn main() -> ! {
 
     log::info!(
         "gba-teensy: ROM {} bytes, Gba struct {} B",
-        ROM.len(),
+        rom.len(),
         core::mem::size_of::<Gba>()
     );
-    let mut gba = Gba::new_static(ROM, None, mem);
+    let mut gba = Gba::new_static(rom, None, mem);
 
-    // 59.7275 Hz = 280,896 / 16,777,216 s ≈ 16,743 µs/frame
-    const FRAME_US: u32 = 16_743;
+    let saver = card.and_then(|card| {
+        let backup = &mut gba.bus.backup;
+        match card.open_save(entry.as_ref(), rom, backup.data_mut()) {
+            Ok(file) => Some(Saver::new(card, file)),
+            Err(e) => {
+                log::error!("save: open failed: {:?}", e);
+                None
+            }
+        }
+    });
+    if saver.is_none() {
+        screen::message(&mut display, &["CANNOT SAVE TO SD CARD", "PROGRESS WILL BE LOST", "", "PRESS A TO START"]);
+        screen::wait_for_a(&mut poll_keys);
+    }
+
+    // SAI2 オーディオ (MAX98357A)
+    let audio = SaiAudio::new(&mut ccm, sai2, pins.p2, pins.p33, pins.p4, pins.p3);
+    unsafe {
+        cortex_m::peripheral::NVIC::unmask(bsp::interrupt::SAI2);
+    }
+    let resampler = GbaResampler::new();
+
+    run(gba, display, audio, resampler, buttons, saver, gpt1)
+}
+
+/// 遊んでいる間のループ
+#[inline(never)]
+fn run(
+    mut gba: Gba,
+    mut display: GbaDmaDisplay,
+    mut audio: SaiAudio,
+    mut resampler: GbaResampler,
+    mut buttons: GbaButtons,
+    mut saver: Option<Saver>,
+    timer: bsp::hal::gpt::Gpt1,
+) -> ! {
     // 速さは音が決める: `GbaResampler::push` が SAI の消費を待つ。
     // この締切は、音が止まったときに 5% 増しより速く走らないためだけにある (GB 版と同じ)。
     const FRAME_US_CAP: u32 = FRAME_US * 100 / 105;
-    let mut next_deadline = gpt1.count().wrapping_add(FRAME_US_CAP);
+    let mut next_deadline = timer.count().wrapping_add(FRAME_US_CAP);
 
     // 処理が遅れたら描画だけを省いて追いつく。速さと音を保つため、映像は最悪で 20fps まで落とす
     const MAX_SKIPS: u32 = 2;
     let mut skips = 0;
 
     loop {
-        let frame_start = gpt1.count();
+        let frame_start = timer.count();
 
-        // ボタン入力を GBA KEYINPUT ビットマスクへ変換
-        let st = input.poll();
-        let keys = (st.a as u16)
-            | ((st.b as u16) << 1)
-            | ((st.select as u16) << 2)
-            | ((st.start as u16) << 3)
-            | ((st.right as u16) << 4)
-            | ((st.left as u16) << 5)
-            | ((st.up as u16) << 6)
-            | ((st.down as u16) << 7);
-        gba.set_keys(keys);
+        gba.set_keys(buttons.poll());
+        if let Some(rtc) = &mut gba.bus.rtc {
+            rtc.set_clock(clock::now());
+        }
 
         gba.run_frame_with_sink(&mut display);
         resampler.push(&mut audio, gba.bus.apu.samples());
         gba.bus.apu.clear_samples();
+        if let Some(saver) = &mut saver {
+            saver.run(&mut gba.bus.backup);
+        }
 
-        let work_us = gpt1
+        let work_us = timer
             .count()
             .wrapping_sub(frame_start)
             .saturating_sub(SaiAudio::take_blocked_us())
@@ -255,12 +315,53 @@ fn main() -> ! {
         skips = if GbaResampler::is_behind() && skips < MAX_SKIPS { skips + 1 } else { 0 };
         display.set_skip(skips > 0);
 
-        let now = gpt1.count();
+        let now = timer.count();
         if (now.wrapping_sub(next_deadline) as i32) >= 0 {
             next_deadline = now.wrapping_add(FRAME_US_CAP);
         } else {
-            while (gpt1.count().wrapping_sub(next_deadline) as i32) < 0 {}
+            while (timer.count().wrapping_sub(next_deadline) as i32) < 0 {}
             next_deadline = next_deadline.wrapping_add(FRAME_US_CAP);
         }
+    }
+}
+
+/// SD カードの ROM を選ばせて PSRAM に読む。使える ROM がなければ `None` を返し、埋め込み ROM を動かす。
+#[inline(never)]
+#[unsafe(link_section = ".xip.boot")]
+fn load_from_card(
+    card: &Card<SdCard>,
+    display: &mut GbaDmaDisplay,
+    keys: &mut dyn FnMut() -> u16,
+    init_psram: &mut dyn FnMut() -> Option<&'static mut [u8]>,
+) -> Option<(&'static [u8], RomEntry)> {
+    let mut roms = RomList::new();
+    if let Err(e) = card.list_roms(&mut roms) {
+        log::error!("sd: cannot list ROMs: {:?}", e);
+    }
+    let first = *roms.get(0)?;
+    let Some(psram) = init_psram() else {
+        screen::message(display, &["PSRAM NOT FOUND", "CANNOT LOAD ROM FROM SD CARD", "", "PRESS A FOR BUILT-IN ROM"]);
+        screen::wait_for_a(keys);
+        return None;
+    };
+    let mut entry = if roms.len() == 1 { first } else { screen::choose_rom(display, &roms, keys) };
+    loop {
+        let result = if entry.size as usize > psram.len() {
+            Err("ROM IS LARGER THAN PSRAM")
+        } else {
+            screen::message(display, &["LOADING", entry.label()]);
+            card.load_rom(&entry, psram).map_err(|e| {
+                log::error!("sd: cannot load ROM: {:?}", e);
+                "SD CARD READ ERROR"
+            })
+        };
+        match result {
+            Ok(len) => return Some((&psram[..len], entry)),
+            Err(reason) => {
+                screen::message(display, &[reason, entry.label(), "", "PRESS A"]);
+                screen::wait_for_a(keys);
+            }
+        }
+        entry = screen::choose_rom(display, &roms, keys);
     }
 }

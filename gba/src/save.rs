@@ -116,6 +116,12 @@ impl Backup {
         &self.data[..self.len()]
     }
 
+    /// ホストがセーブファイルを直接読み込むための [`data`](Self::data)
+    pub fn data_mut(&mut self) -> &mut [u8] {
+        let len = self.data().len();
+        &mut self.data[..len]
+    }
+
     /// セーブファイルの中身を戻す。長い分は捨てる
     pub fn load(&mut self, save: &[u8]) {
         let n = save.len().min(self.len());

@@ -56,6 +56,8 @@ gba-hex: gba-build
 	LD_LIBRARY_PATH="$(RUSTC_SYSROOT)/lib" $(OBJCOPY) -O ihex $(GBA_ELF) $(GBA_HEX)
 	@echo "Generated: $(GBA_HEX)"
 
+# カートリッジの時計の初期値にする、現地時間の 1970-01-01 からの秒数
+gba-flash: export GBA_LOCAL_TIME = $(shell python3 -c 'import calendar, time; print(calendar.timegm(time.localtime()))')
 gba-flash: gba-hex
 	@if echo "$(TEENSY_CLI)" | grep -qi '\.exe$$'; then \
 		HEX_ARG="$$(wslpath -w '$(GBA_HEX)')"; \

@@ -22,6 +22,7 @@ cd teensy
 make ROM=/path/to/game.gb flash       # ROM を埋め込む。省略時は roms/game.gb
 make FEATURES=real-cart flash         # 実カートリッジから読む
 make GBA_ROM=/path/to/game.gba gba-flash
+make gba-flash                        # GBA の ROM を SD カードから読む場合
 ```
 
 `Teensy Loader` の待ち受けになったら、本体のボタンを押す。
@@ -34,6 +35,21 @@ make log                              # USB シリアルの異常だけを表示
 ```
 
 動いたら[実機で確かめる項目](hardware_verification.md)を見る。
+
+## GBA の ROM とセーブを SD カードに置く
+
+Teensy 4.1 の microSD スロットに、FAT32 か FAT16 のカードを入れる。64GB 以上のカードは出荷時に exFAT なので、FAT32 でフォーマットし直す（パーティション表は MBR）。
+
+**ROM**: `.gba` ファイルをルートに置く。ROM を読み込む PSRAM が Teensy の裏面に要る（8MB のチップを 1 枚か 2 枚。8MB で 8MB まで、16MB で 16MB までの ROM が動く。32MB の ROM は動かない）。
+1 つなら起動時にすぐ読み込み、複数あれば十字キーと A で選ぶ。PSRAM がなければ、書き込んだファームウェアに埋め込んだ ROM（最大約 7MB）を動かす。
+
+**セーブ**: ゲームがセーブすると、1 秒ほど後にカードへ書く。セーブした直後に電源を切らない。
+
+- ROM と同じ名前の `.sav` があれば、それを読み書きする（`game.gba` なら `game.sav`。mGBA などのセーブをそのまま使える）。
+- なければ `1A2B3C4D.SAV` のように、ROM の CRC32 を名前にしたファイルを作る。
+- カードがないときは、起動時に警告を出す。
+
+**時計**: 時計を使うゲームには Teensy の時計を渡す。`make gba-flash` をしたときの時刻に合い、VBAT ピンに 3V の電池をつなげば電源を切っても進む。
 
 ## 映らないとき
 

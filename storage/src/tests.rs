@@ -135,9 +135,8 @@ fn loads_whole_rom() {
     let card = Card::open(disk(&[(b"OTHER   BIN", "", pattern(700, 9)), (b"GAME    GBA", "", data.clone())])).unwrap();
     let list = roms(&card);
     let mut buf = vec![0; 300_000];
-    let mut last = 0;
-    let len = card.load_rom(list.get(0).unwrap(), &mut buf, |n| last = n).unwrap();
-    assert_eq!((len, last), (data.len(), data.len()));
+    let len = card.load_rom(list.get(0).unwrap(), &mut buf).unwrap();
+    assert_eq!(len, data.len());
     assert!(buf[..len] == data);
 }
 

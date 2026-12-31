@@ -20,11 +20,12 @@ bench = false
 # ROM を Flash 埋め込みではなく GPIO バス経由で実カートリッジから読む。
 real-cart = []
 # GBA ランナーバイナリ (`gba-teensy`) 向け。gba-core をゼロ alloc / RGB565 / スキャンライン直出力でリンクする。
-gba = ["dep:gba-core"]
+gba = ["dep:gba-core", "dep:gba-storage"]
 
 [dependencies]
 gb-core         = { path = "../core", features = ["rgb565-output"] }
 gba-core        = { path = "../gba", default-features = false, features = ["rgb565-output", "scanline-only"], optional = true }
+gba-storage     = { path = "../storage", optional = true }
 cortex-m        = { version = "0.7", features = ["critical-section-single-core"] }
 # rt フィーチャで imxrt-rt ベースのランタイム (FCB/IVT/FlexRAM 設定/リンカ生成) を利用
 teensy4-bsp     = { version = "0.5", features = ["rt"] }

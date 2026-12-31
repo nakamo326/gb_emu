@@ -13,7 +13,7 @@ with no FPGA, and drives an SPI LCD and I2S audio. The repository also contains 
 | Teensy 4.1 with the ROM embedded in flash | DMG and CGB games were confirmed running on real hardware in July 2026; the core has changed since. Saves are lost and the MBC3 clock restarts at power-off |
 | Teensy 4.1 reading a physical cartridge | Implemented. The current version has **not been fully verified on real hardware**; see the [open checks](docs/hardware_verification.md) (Japanese) |
 | Handheld PCB and shell (`pcb/`, `shell/`) | Designed. The pre-order checklist is not finished |
-| GBA core (`gba/`) | **Experimental**. Graphics, sound, all save types, and the cartridge clock; no link cable. Instructions and DMA take simplified, fixed times |
+| GBA core (`gba/`) | **Experimental**. Graphics, sound, all save types, and the cartridge clock; no link cable. The Teensy 4.1 build loads ROMs and keeps saves on a microSD card, but that has **not been verified on real hardware** |
 
 ## Accuracy
 
@@ -65,6 +65,7 @@ an emulated Cortex-M7. It needs `qemu-system-arm`, `python3`, and `curl`.
 |---|---|
 | `core/` | GB / GBC core |
 | `gba/` | GBA core |
+| `storage/` | GBA ROMs and saves on a FAT-formatted SD card, used by the Teensy build |
 | `teensy/` | Firmware |
 | `host/` | Command-line tools for investigation |
 | `tools/` | Checks and benchmarks |
