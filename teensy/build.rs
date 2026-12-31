@@ -76,7 +76,7 @@ fn build_runtime() {
         .vectors(Memory::Dtcm)
         .text(Memory::Itcm)
         // 命令表などの定数は毎命令読むので、待ちがなく、ROM や EWRAM と D-cache を奪い合わない DTCM に置く。
-        // 数 MB ある埋め込み ROM だけは `rom_data!` で `.xip` に置き、Flash から直接読む。
+        // 数 MB ある埋め込み ROM だけは `embed_rom!` で `.xip` に置き、Flash から直接読む。
         .rodata(Memory::Dtcm)
         .data(Memory::Dtcm)
         .bss(Memory::Dtcm)

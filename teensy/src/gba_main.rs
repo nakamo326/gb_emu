@@ -235,7 +235,8 @@ fn main() -> ! {
         let work_us = gpt1
             .count()
             .wrapping_sub(frame_start)
-            .saturating_sub(SaiAudio::take_blocked_us());
+            .saturating_sub(SaiAudio::take_blocked_us())
+            .saturating_sub(display.take_blocked_us());
         display.finish_frame(work_us, FRAME_US);
 
         let now = gpt1.count();

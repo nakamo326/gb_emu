@@ -43,6 +43,8 @@ pub struct GbaDmaDisplay<P, SPI, DC> {
     work_sum: u64,
     work_samples: u32,
     drop_count: u32,
+    /// 前の転送を待ったサイクル数。エミュレーションの負荷ではないので、負荷から除く
+    blocked: u32,
     _panel: PhantomData<P>,
 }
 
@@ -66,6 +68,7 @@ where
             work_sum: 0,
             work_samples: 0,
             drop_count: 0,
+            blocked: 0,
             _panel: PhantomData,
         };
         d.channel.reset();
@@ -153,7 +156,9 @@ where
         if !self.in_flight {
             return;
         }
+        let start = DWT::cycle_count();
         while !self.channel.is_complete() {}
+        self.blocked = self.blocked.wrapping_add(DWT::cycle_count().wrapping_sub(start));
         self.channel.clear_complete();
         self.channel.disable();
         self.finalize_continuous_transfer();
@@ -196,6 +201,11 @@ where
                 core::ptr::write_volatile(der, core::ptr::read_volatile(der) & !1);
             }
         }
+    }
+
+    /// 前回の呼び出しから転送待ちに使った µs を返し、0 に戻す
+    pub fn take_blocked_us(&mut self) -> u32 {
+        core::mem::take(&mut self.blocked) / (bsp::board::ARM_FREQUENCY / 1_000_000)
     }
 
     /// 1 フレーム分の完了待ちと統計更新（1 秒ごとに USB シリアルへ FPS/負荷を出力）。
