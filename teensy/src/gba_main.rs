@@ -21,6 +21,7 @@ mod display {
     #[allow(dead_code)]
     pub mod panel;
 }
+mod embedded_rom;
 mod gba_display;
 mod input;
 
@@ -77,7 +78,7 @@ static mut GBA_EWRAM: MaybeUninit<[u8; EWRAM_SIZE]> = MaybeUninit::uninit();
 static mut GBA_SAVE: MaybeUninit<[u8; SAVE_SIZE]> = MaybeUninit::uninit();
 
 // 埋め込み GBA ROM (Flash XIP, 最大 ~7 MB)
-static ROM: &[u8] = include_bytes!(env!("GBA_ROM_PATH"));
+embedded_rom::embed_rom!("GBA_ROM_PATH");
 
 #[bsp::rt::entry]
 fn main() -> ! {

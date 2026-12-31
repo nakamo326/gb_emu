@@ -62,11 +62,11 @@ fn build_runtime() {
         // bg_pixel_buffer はスキャンライン化により 23KB → 160B へ削減済み) したため、
         // ITCM を 128KB、DTCM を 384KB に配分している。
         // CART_RAM (32KB) は OCRAM (.uninit セクション) に移動済みのため DTCM には不要。
-        // DTCM 使用量 (real-cart): スタック 160KB + FB/BSS ~102KB + .rodata ~12KB + .data ~4KB ≈ 278KB < 384KB
+        // DTCM 使用量の目安: GB 版 284KB、GBA 版 330KB (スタック 160KB を含む)
         .flexram_banks(FlexRamBanks {
             ocram: 0,
             itcm: 4,  // 128 KB: コード(.text)
-            dtcm: 12, // 384 KB: ベクタ・スタック・静的変数・フレームバッファ・(real-cart 時) LUT(.rodata)
+            dtcm: 12, // 384 KB: ベクタ・スタック・静的変数・フレームバッファ・LUT(.rodata)
         })
         .stack(Memory::Dtcm)
         // GameBoy::init_in_place により初期化時の 97KB 一時コピーを排除済み。
@@ -75,14 +75,9 @@ fn build_runtime() {
         .stack_size_env_override("TEENSY4_STACK_SIZE")
         .vectors(Memory::Dtcm)
         .text(Memory::Itcm)
-        // ROM 埋め込みビルドでは .rodata に数 MB の ROM が入るため Flash (XIP) に置く。
-        // real-cart では ROM を埋め込まず .rodata は約 12KB の定数・LUT (G1/G2_LUT, EXPAND_2BPP,
-        // DECODE_TABLE 等) のみなので、0 ウェイト・D-cache 非消費の DTCM へ配置する。
-        .rodata(if std::env::var_os("CARGO_FEATURE_REAL_CART").is_some() {
-            Memory::Dtcm
-        } else {
-            Memory::Flash
-        })
+        // 命令表などの定数は毎命令読むので、待ちがなく、ROM や EWRAM と D-cache を奪い合わない DTCM に置く。
+        // 数 MB ある埋め込み ROM だけは `rom_data!` で `.xip` に置き、Flash から直接読む。
+        .rodata(Memory::Dtcm)
         .data(Memory::Dtcm)
         .bss(Memory::Dtcm)
         .uninit(Memory::Ocram)
