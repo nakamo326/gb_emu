@@ -372,7 +372,7 @@ impl Cpu {
             ThumbOp::LdrPc => {
                 let rd = (op >> 8 & 7) as usize;
                 let addr = (self.regs[15] & !2).wrapping_add((op & 0xFF) * 4);
-                self.regs[rd] = bus.read32(addr);
+                self.regs[rd] = self.load32(bus, addr);
                 self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
             }
             ThumbOp::StrReg => {
@@ -396,35 +396,35 @@ impl Cpu {
             ThumbOp::LdsbReg => {
                 let addr = self.regs[(op >> 3 & 7) as usize]
                     .wrapping_add(self.regs[(op >> 6 & 7) as usize]);
-                self.regs[(op & 7) as usize] = bus.read8(addr) as i8 as u32;
+                self.regs[(op & 7) as usize] = self.load8(bus, addr) as i8 as u32;
                 self.extra_cycles += bus.timing.data(self.class, Access::Load16, addr);
             }
             ThumbOp::LdrReg => {
                 let addr = self.regs[(op >> 3 & 7) as usize]
                     .wrapping_add(self.regs[(op >> 6 & 7) as usize]);
-                self.regs[(op & 7) as usize] = bus.read32(addr).rotate_right(8 * (addr & 3));
+                self.regs[(op & 7) as usize] = self.load32(bus, addr).rotate_right(8 * (addr & 3));
                 self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
             }
             ThumbOp::LdrhReg => {
                 let addr = self.regs[(op >> 3 & 7) as usize]
                     .wrapping_add(self.regs[(op >> 6 & 7) as usize]);
                 self.regs[(op & 7) as usize] =
-                    (bus.read16(addr) as u32).rotate_right(8 * (addr & 1));
+                    (self.load16(bus, addr) as u32).rotate_right(8 * (addr & 1));
                 self.extra_cycles += bus.timing.data(self.class, Access::Load16, addr);
             }
             ThumbOp::LdrbReg => {
                 let addr = self.regs[(op >> 3 & 7) as usize]
                     .wrapping_add(self.regs[(op >> 6 & 7) as usize]);
-                self.regs[(op & 7) as usize] = bus.read8(addr) as u32;
+                self.regs[(op & 7) as usize] = self.load8(bus, addr) as u32;
                 self.extra_cycles += bus.timing.data(self.class, Access::Load16, addr);
             }
             ThumbOp::LdshReg => {
                 let addr = self.regs[(op >> 3 & 7) as usize]
                     .wrapping_add(self.regs[(op >> 6 & 7) as usize]);
                 self.regs[(op & 7) as usize] = if addr & 1 != 0 {
-                    bus.read8(addr) as i8 as u32
+                    self.load8(bus, addr) as i8 as u32
                 } else {
-                    bus.read16(addr) as i16 as u32
+                    self.load16(bus, addr) as i16 as u32
                 };
                 self.extra_cycles += bus.timing.data(self.class, Access::Load16, addr);
             }
@@ -435,7 +435,7 @@ impl Cpu {
             }
             ThumbOp::LdrImm => {
                 let addr = self.regs[(op >> 3 & 7) as usize].wrapping_add((op >> 6 & 0x1F) * 4);
-                self.regs[(op & 7) as usize] = bus.read32(addr).rotate_right(8 * (addr & 3));
+                self.regs[(op & 7) as usize] = self.load32(bus, addr).rotate_right(8 * (addr & 3));
                 self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
             }
             ThumbOp::StrbImm => {
@@ -445,7 +445,7 @@ impl Cpu {
             }
             ThumbOp::LdrbImm => {
                 let addr = self.regs[(op >> 3 & 7) as usize].wrapping_add(op >> 6 & 0x1F);
-                self.regs[(op & 7) as usize] = bus.read8(addr) as u32;
+                self.regs[(op & 7) as usize] = self.load8(bus, addr) as u32;
                 self.extra_cycles += bus.timing.data(self.class, Access::Load16, addr);
             }
             ThumbOp::StrhImm => {
@@ -456,7 +456,7 @@ impl Cpu {
             ThumbOp::LdrhImm => {
                 let addr = self.regs[(op >> 3 & 7) as usize].wrapping_add((op >> 6 & 0x1F) * 2);
                 self.regs[(op & 7) as usize] =
-                    (bus.read16(addr) as u32).rotate_right(8 * (addr & 1));
+                    (self.load16(bus, addr) as u32).rotate_right(8 * (addr & 1));
                 self.extra_cycles += bus.timing.data(self.class, Access::Load16, addr);
             }
             ThumbOp::StrSp => {
@@ -466,7 +466,7 @@ impl Cpu {
             }
             ThumbOp::LdrSp => {
                 let addr = self.regs[13].wrapping_add((op & 0xFF) * 4);
-                self.regs[(op >> 8 & 7) as usize] = bus.read32(addr).rotate_right(8 * (addr & 3));
+                self.regs[(op >> 8 & 7) as usize] = self.load32(bus, addr).rotate_right(8 * (addr & 3));
                 self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
             }
             ThumbOp::AddPc => {
@@ -565,11 +565,11 @@ impl Cpu {
         while m != 0 {
             let r = m.trailing_zeros() as usize;
             m &= m - 1;
-            self.regs[r] = bus.read32(addr);
+            self.regs[r] = self.load32(bus, addr);
             addr = addr.wrapping_add(4);
         }
         if extra {
-            self.regs[15] = bus.read32(addr) & !1;
+            self.regs[15] = self.load32(bus, addr) & !1;
             addr = addr.wrapping_add(4);
             self.extra_cycles |= BRANCHED;
         }
@@ -582,7 +582,7 @@ impl Cpu {
         let mut addr = self.regs[rb];
         if list == 0 {
             // ARM7TDMI 仕様: 空リストの LDMIA は PC をロードし、rb += 0x40
-            self.regs[15] = bus.read32(addr) & !1;
+            self.regs[15] = self.load32(bus, addr) & !1;
             self.extra_cycles |= BRANCHED;
             self.regs[rb] = addr.wrapping_add(0x40);
             self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
@@ -596,7 +596,7 @@ impl Cpu {
         while m != 0 {
             let r = m.trailing_zeros() as usize;
             m &= m - 1;
-            self.regs[r] = bus.read32(addr);
+            self.regs[r] = self.load32(bus, addr);
             addr = addr.wrapping_add(4);
         }
     }

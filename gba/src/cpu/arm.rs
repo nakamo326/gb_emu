@@ -389,7 +389,7 @@ impl Cpu {
                 let base = self.regs[rn];
                 let target = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
                 let addr = if pre { target } else { base };
-                let v = bus.read32(addr).rotate_right(8 * (addr & 3));
+                let v = self.load32(bus, addr).rotate_right(8 * (addr & 3));
                 if (!pre || wb) && rn != rd {
                     self.regs[rn] = target;
                 }
@@ -426,7 +426,7 @@ impl Cpu {
                 let base = self.regs[rn];
                 let target = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
                 let addr = if pre { target } else { base };
-                let v = bus.read8(addr) as u32;
+                let v = self.load8(bus, addr) as u32;
                 if (!pre || wb) && rn != rd {
                     self.regs[rn] = target;
                 }
@@ -640,11 +640,11 @@ impl Cpu {
         let rm = (op & 0xF) as usize;
         let addr = self.regs[rn];
         if op & 1 << 22 != 0 {
-            let v = bus.read8(addr);
+            let v = self.load8(bus, addr);
             bus.write8(addr, self.regs[rm] as u8);
             self.regs[rd] = v as u32;
         } else {
-            let v = bus.read32(addr).rotate_right(8 * (addr & 3));
+            let v = self.load32(bus, addr).rotate_right(8 * (addr & 3));
             bus.write32(addr, self.regs[rm]);
             self.regs[rd] = v;
         }
@@ -704,14 +704,14 @@ impl Cpu {
         if load {
             let v = match op >> 5 & 3 {
                 // LDRH: 奇数アドレスはローテートして読める (ARM7 の挙動)
-                1 => (bus.read16(addr) as u32).rotate_right(8 * (addr & 1)),
-                2 => bus.read8(addr) as i8 as u32,
+                1 => (self.load16(bus, addr) as u32).rotate_right(8 * (addr & 1)),
+                2 => self.load8(bus, addr) as i8 as u32,
                 // LDRSH: 奇数アドレスは LDRSB 相当
                 _ => {
                     if addr & 1 != 0 {
-                        bus.read8(addr) as i8 as u32
+                        self.load8(bus, addr) as i8 as u32
                     } else {
-                        bus.read16(addr) as i16 as u32
+                        self.load16(bus, addr) as i16 as u32
                     }
                 }
             };
@@ -754,10 +754,10 @@ impl Cpu {
 
         if load {
             let v = if byte {
-                bus.read8(addr) as u32
+                self.load8(bus, addr) as u32
             } else {
                 // 非アラインロードはローテートして読める
-                bus.read32(addr).rotate_right(8 * (addr & 3))
+                self.load32(bus, addr).rotate_right(8 * (addr & 3))
             };
             if (!pre || wb) && rn != rd {
                 self.regs[rn] = target;
@@ -804,7 +804,7 @@ impl Cpu {
                 let low = base.wrapping_sub(0x40);
                 (if pre { low } else { low.wrapping_add(4) }, low)
             };
-            self.regs[15] = bus.read32(addr);
+            self.regs[15] = self.load32(bus, addr);
             self.extra_cycles |= BRANCHED;
             if s {
                 self.restore_cpsr(bus);
@@ -831,11 +831,11 @@ impl Cpu {
             while m != 0 {
                 let r = m.trailing_zeros() as usize;
                 m &= m - 1;
-                self.regs[r] = bus.read32(addr);
+                self.regs[r] = self.load32(bus, addr);
                 addr = addr.wrapping_add(4);
             }
             if list & 0x8000 != 0 {
-                self.regs[15] = bus.read32(addr);
+                self.regs[15] = self.load32(bus, addr);
                 self.extra_cycles |= BRANCHED;
                 if s {
                     self.restore_cpsr(bus);
@@ -846,7 +846,7 @@ impl Cpu {
             while m != 0 {
                 let r = m.trailing_zeros() as usize;
                 m &= m - 1;
-                let v = bus.read32(addr);
+                let v = self.load32(bus, addr);
                 addr = addr.wrapping_add(4);
                 self.set_user_reg(r, v);
             }

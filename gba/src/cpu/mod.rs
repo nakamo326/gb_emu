@@ -284,6 +284,23 @@ impl Cpu {
         }
     }
 
+    // ---- ロード命令の読み出し ----
+
+    #[inline(always)]
+    fn load8(&self, bus: &mut Bus, addr: u32) -> u8 {
+        bus.read8_or(addr, Bus::read8_slow)
+    }
+
+    #[inline(always)]
+    fn load16(&self, bus: &mut Bus, addr: u32) -> u16 {
+        bus.read16_or(addr, Bus::read16_slow)
+    }
+
+    #[inline(always)]
+    fn load32(&self, bus: &mut Bus, addr: u32) -> u32 {
+        bus.read32_or(addr, Bus::read32_slow)
+    }
+
     /// 1 命令実行し、消費サイクル（概算）を返す。
     pub fn step(&mut self, bus: &mut Bus) -> u32 {
         if self.hle_bios && self.regs[15] == HLE_IRQ_RETURN {

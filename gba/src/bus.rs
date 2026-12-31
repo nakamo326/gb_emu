@@ -352,6 +352,12 @@ impl Bus {
 
     #[inline]
     pub fn read8(&mut self, addr: u32) -> u8 {
+        self.read8_or(addr, Self::read8_slow)
+    }
+
+    /// RAM と ROM のほかは `slow` で読む
+    #[inline(always)]
+    pub(crate) fn read8_or(&mut self, addr: u32, slow: impl FnOnce(&mut Self, u32) -> u8) -> u8 {
         match addr >> 24 {
             0x8..=0xD => {
                 let a = addr as usize & 0x1FF_FFFF;
@@ -363,7 +369,7 @@ impl Bus {
             }
             0x3 => self.iwram[addr as usize & (IWRAM_SIZE - 1)],
             0x2 => self.ewram[addr as usize & (EWRAM_SIZE - 1)],
-            _ => self.read8_slow(addr),
+            _ => slow(self, addr),
         }
     }
 
@@ -381,7 +387,7 @@ impl Bus {
     }
 
     #[cold]
-    fn read8_slow(&mut self, addr: u32) -> u8 {
+    pub(crate) fn read8_slow(&mut self, addr: u32) -> u8 {
         match addr >> 24 {
             0x0 => {
                 let a = addr as usize;
@@ -404,6 +410,12 @@ impl Bus {
 
     #[inline]
     pub fn read16(&mut self, addr: u32) -> u16 {
+        self.read16_or(addr, Self::read16_slow)
+    }
+
+    /// RAM と ROM のほかは `slow` で読む
+    #[inline(always)]
+    pub(crate) fn read16_or(&mut self, addr: u32, slow: impl FnOnce(&mut Self, u32) -> u16) -> u16 {
         match addr >> 24 {
             0x8..=0xD => {
                 let a = addr as usize & 0x1FF_FFFE;
@@ -425,7 +437,7 @@ impl Bus {
                 let a = addr as usize & (EWRAM_SIZE - 2);
                 u16::from_le_bytes([self.ewram[a], self.ewram[a + 1]])
             }
-            _ => self.read16_slow(addr),
+            _ => slow(self, addr),
         }
     }
 
@@ -447,7 +459,7 @@ impl Bus {
     }
 
     #[cold]
-    fn read16_slow(&mut self, raw_addr: u32) -> u16 {
+    pub(crate) fn read16_slow(&mut self, raw_addr: u32) -> u16 {
         let addr = raw_addr & !1;
         match raw_addr >> 24 {
             0x0 => {
@@ -473,6 +485,12 @@ impl Bus {
 
     #[inline]
     pub fn read32(&mut self, addr: u32) -> u32 {
+        self.read32_or(addr, Self::read32_slow)
+    }
+
+    /// RAM と ROM のほかは `slow` で読む
+    #[inline(always)]
+    pub(crate) fn read32_or(&mut self, addr: u32, slow: impl FnOnce(&mut Self, u32) -> u32) -> u32 {
         match addr >> 24 {
             0x8..=0xD => {
                 let a = addr as usize & 0x1FF_FFFC;
@@ -500,7 +518,7 @@ impl Bus {
                     self.ewram[a + 3],
                 ])
             }
-            _ => self.read32_slow(addr),
+            _ => slow(self, addr),
         }
     }
 
@@ -510,7 +528,7 @@ impl Bus {
     }
 
     #[cold]
-    fn read32_slow(&mut self, raw_addr: u32) -> u32 {
+    pub(crate) fn read32_slow(&mut self, raw_addr: u32) -> u32 {
         let addr = raw_addr & !3;
         match raw_addr >> 24 {
             0x0 => {
