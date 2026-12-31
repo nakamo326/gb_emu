@@ -742,6 +742,73 @@ mod tests {
     }
 
     #[test]
+    fn arc_tangents() {
+        // ArcTan: 1.14 固定小数点の傾き。ArcTan2 は (x, y) から 0-0xFFFF の一周
+        for (tan, want) in [(0, 0), (0x4000, 0x2000), (-0x4000i32 as u32, 0xE000)] {
+            let mut gba = setup(&[0xEF09_0000]);
+            gba.cpu.regs[0] = tan;
+            step(&mut gba, 1);
+            assert_eq!(gba.cpu.regs[0], want);
+        }
+        for (x, y, want) in [(1, 0, 0), (1, 1, 0x2000), (0, 1, 0x4000), (-1, 0, 0x8000), (0, -1, 0xC000)] {
+            let mut gba = setup(&[0xEF0A_0000]);
+            gba.cpu.regs[0] = x as u32;
+            gba.cpu.regs[1] = y as u32;
+            step(&mut gba, 1);
+            assert_eq!(gba.cpu.regs[0], want, "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn cpu_fast_set_rounds_up_to_eight_words() {
+        let data: Vec<u8> = (1..=64).collect();
+        let mut gba = swi(0x0C, &data, EWRAM, 9);
+        assert_eq!(read(&mut gba, EWRAM, 64), data);
+        assert_eq!(gba.bus.read32(EWRAM + 64), 0xEEEE_EEEE);
+    }
+
+    #[test]
+    fn affine_sets() {
+        // 等倍、中心 (120, 80) に模様の (10, 20) を置く。角度は 0 と 90 度
+        for (angle, matrix, origin) in [
+            (0, [0x100, 0, 0, 0x100], [10 - 120, 20 - 80]),
+            (0x4000, [0, -0x100, 0x100, 0], [10 + 80, 20 - 120]),
+        ] {
+            let mut data = Vec::new();
+            data.extend((10i32 << 8).to_le_bytes());
+            data.extend((20i32 << 8).to_le_bytes());
+            for v in [120, 80, 0x100, 0x100, angle] {
+                data.extend((v as u16).to_le_bytes());
+            }
+            let mut gba = swi(0x0E, &data, EWRAM, 1);
+            assert_eq!([0, 2, 4, 6].map(|i| gba.bus.read16(EWRAM + i) as i16), matrix);
+            assert_eq!([8, 12].map(|i| gba.bus.read32(EWRAM + i) as i32), origin.map(|v: i32| v << 8));
+        }
+        // OAM に直接書くときは 8 バイトおき
+        let mut gba = setup(&[0xEF0F_0000]);
+        for (i, v) in [0x200, 0x80, 0x4000, 0].into_iter().enumerate() {
+            gba.bus.write16(SRC + i as u32 * 2, v);
+        }
+        (gba.cpu.regs[0], gba.cpu.regs[1], gba.cpu.regs[2], gba.cpu.regs[3]) = (SRC, 0x0700_0006, 1, 8);
+        step(&mut gba, 1);
+        assert_eq!([6, 14, 22, 30].map(|i| gba.bus.read16(0x0700_0000 + i) as i16), [0, -0x200, 0x80, 0]);
+    }
+
+    #[test]
+    fn intr_wait_uses_or_discards_old_flags() {
+        for discard in [false, true] {
+            let mut gba = setup(&[0xEF04_0000]);
+            gba.bus.write16(super::BIOS_IRQ_FLAGS, 0x0009);
+            gba.cpu.regs[0] = discard as u32;
+            gba.cpu.regs[1] = 1;
+            step(&mut gba, 1);
+            assert_eq!(gba.cpu.halted, discard);
+            assert_eq!(gba.bus.read16(super::BIOS_IRQ_FLAGS), 0x0008, "待つ割り込みの分だけ消す");
+            assert!(gba.bus.ime);
+        }
+    }
+
+    #[test]
     fn soft_reset_returns_to_rom_or_ewram() {
         for (flag, entry) in [(0, 0x0800_0000), (1, EWRAM)] {
             let mut gba = setup(&[0xEF00_0000]);

@@ -36,6 +36,8 @@ pub mod timer;
 mod fuzz_tests;
 #[cfg(all(test, not(feature = "alloc")))]
 mod no_alloc_tests;
+#[cfg(all(test, feature = "alloc", not(feature = "scanline-only")))]
+mod ppu_model_tests;
 #[cfg(all(test, feature = "alloc"))]
 mod reference_tests;
 #[cfg(all(test, feature = "alloc"))]

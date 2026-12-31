@@ -976,4 +976,31 @@ mod tests {
         gba.bus.write16(0x0E00_0013, 0xAABB);
         assert_eq!(gba.bus.read8(0x0E00_0013), 0xAA);
     }
+
+    #[test]
+    fn keypad_irq_conditions() {
+        // (KEYCNT, キー, 割り込みが来るか)
+        for (cnt, keys, hit) in [
+            (0x4003, 0x001, true),  // どちらか
+            (0x4003, 0x004, false),
+            (0xC003, 0x001, false), // 両方
+            (0xC003, 0x007, true),
+            (0x0003, 0x003, false), // 無効
+        ] {
+            let mut gba = setup(&[]);
+            gba.bus.write16(0x0400_0132, cnt);
+            gba.set_keys(keys);
+            assert_eq!(gba.bus.if_ == 0x1000, hit, "{cnt:04X} {keys:03X}");
+        }
+    }
+
+    #[test]
+    fn if_clears_only_written_bits() {
+        let mut gba = setup(&[]);
+        gba.bus.if_ = 0x3FFF;
+        gba.bus.write16(0x0400_0202, 0x0101);
+        assert_eq!(gba.bus.read16(0x0400_0202), 0x3EFE);
+        gba.bus.write8(0x0400_0203, 0xFF);
+        assert_eq!(gba.bus.read16(0x0400_0202), 0x00FE);
+    }
 }

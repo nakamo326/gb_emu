@@ -333,4 +333,42 @@ mod tests {
             assert_eq!(gba.bus.read8(0x0E00_0000), 0xFF, "SRAM は載っていない");
         }
     }
+
+    fn flash_command(gba: &mut Gba, command: u8) {
+        for (addr, val) in [(0x5555, 0xAA), (0x2AAA, 0x55), (0x5555, command)] {
+            gba.bus.write8(0x0E00_0000 + addr, val);
+        }
+    }
+
+    #[test]
+    fn flash_banks_survive_save_file() {
+        let mut gba = Gba::new(rom_with(b"FLASH1M_V103", 0x200), None);
+        for bank in 0..2 {
+            flash_command(&mut gba, 0xB0);
+            gba.bus.write8(0x0E00_0000, bank);
+            flash_command(&mut gba, 0xA0);
+            gba.bus.write8(0x0E00_1234, 0x50 + bank);
+        }
+        assert!(gba.bus.backup.dirty);
+        let save = gba.bus.backup.data().to_vec();
+        assert_eq!((save.len(), save[0x1234], save[0x1_1234]), (0x2_0000, 0x50, 0x51));
+
+        let mut gba = Gba::new(rom_with(b"FLASH1M_V103", 0x200), None);
+        gba.bus.backup.load(&save);
+        assert_eq!(gba.bus.read8(0x0E00_1234), 0x50);
+        flash_command(&mut gba, 0xB0);
+        gba.bus.write8(0x0E00_0000, 1);
+        assert_eq!(gba.bus.read8(0x0E00_1234), 0x51);
+    }
+
+    #[test]
+    fn eeprom_ignores_overlong_stream() {
+        let mut gba = Gba::new(rom_with(b"EEPROM_V124", 0x200), None);
+        for _ in 0..200 {
+            gba.bus.write16(0x0D00_0000, 0);
+        }
+        assert!(!gba.bus.backup.dirty);
+        eeprom_write(&mut gba, 0x0D00_0000, 14, 3, 0x1122_3344_5566_7788);
+        assert_eq!(eeprom_read(&mut gba, 0x0D00_0000, 14, 3), 0x1122_3344_5566_7788);
+    }
 }

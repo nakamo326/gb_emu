@@ -1388,7 +1388,7 @@ mod tests {
 }
 
 /// 機能ごとの画素。画面全体のハッシュは `reference_tests.rs` が見る。
-#[cfg(all(test, feature = "alloc", not(feature = "scanline-only"), not(feature = "rgb565-output")))]
+#[cfg(all(test, feature = "alloc", not(feature = "scanline-only")))]
 mod feature_tests {
     use crate::gba::Gba;
     use crate::ppu::WIDTH;
@@ -1398,13 +1398,18 @@ mod feature_tests {
     const PALETTE: u32 = 0x0500_0000;
     const OAM: u32 = 0x0700_0000;
 
-    /// CPU は無限ループのまま、`setup` の設定で 1 フレーム描く。
+    /// 期待値を出力形式によらず RGB555 で書けるように戻す。
+    fn to_rgb555(c: u16) -> u16 {
+        if cfg!(feature = "rgb565-output") { c >> 11 | (c >> 6 & 31) << 5 | (c & 31) << 10 } else { c }
+    }
+
+    /// CPU は無限ループのまま、`setup` の設定で 1 フレーム描く。結果は RGB555。
     fn render(setup: impl FnOnce(&mut Gba)) -> Vec<u16> {
         let mut gba = Gba::new(0xEAFF_FFFEu32.to_le_bytes().to_vec(), None);
         gba.run_frame(); // 内部の参照点は VBlank の間に読み込まれる
         setup(&mut gba);
         gba.run_frame();
-        gba.framebuffer().to_vec()
+        gba.framebuffer().iter().map(|&c| to_rgb555(c)).collect()
     }
 
     fn px(fb: &[u16], x: usize, y: usize) -> u16 {

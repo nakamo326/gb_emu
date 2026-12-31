@@ -235,6 +235,7 @@ impl Gba {
 mod tests {
     #[cfg(feature = "scanline-only")]
     use crate::test_util::NullSink;
+    use super::Gba;
     use crate::test_util::{IWRAM, setup, step_gba};
 
     #[test]
@@ -273,5 +274,52 @@ mod tests {
             step_gba(&mut gba);
         }
         assert_eq!(gba.cpu.regs[5], 1);
+    }
+
+    #[test]
+    fn halt_wakes_at_once_when_irq_is_pending() {
+        // IME が 0 でも、IE と IF が重なれば HALT は解ける。ハンドラには飛ばない
+        let mut gba = setup(&[
+            0xE5C1_0301, // strb r0, [r1, #0x301] (HALTCNT)
+            0xE1D2_30B0, // ldrh r3, [r2] (タイマー 0)
+            0xEAFF_FFFE,
+        ]);
+        gba.cpu.regs[1] = 0x0400_0000;
+        gba.cpu.regs[2] = 0x0400_0100;
+        gba.bus.write16(0x0400_0200, 0x0008);
+        gba.bus.if_ = 0x0008;
+        gba.bus.write32(0x0400_0100, 0x0080_0000);
+        let mut other = setup(&[0xE5C1_0301, 0xE1D2_30B0, 0xEAFF_FFFE]);
+        other.cpu.regs = gba.cpu.regs;
+        other.bus.write16(0x0400_0200, 0x0008);
+        other.bus.if_ = 0x0008;
+        other.bus.write32(0x0400_0100, 0x0080_0000);
+        while !step_gba(&mut gba) {}
+        run_frame(&mut other);
+        for gba in [&gba, &other] {
+            assert!((1..32).contains(&gba.cpu.regs[3]), "{} サイクル止まった", gba.cpu.regs[3]);
+            assert_eq!(gba.cpu.regs[15], IWRAM + 8);
+        }
+    }
+
+    #[test]
+    fn halt_waits_for_enabled_irq() {
+        // IE にない VBlank では起きず、VCOUNT 200 で起きる
+        let mut gba = setup(&[0xE5C1_0301, 0xE1D1_30B6, 0xEAFF_FFFE]); // strb; ldrh r3, [r1, #6]
+        gba.cpu.regs[1] = 0x0400_0000;
+        gba.bus.write16(0x0400_0004, 200 << 8 | 0x28);
+        gba.bus.write16(0x0400_0200, 0x0004);
+        run_frame(&mut gba);
+        assert!(gba.cpu.halted);
+        assert_eq!(gba.bus.if_, 1);
+        run_frame(&mut gba);
+        assert_eq!(gba.cpu.regs[3], 200);
+    }
+
+    fn run_frame(gba: &mut Gba) {
+        #[cfg(not(feature = "scanline-only"))]
+        gba.run_frame();
+        #[cfg(feature = "scanline-only")]
+        gba.run_frame_with_sink(&mut NullSink);
     }
 }

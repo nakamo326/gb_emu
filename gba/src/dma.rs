@@ -121,6 +121,7 @@ impl Dma {
 
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
+    use super::Dma;
     use crate::gba::Gba;
     use crate::test_util::{IWRAM, setup, step_gba};
 
@@ -184,5 +185,66 @@ mod tests {
         for i in 0..4u32 {
             assert_eq!(gba.bus.read32(IWRAM + 0x200 + i * 4), 0xA000_0000 + i);
         }
+    }
+
+    const REG: u32 = 0x0400_00B0;
+
+    fn start(gba: &mut Gba, ch: u32, src: u32, dst: u32, count: u16, ctrl: u16) {
+        gba.bus.write32(REG + ch * 12, src);
+        gba.bus.write32(REG + ch * 12 + 4, dst);
+        gba.bus.write32(REG + ch * 12 + 8, count as u32 | (ctrl as u32) << 16);
+    }
+
+    fn enabled(gba: &mut Gba, ch: u32) -> bool {
+        gba.bus.read16(REG + ch * 12 + 10) & 0x8000 != 0
+    }
+
+    #[test]
+    fn count_zero_means_maximum() {
+        assert_eq!([0, 2, 3].map(|ch| Dma::count_of(ch, 0)), [0x4000, 0x4000, 0x1_0000]);
+        assert_eq!([Dma::count_of(0, 0x4001), Dma::count_of(3, 0x4001)], [1, 0x4001]);
+    }
+
+    #[test]
+    fn blank_timing_repeats_until_disabled() {
+        // (タイミング, 1 フレームの回数)。HBlank の DMA は VBlank の間は起きない
+        for (timing, runs) in [(1, 1), (2, 160)] {
+            let mut gba = setup(&[0xEAFF_FFFE]);
+            // 送り先は毎回元に戻し (dst モード 3)、送り元は進み続ける。割り込みつき
+            start(&mut gba, 0, EWRAM, IWRAM + 0x100, 2, 0xC260 | timing << 12);
+            for i in 0..0x400 {
+                gba.bus.write16(EWRAM + i * 2, i as u16);
+            }
+            gba.bus.dma_service();
+            assert_eq!(gba.bus.read32(IWRAM + 0x100), 0, "始めてすぐには動かない");
+            while !step_gba(&mut gba) {}
+            let first = (runs - 1) * 2;
+            assert_eq!(gba.bus.read32(IWRAM + 0x100), first | (first + 1) << 16);
+            assert_eq!(gba.bus.read32(IWRAM + 0x104), 0);
+            assert_eq!(gba.bus.if_ & 0x100, 0x100);
+            assert!(enabled(&mut gba, 0));
+        }
+    }
+
+    #[test]
+    fn without_repeat_runs_once() {
+        let mut gba = setup(&[0xEAFF_FFFE]);
+        gba.bus.write16(EWRAM, 0x1234);
+        start(&mut gba, 3, EWRAM, EWRAM + 0x100, 1, 0xA000);
+        while !step_gba(&mut gba) {}
+        assert_eq!(gba.bus.read32(EWRAM + 0x100), 0x1234);
+        assert!(!enabled(&mut gba, 3));
+        assert_eq!(gba.bus.if_ & 0xF00, 0);
+    }
+
+    #[test]
+    fn lower_channel_runs_first() {
+        // DMA3 が、同じ HBlank で DMA0 の書いた値を運ぶ
+        let mut gba = setup(&[0xEAFF_FFFE]);
+        gba.bus.write16(IWRAM + 0x100, 0xABCD);
+        start(&mut gba, 3, IWRAM + 0x200, IWRAM + 0x300, 1, 0xA000);
+        start(&mut gba, 0, IWRAM + 0x100, IWRAM + 0x200, 1, 0xA000);
+        while !step_gba(&mut gba) {}
+        assert_eq!(gba.bus.read16(IWRAM + 0x300), 0xABCD);
     }
 }

@@ -918,7 +918,7 @@ impl Cpu {
 
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
-    use crate::cpu::{FLAG_C, FLAG_N, FLAG_V, FLAG_Z, MODE_IRQ};
+    use crate::cpu::{FLAG_C, FLAG_N, FLAG_V, FLAG_Z, MODE_IRQ, MODE_SYS};
     use crate::test_util::{IWRAM, setup, step};
 
     #[test]
@@ -1063,5 +1063,83 @@ mod tests {
         assert_eq!(gba.cpu.cpsr & 0x1F, MODE_IRQ);
         assert_eq!(gba.cpu.regs[13], 0x0300_7FA0); // HLE BIOS 初期化の sp_irq
         assert_ne!(gba.cpu.regs[13], sys_sp);
+    }
+
+    #[test]
+    fn arm_condition_codes() {
+        // 条件ごとに、NZCV (bit3-0) の 16 通りのうち成り立つもの
+        let holds: [fn(bool, bool, bool, bool) -> bool; 15] = [
+            |_, z, _, _| z,
+            |_, z, _, _| !z,
+            |_, _, c, _| c,
+            |_, _, c, _| !c,
+            |n, _, _, _| n,
+            |n, _, _, _| !n,
+            |_, _, _, v| v,
+            |_, _, _, v| !v,
+            |_, z, c, _| c && !z,
+            |_, z, c, _| !c || z,
+            |n, _, _, v| n == v,
+            |n, _, _, v| n != v,
+            |n, z, _, v| !z && n == v,
+            |n, z, _, v| z || n != v,
+            |_, _, _, _| true,
+        ];
+        for (cond, holds) in holds.iter().enumerate() {
+            for nzcv in 0..16u32 {
+                let mut gba = setup(&[(cond as u32) << 28 | 0x03A0_0001]); // MOV{cond} r0, #1
+                gba.cpu.cpsr = gba.cpu.cpsr & 0x0FFF_FFFF | nzcv << 28;
+                step(&mut gba, 1);
+                let want = holds(nzcv & 8 != 0, nzcv & 4 != 0, nzcv & 2 != 0, nzcv & 1 != 0);
+                assert_eq!(gba.cpu.regs[0] == 1, want, "条件 {cond:X} NZCV {nzcv:04b}");
+            }
+        }
+    }
+
+    #[test]
+    fn arm_adc_sbc_rrx_use_carry() {
+        // (命令, r1, r2, 入る C, 結果, 出る C)
+        for (op, a, b, carry, want, out) in [
+            (0xE0B1_0002, 0xFFFF_FFFF, 0, true, 0, true),  // ADCS r0, r1, r2
+            (0xE0B1_0002, 1, 2, false, 3, false),
+            (0xE0D1_0002, 5, 3, true, 2, true),            // SBCS r0, r1, r2
+            (0xE0D1_0002, 5, 5, false, 0xFFFF_FFFF, false),
+            (0xE1B0_0061, 0x0000_0003, 0, true, 0x8000_0001, true), // MOVS r0, r1, RRX
+            (0xE1B0_0061, 0x0000_0002, 0, false, 1, false),
+        ] {
+            let mut gba = setup(&[op]);
+            gba.cpu.regs[1] = a;
+            gba.cpu.regs[2] = b;
+            gba.cpu.cpsr = gba.cpu.cpsr & !FLAG_C | if carry { FLAG_C } else { 0 };
+            step(&mut gba, 1);
+            assert_eq!((gba.cpu.regs[0], gba.cpu.cpsr & FLAG_C != 0), (want, out), "{op:08X} {a:X} {b:X}");
+        }
+    }
+
+    #[test]
+    fn arm_swp() {
+        // SWP r0, r2, [r1] / SWPB r3, r2, [r1]
+        let mut gba = setup(&[0xE101_0092, 0xE141_3092]);
+        gba.bus.write32(IWRAM + 0x100, 0x1122_3344);
+        gba.cpu.regs[1] = IWRAM + 0x100;
+        gba.cpu.regs[2] = 0xAABB_CCDD;
+        step(&mut gba, 1);
+        assert_eq!((gba.cpu.regs[0], gba.bus.read32(IWRAM + 0x100)), (0x1122_3344, 0xAABB_CCDD));
+        gba.cpu.regs[2] = 0x55;
+        step(&mut gba, 1);
+        assert_eq!((gba.cpu.regs[3], gba.bus.read32(IWRAM + 0x100)), (0xDD, 0xAABB_CC55));
+    }
+
+    #[test]
+    fn arm_exception_return_restores_cpsr_and_bank() {
+        // MSR cpsr_c, #0x12 / MSR spsr_fc, r0 / MOVS pc, lr
+        let mut gba = setup(&[0xE321_F012, 0xE169_F000, 0xE1B0_F00E]);
+        let sys_sp = gba.cpu.regs[13];
+        gba.cpu.regs[0] = MODE_SYS | FLAG_Z | FLAG_V;
+        step(&mut gba, 1);
+        gba.cpu.regs[14] = IWRAM + 0x40;
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.cpsr, MODE_SYS | FLAG_Z | FLAG_V);
+        assert_eq!((gba.cpu.regs[13], gba.cpu.regs[15]), (sys_sp, IWRAM + 0x40));
     }
 }
