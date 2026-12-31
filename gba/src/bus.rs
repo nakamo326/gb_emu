@@ -31,6 +31,7 @@ use crate::ppu::Ppu;
 use crate::rtc::Rtc;
 use crate::save::{Backup, SaveBuf, SaveKind};
 use crate::timer::Timers;
+use crate::timing::Timing;
 
 pub const BIOS_SIZE: usize = 0x4000;
 pub const EWRAM_SIZE: usize = 0x4_0000;
@@ -101,6 +102,9 @@ pub struct Bus {
     pub if_: u16,
     pub ime: bool,
     waitcnt: u16,
+    pub(crate) timing: Timing,
+    /// DMA が CPU を止めている残り時間。転送は先に済ませ、時間だけを後から進める
+    pub(crate) dma_stall: u32,
     postflg: u8,
     /// HALTCNT 書き込みで立つ。CPU 側が halt へ移行して消費する
     pub halt_request: bool,
@@ -201,6 +205,8 @@ impl Bus {
             if_: 0,
             ime: false,
             waitcnt: 0,
+            timing: Timing::new(0),
+            dma_stall: 0,
             postflg: 0,
             halt_request: false,
             pending_cycles: 0,
@@ -661,7 +667,11 @@ impl Bus {
                 self.if_ &= !(val & mask);
                 self.batch_break = true;
             }
-            0x204 => self.waitcnt = self.waitcnt & !mask | val & mask,
+            0x204 => {
+                self.waitcnt = self.waitcnt & !mask | val & mask;
+                self.timing = Timing::new(self.waitcnt);
+                self.batch_break = true;
+            }
             0x208 => {
                 if mask & 0x00FF != 0 {
                     self.ime = val & 1 != 0;
@@ -713,6 +723,7 @@ impl Bus {
             let src_step = step_of((ctrl >> 7) & 3, unit);
             let mut src = ch.src & !(unit - 1);
             let mut dst = ch.dst & !(unit - 1);
+            self.dma_stall += self.timing.dma(unit, src, dst, ch.remaining);
             let bytes = ch.remaining as usize * unit as usize;
             if self.is_eeprom(dst) {
                 self.backup.eeprom_begin(ch.remaining);
