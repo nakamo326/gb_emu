@@ -5,9 +5,7 @@ fn main() {
     // --- ROM パス解決 ---
     if std::env::var_os("CARGO_FEATURE_GBA").is_some() {
         resolve_gba_rom_path();
-    } else if std::env::var_os("CARGO_FEATURE_REAL_CART").is_none() {
-        // GB_ROM 環境変数で上書き可能。未指定時は roms/game.gb を使用。
-        // real-cart では ROM を埋め込まないため解決不要。
+    } else if std::env::var_os("CARGO_FEATURE_EMBED_ROM").is_some() {
         resolve_rom_path();
     }
     build_runtime();
@@ -49,6 +47,9 @@ fn resolve_rom_path() {
 }
 
 fn build_runtime() {
+    let embeds_rom = std::env::var_os("CARGO_FEATURE_EMBED_ROM").is_some()
+        || std::env::var_os("CARGO_FEATURE_GBA").is_some();
+    let uses_sd = !embeds_rom && std::env::var_os("CARGO_FEATURE_REAL_CART").is_none();
 
     // i.MX RT1062 (Teensy 4.1) 向けランタイムを生成する。
     // FCB / IVT / boot data の配置・FlexRAM バンク設定・リンカスクリプト (t4link.x) を
@@ -56,17 +57,23 @@ fn build_runtime() {
     //
     // Teensy 4.1 の QSPI Flash は 8 MB。Arduino が報告する実用プログラム領域に合わせて
     // 7936 KiB (= 8,126,464 byte) を確保する (末尾は EEPROM エミュレーション等に使われる)。
-    RuntimeBuilder::from_flexspi(Family::Imxrt1060, 7936 * 1024)
+    //
+    // ROM を埋め込まない構成では、448 KiB から後ろを SD カードの ROM の置き場所に使う (src/rom_flash.rs)。
+    // プログラムがそこまで伸びたら、リンクで失敗させる。
+    let flash_size = if embeds_rom { 7936 * 1024 } else { 448 * 1024 };
+    RuntimeBuilder::from_flexspi(Family::Imxrt1060, flash_size)
         // FlexRAM 512 KB = 16 バンク(各32KB)を ITCM/DTCM に配分 (OCRAM は専用 OCRAM2 を使用)
         // CGB 対応で GameBoy 構造体が増大 (PPU VRAM 16KB + buffer 46KB + WRAM 32KB = ~95KB;
         // bg_pixel_buffer はスキャンライン化により 23KB → 160B へ削減済み) したため、
         // ITCM を 128KB、DTCM を 384KB に配分している。
         // CART_RAM (32KB) は OCRAM (.uninit セクション) に移動済みのため DTCM には不要。
         // DTCM 使用量 (real-cart): スタック 160KB + FB/BSS ~102KB + .rodata ~12KB + .data ~4KB ≈ 278KB < 384KB
+        // SD カードの構成は FAT と選択画面の分だけコードが増えるので、ITCM へ 64KB 移す。
+        // Flash の書き換え中に動く必要があるため、コードを Flash に残すことはできない。
         .flexram_banks(FlexRamBanks {
             ocram: 0,
-            itcm: 4,  // 128 KB: コード(.text)
-            dtcm: 12, // 384 KB: ベクタ・スタック・静的変数・フレームバッファ・(real-cart 時) LUT(.rodata)
+            itcm: if uses_sd { 6 } else { 4 },   // 192 / 128 KB: コード(.text)
+            dtcm: if uses_sd { 10 } else { 12 }, // 320 / 384 KB: ベクタ・スタック・静的変数・フレームバッファ・(ROM を埋め込まないとき) LUT(.rodata)
         })
         .stack(Memory::Dtcm)
         // GameBoy::init_in_place により初期化時の 97KB 一時コピーを排除済み。
@@ -76,13 +83,10 @@ fn build_runtime() {
         .vectors(Memory::Dtcm)
         .text(Memory::Itcm)
         // ROM 埋め込みビルドでは .rodata に数 MB の ROM が入るため Flash (XIP) に置く。
-        // real-cart では ROM を埋め込まず .rodata は約 12KB の定数・LUT (G1/G2_LUT, EXPAND_2BPP,
+        // それ以外では .rodata は約 12KB の定数・LUT (G1/G2_LUT, EXPAND_2BPP,
         // DECODE_TABLE 等) のみなので、0 ウェイト・D-cache 非消費の DTCM へ配置する。
-        .rodata(if std::env::var_os("CARGO_FEATURE_REAL_CART").is_some() {
-            Memory::Dtcm
-        } else {
-            Memory::Flash
-        })
+        // SD カードの ROM を Flash へ書いている間は Flash を読めないので、その構成では必須でもある。
+        .rodata(if embeds_rom { Memory::Flash } else { Memory::Dtcm })
         .data(Memory::Dtcm)
         .bss(Memory::Dtcm)
         .uninit(Memory::Ocram)

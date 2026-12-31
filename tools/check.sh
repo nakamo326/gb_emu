@@ -46,6 +46,7 @@ check_conformance() {
 
 # どの構成も警告以外で落ちないこと。実機でしか分からないことは確かめられない
 check_teensy() {
+    make -C teensy build &&
     make -C teensy ROM="$PWD/core/testdata/acid2/cgb-acid2.gbc" build &&
     make -C teensy FEATURES=real-cart build &&
     make -C teensy gba-build

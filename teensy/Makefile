@@ -13,12 +13,16 @@ TEENSY_CLI := teensy_loader_cli
 ELF := target/$(TARGET)/release/gb-teensy
 HEX := target/$(TARGET)/release/gb-teensy.hex
 
-# 埋め込む ROM ファイル（絶対パスで渡す）。
-# 上書き例: make ROM=../blargg/cgb-acid2.gbc build
-ROM ?= $(abspath ../roms/game.gb)
-
-# 実カートリッジから読む場合: make FEATURES=real-cart build  (ROM は無視される)
+# 既定では、SD カードの ROM を選んで動かす。
+# 実カートリッジから読む場合: make FEATURES=real-cart build
 FEATURES ?=
+
+# ROM を埋め込む場合: make ROM=../blargg/cgb-acid2.gbc build
+# SD カード版の実機確認が済んだら廃止する。
+ROM ?=
+ifneq ($(ROM),)
+override FEATURES += embed-rom
+endif
 
 GBA_ELF := target/$(TARGET)/release/gba-teensy
 GBA_HEX := target/$(TARGET)/release/gba-teensy.hex
@@ -29,10 +33,10 @@ GBA_ROM ?=
 .PHONY: build build-debug hex flash deploy clean gba-build gba-hex gba-flash log
 
 build:
-	GB_ROM="$(ROM)" RUSTC="$(RUSTC)" $(CARGO) build --bin gb-teensy --target $(TARGET) --release --features "$(FEATURES)"
+	GB_ROM="$(abspath $(ROM))" RUSTC="$(RUSTC)" $(CARGO) build --bin gb-teensy --target $(TARGET) --release --features "$(FEATURES)"
 
 build-debug:
-	GB_ROM="$(ROM)" RUSTC="$(RUSTC)" $(CARGO) build --bin gb-teensy --target $(TARGET) --features "$(FEATURES)"
+	GB_ROM="$(abspath $(ROM))" RUSTC="$(RUSTC)" $(CARGO) build --bin gb-teensy --target $(TARGET) --features "$(FEATURES)"
 
 hex: build
 	LD_LIBRARY_PATH="$(RUSTC_SYSROOT)/lib" $(OBJCOPY) -O ihex $(ELF) $(HEX)
