@@ -20,6 +20,7 @@ pub(super) fn execute(cpu: &mut Cpu, bus: &mut Bus, num: u32) {
         0x00 => return soft_reset(cpu, bus),
         0x02 | 0x03 => {
             cpu.halted = true; // Halt / Stop
+            bus.batch.stop();
             return;
         }
         0x04 => return intr_wait(cpu, bus, cpu.regs[0] != 0, cpu.regs[1] as u16),
@@ -94,8 +95,8 @@ fn soft_reset(cpu: &mut Cpu, bus: &mut Bus) {
     }
     cpu.regs[14] = 0;
     cpu.regs[15] = if flag == 0 { 0x0800_0000 } else { 0x0200_0000 };
-    cpu.branched = true;
-    bus.batch_break = true;
+    cpu.extra_cycles |= super::BRANCHED;
+    bus.batch.stop();
 }
 
 fn register_ram_reset(cpu: &mut Cpu, bus: &mut Bus) -> u32 {
@@ -151,7 +152,7 @@ fn register_ram_reset(cpu: &mut Cpu, bus: &mut Bus) -> u32 {
 fn intr_wait(cpu: &mut Cpu, bus: &mut Bus, discard_old: bool, mask: u16) {
     // BIOS 実装と同じく IME を強制的に有効化する
     bus.ime = true;
-    bus.batch_break = true;
+    bus.batch.stop();
     let flags = bus.read16(BIOS_IRQ_FLAGS);
     if !discard_old && flags & mask != 0 {
         bus.write16(BIOS_IRQ_FLAGS, flags & !mask);

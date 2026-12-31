@@ -3,7 +3,7 @@
 //! 上位 10bit (`op >> 6`, 1,024 エントリ = 1KB) の静的 LUT (`THUMB_LUT`) により、
 //! 全 Thumb 命令を単一ジャンプテーブルへ一発ディスパッチする。
 
-use super::{Cpu, FLAG_C, FLAG_T, multiply_cycles, shift_by_register};
+use super::{BRANCHED, Cpu, FLAG_C, FLAG_T, multiply_cycles, shift_by_register};
 use crate::bus::Bus;
 use crate::timing::Access;
 
@@ -342,7 +342,7 @@ impl Cpu {
                 let rs = (op >> 3 & 0xF) as usize;
                 self.regs[rd] = self.regs[rd].wrapping_add(self.regs[rs]);
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ThumbOp::HiCmp => {
@@ -355,7 +355,7 @@ impl Cpu {
                 let rs = (op >> 3 & 0xF) as usize;
                 self.regs[rd] = self.regs[rs];
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ThumbOp::HiBx => {
@@ -367,7 +367,7 @@ impl Cpu {
                     self.cpsr &= !FLAG_T;
                     self.regs[15] = v & !3;
                 }
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
             }
             ThumbOp::LdrPc => {
                 let rd = (op >> 8 & 7) as usize;
@@ -493,14 +493,14 @@ impl Cpu {
                 if self.check_cond(op >> 8 & 0xF) {
                     let off = (op as u8 as i8 as i32 * 2) as u32;
                     self.regs[15] = self.regs[15].wrapping_add(off);
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ThumbOp::Swi => self.do_swi(bus, op & 0xFF),
             ThumbOp::B => {
                 let off = ((op as i32) << 21 >> 20) as u32;
                 self.regs[15] = self.regs[15].wrapping_add(off);
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
             }
             ThumbOp::BlHi => {
                 let off = ((op as i32) << 21 >> 9) as u32;
@@ -510,7 +510,7 @@ impl Cpu {
                 let ret = self.regs[15].wrapping_sub(2) | 1;
                 self.regs[15] = self.regs[14].wrapping_add((op & 0x7FF) * 2);
                 self.regs[14] = ret;
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
             }
             ThumbOp::Nop => {}
         }
@@ -571,7 +571,7 @@ impl Cpu {
         if extra {
             self.regs[15] = bus.read32(addr) & !1;
             addr = addr.wrapping_add(4);
-            self.branched = true;
+            self.extra_cycles |= BRANCHED;
         }
         self.regs[13] = addr;
     }
@@ -583,7 +583,7 @@ impl Cpu {
         if list == 0 {
             // ARM7TDMI 仕様: 空リストの LDMIA は PC をロードし、rb += 0x40
             self.regs[15] = bus.read32(addr) & !1;
-            self.branched = true;
+            self.extra_cycles |= BRANCHED;
             self.regs[rb] = addr.wrapping_add(0x40);
             self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
             return;

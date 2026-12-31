@@ -33,6 +33,9 @@ const HLE_IRQ_RETURN: u32 = 0x0000_0138;
 /// mGBA の hle-bios.s の irqBase を数えた: 例外 3、分岐 3、STM 7、MOV/ADD 2、LDR PC 5、LDM 8、SUBS PC 3
 const HLE_IRQ_CYCLES: u32 = 31;
 
+/// [`Cpu::extra_cycles`] に混ぜる、分岐した印。命令ごとに読み書きする値を 1 つで済ませる
+const BRANCHED: u32 = 1 << 31;
+
 /// 乗数の上位バイトがすべて 0 かすべて 1 なら早く終わる (GBATEK の `m`)
 #[inline(always)]
 fn multiply_cycles(rs: u32) -> u32 {
@@ -73,9 +76,7 @@ pub struct Cpu {
     pub(crate) intr_wait: Option<IntrWait>,
     /// 実 BIOS 非搭載時に SWI と IRQ ディスパッチを HLE する
     pub hle_bios: bool,
-    /// この命令で r15 が書き換えられた（次命令アドレスの自動加算を抑止）
-    branched: bool,
-    /// 命令の取り込み (1S) 以外の時間
+    /// 命令の取り込み (1S) 以外の時間。r15 を書き換えた命令は [`BRANCHED`] も立てる
     extra_cycles: u32,
     /// 実行している場所の [`crate::timing::Code::class`]
     class: u8,
@@ -106,7 +107,6 @@ impl Cpu {
             halted: false,
             intr_wait: None,
             hle_bios: false,
-            branched: false,
             extra_cycles: 0,
             class: 0,
             busy: Busy::default(),
@@ -190,7 +190,7 @@ impl Cpu {
     /// SPSR を CPSR へ復帰する（例外からの復帰）。モードバンクも切り替わる。
     /// 割り込みの禁止が解けたかもしれないので、バッチを止めて保留中の割り込みを見させる。
     fn restore_cpsr(&mut self, bus: &mut Bus) {
-        bus.batch_break = true;
+        bus.batch.stop();
         let spsr = self.spsr();
         self.set_mode(spsr & 0x1F);
         self.cpsr = spsr;
@@ -203,7 +203,7 @@ impl Cpu {
         self.regs[14] = lr;
         self.cpsr = self.cpsr & !FLAG_T | FLAG_I;
         self.regs[15] = vector;
-        self.branched = true;
+        self.extra_cycles |= BRANCHED;
     }
 
     /// IRQ 例外へ遷移する。呼び出し時点で regs[15] は次に実行する命令を指すこと。
@@ -280,7 +280,7 @@ impl Cpu {
         if cycles > self.busy.cycles {
             let size = if self.thumb() { 2 } else { 4 };
             self.busy = Busy { cycles, resume: self.regs[15].wrapping_sub(size), check: true };
-            bus.batch_break = true;
+            bus.batch.stop();
         }
     }
 
@@ -289,7 +289,6 @@ impl Cpu {
         if self.hle_bios && self.regs[15] == HLE_IRQ_RETURN {
             return self.hle_irq_return(bus);
         }
-        self.branched = false;
         self.extra_cycles = 0;
         let code = bus.timing.code(self.regs[15], self.thumb());
         self.class = code.class;
@@ -298,7 +297,7 @@ impl Cpu {
             let op = bus.fetch16_fast(addr);
             self.regs[15] = addr.wrapping_add(4);
             self.exec_thumb(bus, op);
-            if !self.branched {
+            if self.extra_cycles & BRANCHED == 0 {
                 self.regs[15] = addr.wrapping_add(2);
             } else if !self.thumb() {
                 self.regs[15] &= !3;
@@ -313,7 +312,7 @@ impl Cpu {
             if cond == 0xE || self.check_cond(cond) {
                 self.exec_arm(bus, op);
             }
-            if !self.branched {
+            if self.extra_cycles & BRANCHED == 0 {
                 self.regs[15] = addr.wrapping_add(4);
             } else if self.thumb() {
                 self.regs[15] &= !1;
@@ -321,145 +320,98 @@ impl Cpu {
                 self.regs[15] &= !3;
             }
         }
-        let refill = if self.branched { bus.timing.code(self.regs[15], self.thumb()).refill } else { 0 };
-        code.fetch as u32 + self.extra_cycles + refill as u32
+        let refill = if self.extra_cycles & BRANCHED != 0 {
+            bus.timing.code(self.regs[15], self.thumb()).refill
+        } else {
+            0
+        };
+        code.fetch as u32 + (self.extra_cycles & !BRANCHED) + refill as u32
     }
 
-    /// イベント境界 (`budget` サイクル) または `bus.batch_break` / `self.halted` まで
-    /// Thumb/ARM モード分離＋ローカル `pc` 保持のタイトなループで命令を連続実行する。
-    /// 挙動は [`Cpu::step`] の繰り返しと完全一致する。
-    pub fn run_batch(&mut self, bus: &mut Bus, budget: u32) -> u32 {
-        let mut elapsed = self.skip_idle_loop(bus, budget);
-        while elapsed < budget && !bus.batch_break && !self.halted {
+    /// 残り時間 (`bus.batch`) がなくなるまで命令を続けて実行する。
+    /// Thumb と ARM を分け、`pc` と取り込み元をローカルに持つ。挙動は [`Cpu::step`] の繰り返しと一致する。
+    pub(crate) fn run_batch(&mut self, bus: &mut Bus, budget: u32) {
+        self.skip_idle_loop(bus, budget);
+        while bus.batch.left > 0 {
             if self.hle_bios && self.regs[15] == HLE_IRQ_RETURN {
                 let c = self.hle_irq_return(bus);
-                elapsed += c;
-                if bus.timers.active_mask != 0 {
-                    bus.pending_cycles += c;
-                }
-                continue;
-            }
-            if self.thumb() {
-                elapsed = self.run_thumb_batch(bus, budget, elapsed);
+                bus.batch.left -= c as i32;
+            } else if self.thumb() {
+                self.run_thumb_batch(bus);
             } else {
-                elapsed = self.run_arm_batch(bus, budget, elapsed);
+                self.run_arm_batch(bus);
             }
         }
-        elapsed
     }
 
-    fn run_thumb_batch(&mut self, bus: &mut Bus, budget: u32, mut elapsed: u32) -> u32 {
-        let timers_active = bus.timers.active_mask != 0;
+    fn run_thumb_batch(&mut self, bus: &mut Bus) {
         let mut pc = self.regs[15] & !1;
         let mut code = bus.timing.code(pc, true);
         self.class = code.class;
         loop {
             let op = bus.fetch16_fast(pc);
             self.regs[15] = pc.wrapping_add(4);
-            self.branched = false;
             self.extra_cycles = 0;
             self.exec_thumb(bus, op);
-            if !self.branched {
-                let c = code.fetch as u32 + self.extra_cycles;
-                elapsed += c;
-                if timers_active {
-                    bus.pending_cycles += c;
-                }
+            let extra = self.extra_cycles;
+            if extra & BRANCHED == 0 {
                 pc = pc.wrapping_add(2);
-                if elapsed >= budget || bus.batch_break || self.halted {
+                bus.batch.left -= (code.fetch as u32 + extra) as i32;
+                if bus.batch.left <= 0 {
                     self.regs[15] = pc;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
             } else {
                 let next = bus.timing.code(self.regs[15], self.thumb());
-                let c = code.fetch as u32 + self.extra_cycles + next.refill as u32;
-                elapsed += c;
-                if timers_active {
-                    bus.pending_cycles += c;
-                }
+                bus.batch.left -= (code.fetch as u32 + (extra & !BRANCHED) + next.refill as u32) as i32;
                 if !self.thumb() {
                     self.regs[15] &= !3;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
                 pc = self.regs[15] & !1;
                 code = next;
                 self.class = code.class;
-                if elapsed >= budget
-                    || bus.batch_break
-                    || self.halted
-                    || (self.hle_bios && pc == HLE_IRQ_RETURN)
-                {
+                if bus.batch.left <= 0 || (self.hle_bios && pc == HLE_IRQ_RETURN) {
                     self.regs[15] = pc;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
             }
         }
     }
 
-    fn run_arm_batch(&mut self, bus: &mut Bus, budget: u32, mut elapsed: u32) -> u32 {
-        let timers_active = bus.timers.active_mask != 0;
+    fn run_arm_batch(&mut self, bus: &mut Bus) {
         let mut pc = self.regs[15] & !3;
         let mut code = bus.timing.code(pc, false);
         self.class = code.class;
         loop {
             let op = bus.fetch32_fast(pc);
             self.regs[15] = pc.wrapping_add(8);
-            self.branched = false;
             self.extra_cycles = 0;
             let cond = op >> 28;
             if cond == 0xE || self.check_cond(cond) {
                 self.exec_arm(bus, op);
             }
-            if !self.branched {
-                let c = code.fetch as u32 + self.extra_cycles;
-                elapsed += c;
-                if timers_active {
-                    bus.pending_cycles += c;
-                }
+            let extra = self.extra_cycles;
+            if extra & BRANCHED == 0 {
                 pc = pc.wrapping_add(4);
-                if elapsed >= budget || bus.batch_break || self.halted {
+                bus.batch.left -= (code.fetch as u32 + extra) as i32;
+                if bus.batch.left <= 0 {
                     self.regs[15] = pc;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
             } else {
                 let next = bus.timing.code(self.regs[15], self.thumb());
-                let c = code.fetch as u32 + self.extra_cycles + next.refill as u32;
-                elapsed += c;
-                if timers_active {
-                    bus.pending_cycles += c;
-                }
+                bus.batch.left -= (code.fetch as u32 + (extra & !BRANCHED) + next.refill as u32) as i32;
                 if self.thumb() {
                     self.regs[15] &= !1;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
                 pc = self.regs[15] & !3;
                 code = next;
                 self.class = code.class;
-                if elapsed >= budget
-                    || bus.batch_break
-                    || self.halted
-                    || (self.hle_bios && pc == HLE_IRQ_RETURN)
-                {
+                if bus.batch.left <= 0 || (self.hle_bios && pc == HLE_IRQ_RETURN) {
                     self.regs[15] = pc;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
             }
         }

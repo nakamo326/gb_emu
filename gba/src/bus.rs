@@ -80,6 +80,37 @@ pub struct GbaMemory {
     pub framebuffer: &'static mut [u16; WIDTH * HEIGHT],
 }
 
+/// まとめて実行している命令の時間。
+///
+/// 1 命令ごとに見る値を `left` だけにする。打ち切るときは、進んだ時間を保ったまま `left` を 0 にする。
+/// 打ち切った命令自身の時間はその後に引かれるので、`left` は負にもなる。
+#[derive(Default)]
+pub(crate) struct Batch {
+    /// 残り時間。0 以下になったら終わる
+    pub(crate) left: i32,
+    budget: i32,
+    /// タイマーへ反映した時間
+    synced: u32,
+}
+
+impl Batch {
+    pub(crate) fn start(budget: u32) -> Self {
+        Self { left: budget as i32, budget: budget as i32, synced: 0 }
+    }
+
+    #[inline(always)]
+    pub(crate) fn elapsed(&self) -> u32 {
+        (self.budget - self.left) as u32
+    }
+
+    /// 今の命令で終わらせる。DMA・タイマー・割り込み・HALT の状態が変わり、すぐに反映が要るときに呼ぶ
+    #[inline(always)]
+    pub(crate) fn stop(&mut self) {
+        self.budget -= self.left;
+        self.left = 0;
+    }
+}
+
 pub struct Bus {
     pub bios: Option<BiosBuf>,
     ewram: RamBuf<EWRAM_SIZE>,
@@ -108,10 +139,7 @@ pub struct Bus {
     postflg: u8,
     /// HALTCNT 書き込みで立つ。CPU 側が halt へ移行して消費する
     pub halt_request: bool,
-    /// イベント駆動バッチ実行中にタイマーへ未反映の経過サイクル数
-    pub(crate) pending_cycles: u32,
-    /// バッチ実行中に即時同期が必要な I/O 書き込み（DMA/Timer/IRQ/HALT）が起きたフラグ
-    pub(crate) batch_break: bool,
+    pub(crate) batch: Batch,
     /// 読むたびに値が変わりうるもの（タイマーと EEPROM）を読んだ
     pub(crate) volatile_read: bool,
 }
@@ -209,19 +237,19 @@ impl Bus {
             dma_stall: 0,
             postflg: 0,
             halt_request: false,
-            pending_cycles: 0,
-            batch_break: false,
+            batch: Batch::default(),
             volatile_read: false,
         }
     }
 
-    /// バッチ実行中に溜まった未同期サイクルをタイマーへ反映する。
+    /// バッチの初めから今の命令の前までの、まだ反映していない時間をタイマーへ反映する。
     #[inline(always)]
     pub(crate) fn flush_timers(&mut self) {
-        let cyc = self.pending_cycles;
-        if cyc != 0 {
-            self.pending_cycles = 0;
-            self.step_timers(cyc);
+        let elapsed = self.batch.elapsed();
+        let cycles = elapsed - self.batch.synced;
+        if cycles != 0 {
+            self.batch.synced = elapsed;
+            self.step_timers(cycles);
         }
     }
 
@@ -649,33 +677,33 @@ impl Bus {
             0x0B0..=0x0DE => {
                 self.dma.write_io(off, val, mask);
                 if self.dma.pending_mask != 0 {
-                    self.batch_break = true;
+                    self.batch.stop();
                 }
             }
             0x100..=0x10E => {
                 self.flush_timers();
                 self.timers.write_io(off, val, mask);
-                self.batch_break = true;
+                self.batch.stop();
             }
             0x132 => self.keycnt = self.keycnt & !mask | val & mask,
             0x200 => {
                 self.ie = (self.ie & !mask | val & mask) & 0x3FFF;
-                self.batch_break = true;
+                self.batch.stop();
             }
             // IF は書いたビットをクリア（acknowledge）
             0x202 => {
                 self.if_ &= !(val & mask);
-                self.batch_break = true;
+                self.batch.stop();
             }
             0x204 => {
                 self.waitcnt = self.waitcnt & !mask | val & mask;
                 self.timing = Timing::new(self.waitcnt);
-                self.batch_break = true;
+                self.batch.stop();
             }
             0x208 => {
                 if mask & 0x00FF != 0 {
                     self.ime = val & 1 != 0;
-                    self.batch_break = true;
+                    self.batch.stop();
                 }
             }
             0x300 => {
@@ -685,7 +713,7 @@ impl Bus {
                 // HALTCNT (0x301): bit7=0 Halt / 1 Stop。Stop も Halt として扱う
                 if mask & 0xFF00 != 0 {
                     self.halt_request = true;
-                    self.batch_break = true;
+                    self.batch.stop();
                 }
             }
             _ => {}
