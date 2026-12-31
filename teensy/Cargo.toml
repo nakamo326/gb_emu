@@ -39,6 +39,10 @@ embedded-hal    = "0.2"
 # build.rs でメモリレイアウトとリンカスクリプト (t4link.x) を生成する
 imxrt-rt        = "0.1"
 
+[patch.crates-io]
+# 配布版は Teensy 4.0 用 (Flash 2MB、60MHz) なので差し替える
+teensy4-fcb = { path = "teensy4-fcb" }
+
 [profile.release]
 codegen-units = 1
 debug = true
