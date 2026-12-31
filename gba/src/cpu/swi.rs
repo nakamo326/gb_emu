@@ -70,6 +70,7 @@ fn soft_reset(cpu: &mut Cpu, bus: &mut Bus) {
     }
     cpu.regs[14] = 0;
     cpu.regs[15] = if flag == 0 { 0x0800_0000 } else { 0x0200_0000 };
+    cpu.branched = true;
 }
 
 fn register_ram_reset(cpu: &mut Cpu, bus: &mut Bus) {
@@ -738,5 +739,18 @@ mod tests {
             &expected_rl[..]
         );
         assert_eq!(gba.bus.ppu.vram[0x2000 + expected_rl.len()], 0);
+    }
+
+    #[test]
+    fn soft_reset_returns_to_rom_or_ewram() {
+        for (flag, entry) in [(0, 0x0800_0000), (1, EWRAM)] {
+            let mut gba = setup(&[0xEF00_0000]);
+            gba.bus.write8(0x0300_7FFA, flag);
+            gba.bus.write32(0x0300_7E00, 0x1234);
+            gba.cpu.regs[4] = 0x5678;
+            step(&mut gba, 1);
+            assert_eq!((gba.cpu.regs[15], gba.cpu.regs[4], gba.cpu.regs[13]), (entry, 0, 0x0300_7F00));
+            assert_eq!(gba.bus.read32(0x0300_7E00), 0);
+        }
     }
 }
