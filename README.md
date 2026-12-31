@@ -13,7 +13,7 @@ with no FPGA, and drives an SPI LCD and I2S audio. The repository also contains 
 | Teensy 4.1 with the ROM embedded in flash | DMG and CGB games were confirmed running on real hardware in July 2026; the core has changed since. Saves are lost and the MBC3 clock restarts at power-off |
 | Teensy 4.1 reading a physical cartridge | Implemented. The current version has **not been fully verified on real hardware**; see the [open checks](docs/hardware_verification.md) (Japanese) |
 | Handheld PCB and shell (`pcb/`, `shell/`) | Designed. The pre-order checklist is not finished |
-| GBA core (`gba/`) | **Experimental**. No sound, simplified timing |
+| GBA core (`gba/`) | **Experimental**. Graphics, sound, all save types, and the cartridge clock; no link cable. Instructions and DMA take simplified, fixed times |
 
 ## Accuracy
 
@@ -39,6 +39,7 @@ You need [rustup](https://rustup.rs/). There is no desktop front end; the host t
 ```bash
 cargo run -p gb-host --release --example test_rom path/to/test.gb        # print the result of a blargg test ROM
 cargo run -p gb-host --release --example conformance path/to/test-roms failures.txt   # run a whole collection
+cargo run -p gba-core --release --example headless path/to/game.gba 600 out.ppm out.wav   # GBA: save the last frame and the sound
 ```
 
 To flash a Teensy 4.1, install [teensy_loader_cli](https://www.pjrc.com/teensy/loader_cli.html), then:

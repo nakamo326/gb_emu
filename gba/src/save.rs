@@ -1,0 +1,243 @@
+//! カートリッジのセーブメモリ（SRAM / Flash / EEPROM）。
+//!
+//! ROM ヘッダーに種類の欄はないので、Nintendo のライブラリが ROM に埋め込む
+//! 識別文字列（`FLASH1M_V` など）で見分ける。文字列がなければ SRAM とみなす。
+//! 書き込みと消去は待ち時間なしで終わる。
+
+/// 最大の Flash 128KB に合わせたバッファの大きさ
+pub const SAVE_SIZE: usize = 0x2_0000;
+const BANK_SIZE: usize = 0x1_0000;
+
+#[cfg(feature = "alloc")]
+pub(crate) type SaveBuf = alloc::boxed::Box<[u8]>;
+#[cfg(not(feature = "alloc"))]
+pub(crate) type SaveBuf = &'static mut [u8; SAVE_SIZE];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveKind {
+    Sram,
+    Flash64,
+    Flash128,
+    /// 512B か 8KB かは、ゲームが送るアドレスの幅で分かる
+    Eeprom,
+}
+
+impl SaveKind {
+    /// 識別文字列はワード境界に置かれる。
+    pub fn detect(rom: &[u8]) -> Self {
+        for (i, word) in rom.chunks_exact(4).enumerate() {
+            if !matches!(word, b"EEPR" | b"SRAM" | b"FLAS") {
+                continue;
+            }
+            let s = &rom[i * 4..];
+            if s.starts_with(b"EEPROM_V") {
+                return Self::Eeprom;
+            } else if s.starts_with(b"SRAM_V") || s.starts_with(b"SRAM_F_V") {
+                return Self::Sram;
+            } else if s.starts_with(b"FLASH1M_V") {
+                return Self::Flash128;
+            } else if s.starts_with(b"FLASH_V") || s.starts_with(b"FLASH512_V") {
+                return Self::Flash64;
+            }
+        }
+        Self::Sram
+    }
+}
+
+/// Flash のコマンド列 (0x5555 = AA, 0x2AAA = 55, 0x5555 = コマンド) の進み具合
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlashState {
+    Idle,
+    Unlock1,
+    Unlock2,
+    /// 次の書き込みがデータになる
+    Program,
+    /// 次の書き込みがバンク番号になる
+    SelectBank,
+}
+
+struct Flash {
+    state: FlashState,
+    /// 消去コマンド (0x80) を受け付け、対象の指定を待っている
+    erase: bool,
+    id_mode: bool,
+    bank: usize,
+}
+
+/// 1bit ずつやりとりする EEPROM の通信状態
+struct Eeprom {
+    /// アドレスの bit 数 (6: 512B, 14: 8KB)
+    addr_bits: u32,
+    received: u128,
+    count: u32,
+    /// 読み出し中のブロックの先頭と、次に返す bit (先頭の 4bit はダミー)
+    read: Option<(usize, u32)>,
+}
+
+pub struct Backup {
+    data: SaveBuf,
+    kind: SaveKind,
+    flash: Flash,
+    eeprom: Eeprom,
+    /// 書き込みがあった（ホストのセーブファイル永続化判定用）
+    pub dirty: bool,
+}
+
+impl Backup {
+    pub(crate) fn new(data: SaveBuf, kind: SaveKind) -> Self {
+        Self {
+            data,
+            kind,
+            flash: Flash { state: FlashState::Idle, erase: false, id_mode: false, bank: 0 },
+            eeprom: Eeprom { addr_bits: 14, received: 0, count: 0, read: None },
+            dirty: false,
+        }
+    }
+
+    pub fn kind(&self) -> SaveKind {
+        self.kind
+    }
+
+    fn len(&self) -> usize {
+        match self.kind {
+            SaveKind::Sram | SaveKind::Flash64 => BANK_SIZE,
+            SaveKind::Flash128 => SAVE_SIZE,
+            SaveKind::Eeprom => 8 << self.eeprom.addr_bits.min(10),
+        }
+    }
+
+    /// セーブファイルとして保存する中身。EEPROM の長さは、ゲームが最初に触るまで 8KB とみなす
+    pub fn data(&self) -> &[u8] {
+        &self.data[..self.len()]
+    }
+
+    /// セーブファイルの中身を戻す。長い分は捨てる
+    pub fn load(&mut self, save: &[u8]) {
+        let n = save.len().min(self.len());
+        self.data[..n].copy_from_slice(&save[..n]);
+    }
+
+    // ---- 0x0E000000 からの 8bit バス (SRAM / Flash) ----
+
+    pub(crate) fn read(&self, addr: u32) -> u8 {
+        let a = addr as usize & (BANK_SIZE - 1);
+        match self.kind {
+            SaveKind::Sram => self.data[a],
+            // 64KB は Panasonic、128KB は Sanyo のチップを名乗る
+            SaveKind::Flash64 if self.flash.id_mode && a < 2 => [0x32, 0x1B][a],
+            SaveKind::Flash128 if self.flash.id_mode && a < 2 => [0x62, 0x13][a],
+            SaveKind::Flash64 | SaveKind::Flash128 => self.data[self.flash.bank * BANK_SIZE + a],
+            // SRAM が載っていないことを確かめるゲームがある
+            SaveKind::Eeprom => 0xFF,
+        }
+    }
+
+    pub(crate) fn write(&mut self, addr: u32, val: u8) {
+        let a = addr as usize & (BANK_SIZE - 1);
+        match self.kind {
+            SaveKind::Sram => {
+                self.data[a] = val;
+                self.dirty = true;
+            }
+            SaveKind::Flash64 | SaveKind::Flash128 => self.write_flash(a, val),
+            SaveKind::Eeprom => {}
+        }
+    }
+
+    fn write_flash(&mut self, a: usize, val: u8) {
+        let base = self.flash.bank * BANK_SIZE;
+        let state = core::mem::replace(&mut self.flash.state, FlashState::Idle);
+        match (state, a, val) {
+            (FlashState::Program, ..) => {
+                self.data[base + a] = val;
+                self.dirty = true;
+            }
+            (FlashState::SelectBank, 0, _) => self.flash.bank = val as usize & 1,
+            (FlashState::Idle, 0x5555, 0xAA) => self.flash.state = FlashState::Unlock1,
+            (FlashState::Unlock1, 0x2AAA, 0x55) => self.flash.state = FlashState::Unlock2,
+            (FlashState::Unlock2, ..) => {
+                let erase = core::mem::take(&mut self.flash.erase);
+                match (a, val) {
+                    (0x5555, 0x90) => self.flash.id_mode = true,
+                    (0x5555, 0xF0) => self.flash.id_mode = false,
+                    (0x5555, 0x80) => self.flash.erase = true,
+                    (0x5555, 0xA0) => self.flash.state = FlashState::Program,
+                    (0x5555, 0xB0) if self.kind == SaveKind::Flash128 => {
+                        self.flash.state = FlashState::SelectBank;
+                    }
+                    (0x5555, 0x10) if erase => {
+                        let len = self.len();
+                        self.data[..len].fill(0xFF);
+                        self.dirty = true;
+                    }
+                    (_, 0x30) if erase => {
+                        let sector = base + (a & 0xF000);
+                        self.data[sector..sector + 0x1000].fill(0xFF);
+                        self.dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            // Macronix は、コマンド列なしの F0 でも ID モードなどを抜ける
+            (_, _, 0xF0) => {
+                self.flash.erase = false;
+                self.flash.id_mode = false;
+            }
+            _ => {}
+        }
+    }
+
+    // ---- 0x0D000000 付近の 1bit シリアル (EEPROM) ----
+
+    /// DMA の開始。1 回の DMA が 1 つのコマンドなので、その長さからアドレスの幅が分かる。
+    pub(crate) fn eeprom_begin(&mut self, units: u32) {
+        match units {
+            9 | 73 => self.eeprom.addr_bits = 6,
+            17 | 81 => self.eeprom.addr_bits = 14,
+            _ => {}
+        }
+        self.eeprom.count = 0;
+    }
+
+    pub(crate) fn eeprom_read(&mut self) -> u16 {
+        let Some((base, pos)) = self.eeprom.read else {
+            return 1; // 書き込み完了
+        };
+        self.eeprom.read = (pos < 67).then_some((base, pos + 1));
+        if pos < 4 {
+            return 0;
+        }
+        let bit = pos as usize - 4;
+        (self.data[base + bit / 8] >> (7 - bit % 8)) as u16 & 1
+    }
+
+    pub(crate) fn eeprom_write(&mut self, val: u16) {
+        let e = &mut self.eeprom;
+        e.received = e.received << 1 | (val & 1) as u128;
+        e.count += 1;
+        // いちばん長いコマンドは 2 + 14 + 64 + 1 ビット
+        if !(2..=81).contains(&e.count) {
+            return;
+        }
+        let is_read = match (e.received >> (e.count - 2)) as u8 & 3 {
+            0b11 => true,
+            0b10 => false,
+            _ => return,
+        };
+        let data_bits = if is_read { 0 } else { 64 };
+        if e.count != 2 + e.addr_bits + data_bits + 1 {
+            return;
+        }
+        e.count = 0;
+        // アドレスは 8 バイト単位。8KB の 14bit は下位 10bit だけが有効
+        let block = (e.received >> (data_bits + 1)) as usize & ((1 << e.addr_bits.min(10)) - 1);
+        let base = block * 8;
+        if is_read {
+            e.read = Some((base, 0));
+        } else {
+            let data = (e.received >> 1) as u64;
+            self.data[base..base + 8].copy_from_slice(&data.to_be_bytes());
+            self.dirty = true;
+        }
+    }
+}

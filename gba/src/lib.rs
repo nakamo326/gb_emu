@@ -3,15 +3,29 @@
 //! gb-core と同様に no_std（+alloc）で、プラットフォーム非依存。
 //! ホスト側は [`gba::Gba`] を生成し、`run_frame()` → framebuffer 描画 →
 //! `set_keys()` のループを回す。
+//!
+//! # 分かっていて再現しないもの
+//!
+//! - **命令と DMA にかかる時間**: 命令はほぼ一律 3 サイクル、DMA は 0 サイクルとする。ウェイト
+//!   ステートまで数えると実行する命令が増え、Teensy の 1 フレームの予算に収まらない
+//! - **通信ケーブルとワイヤレスアダプタ**: SIO のレジスタは 0 が読め、割り込みも起きない
+//! - **先読みした命令**: 次の命令を書き換えると、書き換えた後の命令を実行する。jsmolka の
+//!   `nes.gba` が調べる動作で、ファミコンミニの一部が使うとされる。判定を足すと、すべての
+//!   ストア命令が遅くなる
+//! - **DMA3 の映像キャプチャ**と、太陽・ジャイロなど時計以外のカートリッジの部品
 
 #![cfg_attr(not(test), no_std)]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub mod apu;
 pub mod bus;
 pub mod cpu;
 pub mod dma;
 pub mod gba;
 pub mod ppu;
+#[cfg(feature = "alloc")]
+pub mod rtc;
+pub mod save;
 pub mod timer;

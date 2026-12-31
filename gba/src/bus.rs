@@ -10,7 +10,8 @@
 //! | 0x06000000- | VRAM 96KB (ミラー) |
 //! | 0x07000000- | OAM 1KB (ミラー) |
 //! | 0x08000000-0x0DFFFFFF | ROM (最大 32MB) |
-//! | 0x0E000000- | SRAM 64KB (8bit バス) |
+//! | 0x0D000000- | EEPROM (1bit シリアル、ROM の末尾と重なる) |
+//! | 0x0E000000- | SRAM / Flash (8bit バス) |
 
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
@@ -19,28 +20,29 @@ use alloc::vec;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
+use crate::apu::Apu;
 use crate::dma::Dma;
 #[cfg(not(feature = "alloc"))]
 use crate::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
 #[cfg(all(not(feature = "alloc"), not(feature = "scanline-only")))]
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::ppu::Ppu;
+#[cfg(feature = "alloc")]
+use crate::rtc::Rtc;
+use crate::save::{Backup, SaveBuf, SaveKind};
 use crate::timer::Timers;
 
 pub const BIOS_SIZE: usize = 0x4000;
 pub const EWRAM_SIZE: usize = 0x4_0000;
 pub const IWRAM_SIZE: usize = 0x8000;
-pub const SRAM_SIZE: usize = 0x1_0000;
+/// 16MB を超える ROM で、EEPROM が見え始めるオフセット
+const EEPROM_TOP: usize = 0x1FF_FF00;
+pub use crate::save::SAVE_SIZE;
 
 #[cfg(feature = "alloc")]
 type RamBuf<const N: usize> = Box<[u8; N]>;
 #[cfg(not(feature = "alloc"))]
 type RamBuf<const N: usize> = &'static mut [u8; N];
-
-#[cfg(feature = "alloc")]
-type SramBuf = Box<[u8]>;
-#[cfg(not(feature = "alloc"))]
-type SramBuf = &'static mut [u8; SRAM_SIZE];
 
 #[cfg(feature = "alloc")]
 type RomBuf = Vec<u8>;
@@ -56,7 +58,7 @@ type BiosBuf = &'static [u8];
 ///
 /// Teensy 4.1 等のマルチ階層 SRAM を想定し、領域ごとに異なるリンカセクションへ配置できる:
 /// - **DTCM (ゼロウェイト, 計 130 KB)**: `iwram` (32KB) + `vram` (96KB) + `palette` (1KB) + `oam` (1KB)
-/// - **OCRAM2 (`.dmamem`, 計 320 KB)**: `ewram` (256KB) + `sram` (64KB)
+/// - **OCRAM2 (`.dmamem`, 計 384 KB)**: `ewram` (256KB) + `save` (128KB)
 /// - **PSRAM / Flash (`&'static [u8]`)**: `rom` (最大 32MB)
 #[cfg(not(feature = "alloc"))]
 pub struct GbaMemory {
@@ -70,8 +72,8 @@ pub struct GbaMemory {
     pub oam: &'static mut [u8; OAM_SIZE],
     /// 256KB External Work RAM（OCRAM2 配置推奨）
     pub ewram: &'static mut [u8; EWRAM_SIZE],
-    /// 64KB セーブ SRAM（OCRAM2 配置推奨、初期値 0xFF 推奨）
-    pub sram: &'static mut [u8; SRAM_SIZE],
+    /// セーブメモリ（OCRAM2 配置推奨）。初期値は 0xFF
+    pub save: &'static mut [u8; SAVE_SIZE],
     /// 240x160 フレームバッファ（`scanline-only` 無効時のみ必要、76.8KB）
     #[cfg(not(feature = "scanline-only"))]
     pub framebuffer: &'static mut [u16; WIDTH * HEIGHT],
@@ -82,11 +84,13 @@ pub struct Bus {
     ewram: RamBuf<EWRAM_SIZE>,
     iwram: RamBuf<IWRAM_SIZE>,
     pub rom: RomBuf,
-    pub sram: SramBuf,
-    /// SRAM に書き込みがあった（ホストのセーブファイル永続化判定用）
-    pub sram_dirty: bool,
+    pub backup: Backup,
+    /// カートリッジの時計。確保なしの構成では ROM を書き換えられないので、対応しない
+    #[cfg(feature = "alloc")]
+    pub rtc: Option<Rtc>,
 
     pub ppu: Ppu,
+    pub apu: Apu,
     pub dma: Dma,
     pub timers: Timers,
 
@@ -104,8 +108,8 @@ pub struct Bus {
     pub(crate) pending_cycles: u32,
     /// バッチ実行中に即時同期が必要な I/O 書き込み（DMA/Timer/IRQ/HALT）が起きたフラグ
     pub(crate) batch_break: bool,
-    /// APU 未実装のためサウンドレジスタ (0x60-0xAF) は RAM バッキングで代用
-    sound_regs: [u8; 0x50],
+    /// 読むたびに値が変わりうるもの（タイマーと EEPROM）を読んだ
+    pub(crate) volatile_read: bool,
 }
 
 #[inline(always)]
@@ -142,7 +146,7 @@ impl Bus {
             bios,
             vec![0u8; EWRAM_SIZE].into_boxed_slice().try_into().unwrap(),
             vec![0u8; IWRAM_SIZE].into_boxed_slice().try_into().unwrap(),
-            vec![0xFFu8; SRAM_SIZE].into_boxed_slice(),
+            vec![0xFFu8; SAVE_SIZE].into_boxed_slice(),
             Ppu::new(),
         )
     }
@@ -157,25 +161,38 @@ impl Bus {
             #[cfg(not(feature = "scanline-only"))]
             mem.framebuffer,
         );
-        Self::from_parts(rom, bios, mem.ewram, mem.iwram, mem.sram, ppu)
+        Self::from_parts(rom, bios, mem.ewram, mem.iwram, mem.save, ppu)
     }
 
     fn from_parts(
-        rom: RomBuf,
+        mut rom: RomBuf,
         bios: Option<BiosBuf>,
         ewram: RamBuf<EWRAM_SIZE>,
         iwram: RamBuf<IWRAM_SIZE>,
-        sram: SramBuf,
+        save: SaveBuf,
         ppu: Ppu,
     ) -> Self {
+        let kind = SaveKind::detect(&rom);
+        if kind == SaveKind::Eeprom && rom.len() > EEPROM_TOP {
+            // 32MB の ROM の末尾は EEPROM に隠れる。切り詰めておけば、ROM の読み出しは範囲の
+            // 判定だけで済む
+            #[cfg(feature = "alloc")]
+            rom.truncate(EEPROM_TOP);
+            #[cfg(not(feature = "alloc"))]
+            {
+                rom = &rom[..EEPROM_TOP];
+            }
+        }
         Self {
+            #[cfg(feature = "alloc")]
+            rtc: Rtc::detect(&rom),
             bios,
             ewram,
             iwram,
             rom,
-            sram,
-            sram_dirty: false,
+            backup: Backup::new(save, kind),
             ppu,
+            apu: Apu::new(),
             dma: Dma::new(),
             timers: Timers::new(),
             keys: 0,
@@ -188,7 +205,7 @@ impl Bus {
             halt_request: false,
             pending_cycles: 0,
             batch_break: false,
-            sound_regs: [0; 0x50],
+            volatile_read: false,
         }
     }
 
@@ -198,7 +215,28 @@ impl Bus {
         let cyc = self.pending_cycles;
         if cyc != 0 {
             self.pending_cycles = 0;
-            self.if_ |= self.timers.step(cyc);
+            self.step_timers(cyc);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn step_timers(&mut self, cycles: u32) {
+        self.if_ |= self.timers.step(cycles);
+        if self.timers.overflows != [0; 2] {
+            self.advance_direct_sound();
+        }
+    }
+
+    fn advance_direct_sound(&mut self) {
+        for (timer, n) in core::mem::take(&mut self.timers.overflows).into_iter().enumerate() {
+            for _ in 0..n {
+                let refill = self.apu.timer_overflow(timer);
+                for fifo in 0..2 {
+                    if refill & 1 << fifo != 0 {
+                        self.dma.trigger_fifo(fifo);
+                    }
+                }
+            }
         }
     }
 
@@ -298,6 +336,13 @@ impl Bus {
         }
     }
 
+    /// 16MB 以下の ROM では 0x0D000000 から、それより大きければ末尾の 256 バイトに EEPROM が見える。
+    fn is_eeprom(&self, addr: u32) -> bool {
+        self.backup.kind() == SaveKind::Eeprom
+            && addr >> 24 == 0x0D
+            && (self.rom.len() <= 0x100_0000 || addr as usize & 0x1FF_FFFF >= EEPROM_TOP)
+    }
+
     #[cold]
     fn read_rom_oob8(&self, addr: u32) -> u8 {
         // ROM 範囲外はオープンバス: アドレスの半語値が読める
@@ -321,7 +366,7 @@ impl Bus {
             0x5 => self.ppu.palette[addr as usize & 0x3FF],
             0x6 => self.ppu.vram[vram_index(addr)],
             0x7 => self.ppu.oam[addr as usize & 0x3FF],
-            0xE | 0xF => self.sram[addr as usize & (SRAM_SIZE - 1)],
+            0xE | 0xF => self.backup.read(addr),
             _ => 0,
         }
     }
@@ -351,6 +396,10 @@ impl Bus {
 
     #[cold]
     fn read_rom_oob16(&mut self, addr: u32) -> u16 {
+        if self.is_eeprom(addr) {
+            self.volatile_read = true;
+            return self.backup.eeprom_read();
+        }
         self.read8(addr) as u16 | (self.read8(addr + 1) as u16) << 8
     }
 
@@ -372,7 +421,7 @@ impl Bus {
             0x7 => read_le16(&*self.ppu.oam, addr as usize & 0x3FE),
             // SRAM は 8bit バス: 1 バイトを読み 2 バイトに複製して返す
             0xE | 0xF => {
-                let b = self.sram[raw_addr as usize & (SRAM_SIZE - 1)] as u16;
+                let b = self.backup.read(raw_addr) as u16;
                 b | (b << 8)
             }
             _ => 0,
@@ -434,7 +483,7 @@ impl Bus {
             0x6 => read_le32(&*self.ppu.vram, vram_index(addr)),
             0x7 => read_le32(&*self.ppu.oam, addr as usize & 0x3FC),
             // SRAM は 8bit バス: 1 バイトを読み 4 バイトに複製して返す
-            0xE | 0xF => (self.sram[raw_addr as usize & (SRAM_SIZE - 1)] as u32) * 0x0101_0101,
+            0xE | 0xF => (self.backup.read(raw_addr) as u32) * 0x0101_0101,
             _ => 0,
         }
     }
@@ -471,10 +520,7 @@ impl Bus {
             }
             // OAM へのバイト書き込みは無視される
             0x7 => {}
-            0xE | 0xF => {
-                self.sram[addr as usize & (SRAM_SIZE - 1)] = val;
-                self.sram_dirty = true;
-            }
+            0xE | 0xF => self.backup.write(addr, val),
             _ => {}
         }
     }
@@ -506,11 +552,17 @@ impl Bus {
             0x5 => self.ppu.write_palette16(addr as usize, val),
             0x6 => write_le16(&mut *self.ppu.vram, vram_index(addr), val),
             0x7 => write_le16(&mut *self.ppu.oam, addr as usize & 0x3FE, val),
-            // SRAM は 8bit バス: raw_addr の下位 1bit で選択した 1 バイトだけを非アラインアドレスへ書く
-            0xE | 0xF => {
-                self.sram[raw_addr as usize & (SRAM_SIZE - 1)] = (val >> ((raw_addr & 1) * 8)) as u8;
-                self.sram_dirty = true;
+            0x8..=0xD if self.is_eeprom(addr) => self.backup.eeprom_write(val),
+            // 読み出し側に判定を足すと ROM の読み出しがすべて遅くなるので、ROM の中身を書き換える
+            #[cfg(feature = "alloc")]
+            0x8 => {
+                if let Some(rtc) = &mut self.rtc {
+                    rtc.write(addr as usize & 0xFF_FFFF, val);
+                    self.rom[0xC4..0xCA].copy_from_slice(&rtc.rom_bytes());
+                }
             }
+            // SRAM は 8bit バス: raw_addr の下位 1bit で選択した 1 バイトだけを非アラインアドレスへ書く
+            0xE | 0xF => self.backup.write(raw_addr, (val >> ((raw_addr & 1) * 8)) as u8),
             _ => {}
         }
     }
@@ -550,9 +602,10 @@ impl Bus {
             0x6 => write_le32(&mut *self.ppu.vram, vram_index(addr), val),
             0x7 => write_le32(&mut *self.ppu.oam, addr as usize & 0x3FC, val),
             // SRAM は 8bit バス: raw_addr の下位 2bit で選択した 1 バイトだけを非アラインアドレスへ書く
-            0xE | 0xF => {
-                self.sram[raw_addr as usize & (SRAM_SIZE - 1)] = (val >> ((raw_addr & 3) * 8)) as u8;
-                self.sram_dirty = true;
+            0xE | 0xF => self.backup.write(raw_addr, (val >> ((raw_addr & 3) * 8)) as u8),
+            0x8 => {
+                self.write16_slow(addr, val as u16);
+                self.write16_slow(addr + 2, (val >> 16) as u16);
             }
             _ => {}
         }
@@ -562,12 +615,10 @@ impl Bus {
         let off = (addr & 0x3FF) as usize;
         match off {
             0x000..=0x056 => self.ppu.read_io(off),
-            0x060..=0x0AE => {
-                let i = off - 0x60;
-                self.sound_regs[i] as u16 | (self.sound_regs[i + 1] as u16) << 8
-            }
+            0x060..=0x0AE => self.apu.read_io(off),
             0x0B0..=0x0DE => self.dma.read_io(off),
             0x100..=0x10E => {
+                self.volatile_read = true;
                 self.flush_timers();
                 self.timers.read_io(off)
             }
@@ -588,15 +639,7 @@ impl Bus {
         let off = (addr & 0x3FF) as usize;
         match off {
             0x000..=0x056 => self.ppu.write_io(off, val, mask),
-            0x060..=0x0AE => {
-                let i = off - 0x60;
-                if mask & 0x00FF != 0 {
-                    self.sound_regs[i] = val as u8;
-                }
-                if mask & 0xFF00 != 0 {
-                    self.sound_regs[i + 1] = (val >> 8) as u8;
-                }
-            }
+            0x060..=0x0AE => self.apu.write_io(off, val, mask),
             0x0B0..=0x0DE => {
                 self.dma.write_io(off, val, mask);
                 if self.dma.pending_mask != 0 {
@@ -661,12 +704,19 @@ impl Bus {
             self.dma.clear_pending(idx);
             let mut ch = self.dma.ch[idx];
             let ctrl = ch.cnt;
-            let unit: u32 = if ctrl & 0x0400 != 0 { 4 } else { 2 };
-            let dst_step = step_of((ctrl >> 5) & 3, unit);
+            let fifo = ch.is_fifo(idx);
+            if fifo {
+                ch.remaining = 4;
+            }
+            let unit: u32 = if fifo || ctrl & 0x0400 != 0 { 4 } else { 2 };
+            let dst_step = if fifo { 0 } else { step_of((ctrl >> 5) & 3, unit) };
             let src_step = step_of((ctrl >> 7) & 3, unit);
             let mut src = ch.src & !(unit - 1);
             let mut dst = ch.dst & !(unit - 1);
             let bytes = ch.remaining as usize * unit as usize;
+            if self.is_eeprom(dst) {
+                self.backup.eeprom_begin(ch.remaining);
+            }
 
             if src_step == unit as i32
                 && dst_step == unit as i32

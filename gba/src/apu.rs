@@ -1,0 +1,644 @@
+//! APU。GB 由来の PSG 4 音と、DMA で波形を送る Direct Sound 2 音を 32768Hz で合成する。
+//!
+//! 32768Hz は SOUNDBIAS の既定値で実機が DAC へ出すレートで、1 サンプルは 512 サイクルになる。
+//! ほかのレートを選んでも 32768Hz で出す。
+//!
+//! 時間は CPU の命令の束の境目でまとめて進むので、レジスタへの書き込みが効く時刻は
+//! 最大で束の長さ（1000 サイクルほど = 2 サンプル）ずれる。Direct Sound の再生は
+//! タイマーのオーバーフローが束の境目になるので、ずれない。
+
+use core::mem::replace;
+
+pub const SAMPLE_RATE: u32 = 32_768;
+const CYCLES_PER_SAMPLE: u32 = crate::gba::CLOCK_HZ / SAMPLE_RATE;
+/// 溜めておけるサンプル数。1 フレームは約 549 サンプル
+const BUFFER_LEN: usize = 1024;
+/// 長さ・エンベロープ・スイープを数える 512Hz のフレームシーケンサの周期
+const SAMPLES_PER_SEQUENCER_STEP: u32 = SAMPLE_RATE / 512;
+
+/// 合成の途中で小数を残すための倍率
+const PSG_SCALE: i32 = 16;
+
+/// デューティ比ごとの 8 ステップの波形
+const DUTY: [u8; 4] = [0b0000_0001, 0b0000_0011, 0b0000_1111, 0b0011_1111];
+
+#[derive(Default, Clone, Copy)]
+struct Length {
+    remaining: u16,
+    enabled: bool,
+}
+
+impl Length {
+    /// 256Hz ごとに呼ぶ。鳴り終わったら true を返す。
+    fn tick(&mut self) -> bool {
+        if !self.enabled || self.remaining == 0 {
+            return false;
+        }
+        self.remaining -= 1;
+        self.remaining == 0
+    }
+
+    fn trigger(&mut self, max: u16) {
+        if self.remaining == 0 {
+            self.remaining = max;
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Envelope {
+    /// NRx2 (bit0-2: 周期、bit3: 増加、bit4-7: 初期音量)
+    reg: u8,
+    volume: u8,
+    timer: u8,
+}
+
+impl Envelope {
+    fn dac_on(&self) -> bool {
+        self.reg & 0xF8 != 0
+    }
+
+    fn trigger(&mut self) {
+        self.volume = self.reg >> 4;
+        self.timer = self.reg & 7;
+    }
+
+    /// 64Hz ごとに呼ぶ。
+    fn tick(&mut self) {
+        if self.timer == 0 {
+            return;
+        }
+        self.timer -= 1;
+        if self.timer == 0 {
+            if self.reg & 8 != 0 {
+                self.volume = (self.volume + 1).min(15);
+            } else {
+                self.volume = self.volume.saturating_sub(1);
+            }
+            self.timer = self.reg & 7;
+        }
+    }
+}
+
+/// 一定の周期で値が変わる音源の位相
+#[derive(Default, Clone, Copy)]
+struct Phase {
+    /// 次に値が変わるまでのサイクル数
+    left: u32,
+}
+
+impl Phase {
+    /// 1 サンプルの間の平均を [`PSG_SCALE`] 倍で返す。`level` は今の値を返し、`next` は次の値へ進める。
+    /// 平均にするのは、サンプルの途中の変化を丸めて高い音に雑音が乗るのを防ぐため。
+    #[inline]
+    fn average<S>(
+        &mut self,
+        period: u32,
+        state: &mut S,
+        level: impl Fn(&S) -> i32,
+        next: impl Fn(&mut S),
+    ) -> i32 {
+        let mut rest = CYCLES_PER_SAMPLE;
+        let mut sum = 0;
+        while self.left <= rest {
+            sum += level(state) * self.left as i32;
+            rest -= self.left;
+            self.left = period;
+            next(state);
+        }
+        sum += level(state) * rest as i32;
+        self.left -= rest;
+        sum / (CYCLES_PER_SAMPLE as i32 / PSG_SCALE)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Square {
+    on: bool,
+    duty: u8,
+    step: u8,
+    freq: u16,
+    phase: Phase,
+    length: Length,
+    env: Envelope,
+}
+
+impl Square {
+    fn period(&self) -> u32 {
+        (2048 - self.freq as u32) * 16
+    }
+
+    fn trigger(&mut self) {
+        self.length.trigger(64);
+        self.env.trigger();
+        self.phase.left = self.period();
+        self.on = self.env.dac_on();
+    }
+
+    /// `±15 * PSG_SCALE`
+    fn sample(&mut self) -> i32 {
+        if !self.on {
+            return 0;
+        }
+        let volume = self.env.volume as i32;
+        let wave = DUTY[self.duty as usize];
+        self.phase.average(
+            self.period(),
+            &mut self.step,
+            |&step| if wave >> step & 1 != 0 { volume } else { -volume },
+            |step| *step = (*step + 1) & 7,
+        )
+    }
+}
+
+/// CH1 の周波数スイープ
+#[derive(Default, Clone, Copy)]
+struct Sweep {
+    /// NR10 (bit0-2: シフト量、bit3: 減少、bit4-6: 周期)
+    reg: u8,
+    timer: u8,
+    enabled: bool,
+    shadow: u16,
+}
+
+impl Sweep {
+    fn period(&self) -> u8 {
+        match self.reg >> 4 & 7 {
+            0 => 8,
+            n => n,
+        }
+    }
+
+    /// 次の周波数。2047 を超えたら `None`
+    fn next_freq(&self) -> Option<u16> {
+        let delta = self.shadow >> (self.reg & 7);
+        let freq = if self.reg & 8 != 0 { self.shadow - delta } else { self.shadow + delta };
+        (freq < 2048).then_some(freq)
+    }
+
+    /// 音を止めるべきなら false を返す。
+    fn trigger(&mut self, freq: u16) -> bool {
+        self.shadow = freq;
+        self.timer = self.period();
+        self.enabled = self.reg & 0x77 != 0;
+        self.reg & 7 == 0 || self.next_freq().is_some()
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Wave {
+    on: bool,
+    /// NR30 (bit5: 2 バンク続けて鳴らす、bit6: バンク、bit7: 再生)
+    ctrl: u8,
+    /// NR32 (bit5-6: 音量、bit7: 75% に固定)
+    volume: u8,
+    /// 次に鳴らす桁 (0..64)。bit5 はバンクを表す
+    pos: u8,
+    freq: u16,
+    phase: Phase,
+    length: Length,
+    ram: [[u8; 16]; 2],
+}
+
+impl Wave {
+    fn trigger(&mut self) {
+        self.length.trigger(256);
+        self.phase.left = (2048 - self.freq as u32) * 8;
+        self.pos = self.first_pos();
+        self.on = self.ctrl & 0x80 != 0;
+    }
+
+    fn first_pos(&self) -> u8 {
+        (self.ctrl >> 6 & 1) << 5
+    }
+
+    /// CPU から見えるのは、再生に選んでいないほうのバンク
+    fn cpu_bank(&mut self) -> &mut [u8; 16] {
+        &mut self.ram[(!self.ctrl >> 6 & 1) as usize]
+    }
+
+    /// `±15 * PSG_SCALE`
+    fn sample(&mut self) -> i32 {
+        if !self.on {
+            return 0;
+        }
+        // 4 分率の音量
+        let volume = if self.volume & 0x80 != 0 { 3 } else { [0, 4, 2, 1][(self.volume >> 5 & 3) as usize] };
+        if volume == 0 {
+            return 0;
+        }
+        let ram = &self.ram;
+        let step_mask = if self.ctrl & 0x20 != 0 { 63 } else { 31 };
+        let avg = self.phase.average(
+            (2048 - self.freq as u32) * 8,
+            &mut self.pos,
+            |&pos| {
+                let byte = ram[(pos >> 5) as usize][(pos as usize & 31) >> 1];
+                let digit = if pos & 1 == 0 { byte >> 4 } else { byte & 0xF };
+                digit as i32 * 2 - 15
+            },
+            |pos| *pos = *pos & !step_mask | (*pos + 1) & step_mask,
+        );
+        avg * volume / 4
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Noise {
+    on: bool,
+    /// NR43 (bit0-2: 分周比、bit3: 7bit 幅、bit4-7: シフト量)
+    ctrl: u8,
+    lfsr: u16,
+    phase: Phase,
+    length: Length,
+    env: Envelope,
+}
+
+impl Noise {
+    fn period(&self) -> u32 {
+        let ratio = match self.ctrl & 7 {
+            0 => 32,
+            r => r as u32 * 64,
+        };
+        ratio << (self.ctrl >> 4)
+    }
+
+    fn trigger(&mut self) {
+        self.length.trigger(64);
+        self.env.trigger();
+        self.lfsr = if self.ctrl & 8 != 0 { 0x40 } else { 0x4000 };
+        self.phase.left = self.period();
+        self.on = self.env.dac_on();
+    }
+
+    /// `±15 * PSG_SCALE`
+    fn sample(&mut self) -> i32 {
+        if !self.on {
+            return 0;
+        }
+        let volume = self.env.volume as i32;
+        let tap = if self.ctrl & 8 != 0 { 0x60 } else { 0x6000 };
+        self.phase.average(
+            self.period(),
+            &mut self.lfsr,
+            |&x| if x & 1 != 0 { volume } else { -volume },
+            |x| {
+                let carry = *x & 1 != 0;
+                *x >>= 1;
+                if carry {
+                    *x ^= tap;
+                }
+            },
+        )
+    }
+}
+
+/// Direct Sound の 32 バイトの FIFO
+#[derive(Default, Clone, Copy)]
+struct Fifo {
+    data: [i8; 32],
+    head: u8,
+    len: u8,
+    /// 今出している値。空になっても最後の値を保つ
+    current: i8,
+}
+
+impl Fifo {
+    fn push(&mut self, val: u8) {
+        if self.len < 32 {
+            self.data[(self.head + self.len) as usize & 31] = val as i8;
+            self.len += 1;
+        }
+    }
+
+    /// 1 サンプル進め、補充が要れば true を返す。
+    fn pop(&mut self) -> bool {
+        if self.len > 0 {
+            self.current = self.data[self.head as usize];
+            self.head = (self.head + 1) & 31;
+            self.len -= 1;
+        }
+        self.len <= 16
+    }
+
+    fn reset(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
+pub struct Apu {
+    master_on: bool,
+    ch1: Square,
+    sweep: Sweep,
+    ch2: Square,
+    ch3: Wave,
+    ch4: Noise,
+    fifo: [Fifo; 2],
+    /// SOUNDCNT_L (PSG の左右の音量と出力先)
+    psg_mix: u16,
+    /// SOUNDCNT_H (PSG と Direct Sound の音量、Direct Sound の出力先とタイマー)
+    dma_mix: u16,
+    bias: u16,
+
+    cycles: u32,
+    sequencer_left: u32,
+    sequencer_step: u8,
+
+    buffer: [[i16; 2]; BUFFER_LEN],
+    buffered: usize,
+}
+
+impl Apu {
+    pub(crate) fn new() -> Self {
+        Self {
+            master_on: false,
+            ch1: Square::default(),
+            sweep: Sweep::default(),
+            ch2: Square::default(),
+            ch3: Wave::default(),
+            ch4: Noise::default(),
+            fifo: [Fifo::default(); 2],
+            psg_mix: 0,
+            dma_mix: 0,
+            bias: 0x200,
+            cycles: 0,
+            sequencer_left: SAMPLES_PER_SEQUENCER_STEP,
+            sequencer_step: 0,
+            buffer: [[0; 2]; BUFFER_LEN],
+            buffered: 0,
+        }
+    }
+
+    /// 溜まった `[左, 右]` のサンプル ([`SAMPLE_RATE`])。使ったら [`Apu::clear_samples`] を呼ぶ
+    pub fn samples(&self) -> &[[i16; 2]] {
+        &self.buffer[..self.buffered]
+    }
+
+    pub fn clear_samples(&mut self) {
+        self.buffered = 0;
+    }
+
+    #[inline]
+    pub(crate) fn step(&mut self, cycles: u32) {
+        self.cycles += cycles;
+        while self.cycles >= CYCLES_PER_SAMPLE {
+            self.cycles -= CYCLES_PER_SAMPLE;
+            self.emit_sample();
+        }
+    }
+
+    fn emit_sample(&mut self) {
+        let out = if self.master_on {
+            self.sequencer_left -= 1;
+            if self.sequencer_left == 0 {
+                self.sequencer_left = SAMPLES_PER_SEQUENCER_STEP;
+                self.tick_sequencer();
+            }
+            self.mix()
+        } else {
+            [0; 2]
+        };
+        // ホストが取り出さなければ、あふれた分は捨てる
+        if let Some(slot) = self.buffer.get_mut(self.buffered) {
+            *slot = out;
+            self.buffered += 1;
+        }
+    }
+
+    fn mix(&mut self) -> [i16; 2] {
+        let psg = [self.ch1.sample(), self.ch2.sample(), self.ch3.sample(), self.ch4.sample()];
+        // 0: 25%、1: 50%、2: 100%
+        let psg_shift = 2 - (self.dma_mix & 3).min(2) as u32;
+        let direct = [0, 1].map(|i| {
+            let full = self.dma_mix & 4 << i != 0;
+            self.fifo[i].current as i32 * PSG_SCALE * if full { 4 } else { 2 }
+        });
+        // SOUNDCNT_L と SOUNDCNT_H は、どちらも下位が右、上位が左
+        let side = |volume_shift: u32, enable_shift: u32, direct_shift: u32| {
+            let mut sum = 0;
+            for (n, &v) in psg.iter().enumerate() {
+                if self.psg_mix >> (enable_shift + n as u32) & 1 != 0 {
+                    sum += v;
+                }
+            }
+            // PSG は 1 音で最大 ±0x80、Direct Sound は ±0x200
+            let volume = (self.psg_mix >> volume_shift & 7) as i32 + 1;
+            sum = sum * volume >> psg_shift;
+            for (n, &v) in direct.iter().enumerate() {
+                if self.dma_mix >> (direct_shift + n as u32 * 4) & 1 != 0 {
+                    sum += v;
+                }
+            }
+            // DAC は 10bit で、はみ出すと頭打ちになる
+            (sum.clamp(-0x200 * PSG_SCALE, 0x200 * PSG_SCALE - 1) * (64 / PSG_SCALE)) as i16
+        };
+        [side(4, 12, 9), side(0, 8, 8)]
+    }
+
+    /// 512Hz ごとに呼ぶ。
+    fn tick_sequencer(&mut self) {
+        let step = self.sequencer_step;
+        self.sequencer_step = (step + 1) & 7;
+        if step & 1 == 0 {
+            self.ch1.on &= !self.ch1.length.tick();
+            self.ch2.on &= !self.ch2.length.tick();
+            self.ch3.on &= !self.ch3.length.tick();
+            self.ch4.on &= !self.ch4.length.tick();
+        }
+        if step & 3 == 2 {
+            self.tick_sweep();
+        }
+        if step == 7 {
+            self.ch1.env.tick();
+            self.ch2.env.tick();
+            self.ch4.env.tick();
+        }
+    }
+
+    fn tick_sweep(&mut self) {
+        if !self.sweep.enabled {
+            return;
+        }
+        self.sweep.timer -= 1;
+        if self.sweep.timer != 0 {
+            return;
+        }
+        self.sweep.timer = self.sweep.period();
+        if self.sweep.reg & 0x70 == 0 {
+            return;
+        }
+        match self.sweep.next_freq() {
+            Some(freq) if self.sweep.reg & 7 != 0 => {
+                self.sweep.shadow = freq;
+                self.ch1.freq = freq;
+                self.ch1.on &= self.sweep.next_freq().is_some();
+            }
+            Some(_) => {}
+            None => self.ch1.on = false,
+        }
+    }
+
+    /// タイマー 0 か 1 のオーバーフロー。DMA で補充すべき FIFO のビットマスクを返す。
+    pub(crate) fn timer_overflow(&mut self, timer: usize) -> u8 {
+        let mut refill = 0;
+        if self.master_on {
+            for (i, fifo) in self.fifo.iter_mut().enumerate() {
+                if (self.dma_mix >> (10 + i * 4) & 1) as usize == timer && fifo.pop() {
+                    refill |= 1 << i;
+                }
+            }
+        }
+        refill
+    }
+
+    pub(crate) fn read_io(&mut self, off: usize) -> u16 {
+        // 周波数や長さなど、書き込み専用のビットは 0 で読める
+        match off {
+            0x60 => self.sweep.reg as u16,
+            0x62 => (self.ch1.duty as u16) << 6 | (self.ch1.env.reg as u16) << 8,
+            0x64 => (self.ch1.length.enabled as u16) << 14,
+            0x68 => (self.ch2.duty as u16) << 6 | (self.ch2.env.reg as u16) << 8,
+            0x6C => (self.ch2.length.enabled as u16) << 14,
+            0x70 => self.ch3.ctrl as u16,
+            0x72 => (self.ch3.volume as u16) << 8,
+            0x74 => (self.ch3.length.enabled as u16) << 14,
+            0x78 => (self.ch4.env.reg as u16) << 8,
+            0x7C => self.ch4.ctrl as u16 | (self.ch4.length.enabled as u16) << 14,
+            0x80 => self.psg_mix,
+            0x82 => self.dma_mix,
+            0x84 => {
+                (self.master_on as u16) << 7
+                    | (self.ch4.on as u16) << 3
+                    | (self.ch3.on as u16) << 2
+                    | (self.ch2.on as u16) << 1
+                    | self.ch1.on as u16
+            }
+            0x88 => self.bias,
+            0x90..=0x9E => {
+                let bank = self.ch3.cpu_bank();
+                u16::from_le_bytes([bank[off - 0x90], bank[off - 0x8F]])
+            }
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn write_io(&mut self, off: usize, val: u16, mask: u16) {
+        let [lo, hi] = val.to_le_bytes();
+        if mask & 0x00FF != 0 {
+            self.write_byte(off, lo);
+        }
+        if mask & 0xFF00 != 0 {
+            self.write_byte(off + 1, hi);
+        }
+    }
+
+    fn write_byte(&mut self, off: usize, val: u8) {
+        if !self.master_on && off < 0x82 {
+            return; // 電源が切れている間、PSG のレジスタは書けない
+        }
+        let low = |freq: u16| freq & 0x700 | val as u16;
+        let high = |freq: u16| freq & 0xFF | (val as u16 & 7) << 8;
+        let trigger = val & 0x80 != 0;
+        let length_enabled = val & 0x40 != 0;
+        match off {
+            0x60 => self.sweep.reg = val & 0x7F,
+            0x62 | 0x68 => {
+                let ch = if off == 0x62 { &mut self.ch1 } else { &mut self.ch2 };
+                ch.duty = val >> 6;
+                ch.length.remaining = 64 - (val as u16 & 63);
+            }
+            0x63 | 0x69 => {
+                let ch = if off == 0x63 { &mut self.ch1 } else { &mut self.ch2 };
+                ch.env.reg = val;
+                ch.on &= ch.env.dac_on();
+            }
+            0x64 => self.ch1.freq = low(self.ch1.freq),
+            0x65 => {
+                self.ch1.freq = high(self.ch1.freq);
+                self.ch1.length.enabled = length_enabled;
+                if trigger {
+                    self.ch1.trigger();
+                    self.ch1.on &= self.sweep.trigger(self.ch1.freq);
+                }
+            }
+            0x6C => self.ch2.freq = low(self.ch2.freq),
+            0x6D => {
+                self.ch2.freq = high(self.ch2.freq);
+                self.ch2.length.enabled = length_enabled;
+                if trigger {
+                    self.ch2.trigger();
+                }
+            }
+            0x70 => {
+                let old = replace(&mut self.ch3.ctrl, val & 0xE0);
+                if (old ^ val) & 0x40 != 0 {
+                    // 鳴らしている間にバンクを替えて、次の波形へ切り替える
+                    self.ch3.pos ^= 0x20;
+                }
+                self.ch3.on &= val & 0x80 != 0;
+            }
+            0x72 => self.ch3.length.remaining = 256 - val as u16,
+            0x73 => self.ch3.volume = val & 0xE0,
+            0x74 => self.ch3.freq = low(self.ch3.freq),
+            0x75 => {
+                self.ch3.freq = high(self.ch3.freq);
+                self.ch3.length.enabled = length_enabled;
+                if trigger {
+                    self.ch3.trigger();
+                }
+            }
+            0x78 => self.ch4.length.remaining = 64 - (val as u16 & 63),
+            0x79 => {
+                self.ch4.env.reg = val;
+                self.ch4.on &= self.ch4.env.dac_on();
+            }
+            0x7C => self.ch4.ctrl = val,
+            0x7D => {
+                self.ch4.length.enabled = length_enabled;
+                if trigger {
+                    self.ch4.trigger();
+                }
+            }
+            0x80 => self.psg_mix = self.psg_mix & 0xFF00 | (val & 0x77) as u16,
+            0x81 => self.psg_mix = self.psg_mix & 0x00FF | (val as u16) << 8,
+            0x82 => self.dma_mix = self.dma_mix & 0xFF00 | (val & 0x0F) as u16,
+            0x83 => {
+                self.dma_mix = self.dma_mix & 0x00FF | (val as u16 & 0x77) << 8;
+                if val & 0x08 != 0 {
+                    self.fifo[0].reset();
+                }
+                if val & 0x80 != 0 {
+                    self.fifo[1].reset();
+                }
+            }
+            0x84 => {
+                let on = val & 0x80 != 0;
+                if self.master_on && !on {
+                    self.power_off();
+                }
+                self.master_on = on;
+            }
+            0x88 => self.bias = self.bias & 0xFF00 | (val & 0xFE) as u16,
+            0x89 => self.bias = self.bias & 0x00FF | (val as u16 & 0xC3) << 8,
+            0x90..=0x9F => self.ch3.cpu_bank()[off - 0x90] = val,
+            0xA0..=0xA3 => self.fifo[0].push(val),
+            0xA4..=0xA7 => self.fifo[1].push(val),
+            _ => {}
+        }
+    }
+
+    /// 電源を切ると PSG のレジスタは 0 に戻る。波形 RAM と SOUNDCNT_H は残る。
+    fn power_off(&mut self) {
+        let ram = self.ch3.ram;
+        self.ch1 = Square::default();
+        self.sweep = Sweep::default();
+        self.ch2 = Square::default();
+        self.ch3 = Wave { ram, ..Wave::default() };
+        self.ch4 = Noise::default();
+        self.fifo = [Fifo::default(); 2];
+        self.psg_mix = 0;
+        self.sequencer_step = 0;
+        self.sequencer_left = SAMPLES_PER_SEQUENCER_STEP;
+    }
+}

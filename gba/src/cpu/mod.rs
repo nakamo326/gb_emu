@@ -5,6 +5,7 @@
 //! （S/N サイクルやウェイトステートは区別しない）。
 
 mod arm;
+mod idle;
 pub(crate) mod swi;
 mod thumb;
 
@@ -258,7 +259,7 @@ impl Cpu {
     /// Thumb/ARM モード分離＋ローカル `pc` 保持のタイトなループで命令を連続実行する。
     /// 挙動は [`Cpu::step`] の繰り返しと完全一致する。
     pub fn run_batch(&mut self, bus: &mut Bus, budget: u32) -> u32 {
-        let mut elapsed = 0u32;
+        let mut elapsed = self.skip_idle_loop(bus, budget);
         while elapsed < budget && !bus.batch_break && !self.halted {
             if self.hle_bios && self.regs[15] == HLE_IRQ_RETURN {
                 self.hle_irq_return(bus);

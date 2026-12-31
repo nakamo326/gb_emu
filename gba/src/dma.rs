@@ -1,7 +1,6 @@
 //! DMA 4 チャンネル。レジスタ管理とトリガー判定のみを持ち、
 //! 実際の転送はバス全体へアクセスできる [`crate::bus::Bus::dma_service`] が行う。
-
-/// サウンド FIFO DMA（タイミング 3）は APU 未実装のため起動しない。
+//! DMA3 の映像キャプチャ（タイミング 3）は起動しない。
 
 #[derive(Default, Clone, Copy)]
 pub struct Channel {
@@ -16,6 +15,13 @@ pub struct Channel {
     pub dst: u32,
     pub remaining: u32,
     pub pending: bool,
+}
+
+impl Channel {
+    /// Direct Sound の FIFO への転送か。語数と幅の設定によらず、4 ワードを同じ番地へ送る
+    pub(crate) fn is_fifo(&self, idx: usize) -> bool {
+        matches!(idx, 1 | 2) && self.cnt >> 12 & 3 == 3
+    }
 }
 
 pub struct Dma {
@@ -41,6 +47,17 @@ impl Dma {
     pub fn trigger(&mut self, timing: u16) {
         for (idx, ch) in self.ch.iter_mut().enumerate() {
             if ch.cnt & 0x8000 != 0 && (ch.cnt >> 12) & 3 == timing {
+                ch.pending = true;
+                self.pending_mask |= 1 << idx;
+            }
+        }
+    }
+
+    /// `fifo` (0: A、1: B) を宛先にした Direct Sound 用の DMA1/2 を起動する。
+    pub fn trigger_fifo(&mut self, fifo: usize) {
+        for idx in 1..=2 {
+            let ch = &mut self.ch[idx];
+            if ch.is_fifo(idx) && ch.cnt & 0x8000 != 0 && ch.dst == 0x0400_00A0 + fifo as u32 * 4 {
                 ch.pending = true;
                 self.pending_mask |= 1 << idx;
             }
