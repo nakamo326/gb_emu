@@ -128,3 +128,21 @@ impl Timers {
         }
     }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use crate::test_util::{setup, step_gba};
+
+    #[test]
+    fn timer_overflow_irq() {
+        let mut gba = setup(&[0xE1A0_0000; 64]);
+        // タイマー0: リロード 0xFFF0、プリスケーラ 1、IRQ 有効
+        gba.bus.write16(0x0400_0100, 0xFFF0);
+        gba.bus.write16(0x0400_0102, 0x00C0);
+        // 0x10 = 16 サイクルでオーバーフロー
+        for _ in 0..16 {
+            step_gba(&mut gba);
+        }
+        assert_ne!(gba.bus.if_ & 0x08, 0);
+    }
+}

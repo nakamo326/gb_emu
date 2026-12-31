@@ -29,3 +29,15 @@ pub mod ppu;
 pub mod rtc;
 pub mod save;
 pub mod timer;
+
+// 単体テストは各ソースの `mod tests` にあり、ここに並べるのは全体を通すテスト
+#[cfg(all(test, feature = "alloc", not(feature = "scanline-only")))]
+mod fuzz_tests;
+#[cfg(all(test, not(feature = "alloc")))]
+mod no_alloc_tests;
+#[cfg(all(test, feature = "alloc"))]
+mod reference_tests;
+#[cfg(all(test, feature = "alloc"))]
+mod suite_tests;
+#[cfg(all(test, feature = "alloc"))]
+mod test_util;

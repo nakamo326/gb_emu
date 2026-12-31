@@ -915,3 +915,153 @@ impl Cpu {
         }
     }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use crate::cpu::{FLAG_C, FLAG_N, FLAG_V, FLAG_Z, MODE_IRQ};
+    use crate::test_util::{IWRAM, setup, step};
+
+    #[test]
+    fn arm_mov_imm_flags() {
+        // MOVS r0, #0 / MOV r1, #0xFF000000 (0xFF ror 8)
+        let mut gba = setup(&[0xE3B0_0000, 0xE3A0_14FF]);
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.regs[0], 0);
+        assert_ne!(gba.cpu.cpsr & FLAG_Z, 0);
+        assert_eq!(gba.cpu.regs[1], 0xFF00_0000);
+    }
+
+    #[test]
+    fn arm_add_sub_flags() {
+        // ADDS r1, r0, r0 (r0=0xFF000000): C=1, N=1, V=0
+        let mut gba = setup(&[0xE090_1000, 0xE150_0000]); // ADDS / CMP r0, r0
+        gba.cpu.regs[0] = 0xFF00_0000;
+        step(&mut gba, 1);
+        assert_eq!(gba.cpu.regs[1], 0xFE00_0000);
+        assert_ne!(gba.cpu.cpsr & FLAG_C, 0);
+        assert_ne!(gba.cpu.cpsr & FLAG_N, 0);
+        assert_eq!(gba.cpu.cpsr & FLAG_V, 0);
+        step(&mut gba, 1); // CMP r0, r0: Z=1, C=1 (ボローなし)
+        assert_ne!(gba.cpu.cpsr & FLAG_Z, 0);
+        assert_ne!(gba.cpu.cpsr & FLAG_C, 0);
+    }
+
+    #[test]
+    fn arm_overflow_flag() {
+        // ADDS r2, r0, r1 (0x7FFFFFFF + 1): V=1
+        let mut gba = setup(&[0xE090_2001]);
+        gba.cpu.regs[0] = 0x7FFF_FFFF;
+        gba.cpu.regs[1] = 1;
+        step(&mut gba, 1);
+        assert_eq!(gba.cpu.regs[2], 0x8000_0000);
+        assert_ne!(gba.cpu.cpsr & FLAG_V, 0);
+        assert_eq!(gba.cpu.cpsr & FLAG_C, 0);
+    }
+
+    #[test]
+    fn arm_shifter_lsr32() {
+        // MOVS r1, r0, LSR #0 は LSR #32: 結果 0、C = bit31
+        let mut gba = setup(&[0xE1B0_1020]);
+        gba.cpu.regs[0] = 0x8000_0000;
+        step(&mut gba, 1);
+        assert_eq!(gba.cpu.regs[1], 0);
+        assert_ne!(gba.cpu.cpsr & FLAG_Z, 0);
+        assert_ne!(gba.cpu.cpsr & FLAG_C, 0);
+    }
+
+    #[test]
+    fn arm_ldr_unaligned_rotate() {
+        // LDR r0, [r1] (r1 = +1 の非アライン): ワードが右ローテートされて読める
+        let mut gba = setup(&[0xE591_0000]);
+        gba.bus.write32(IWRAM + 0x100, 0x1122_3344);
+        gba.cpu.regs[1] = IWRAM + 0x101;
+        step(&mut gba, 1);
+        assert_eq!(gba.cpu.regs[0], 0x4411_2233);
+    }
+
+    #[test]
+    fn arm_str_ldrb() {
+        // STR r0, [r1, #4]! / LDRB r2, [r1], #1
+        let mut gba = setup(&[0xE5A1_0004, 0xE4D1_2001]);
+        gba.cpu.regs[0] = 0xAABB_CCDD;
+        gba.cpu.regs[1] = IWRAM + 0x200;
+        step(&mut gba, 2);
+        assert_eq!(gba.bus.read32(IWRAM + 0x204), 0xAABB_CCDD);
+        assert_eq!(gba.cpu.regs[2], 0xDD);
+        assert_eq!(gba.cpu.regs[1], IWRAM + 0x205); // ポストインクリメント
+    }
+
+    #[test]
+    fn arm_ldrh_ldrsb() {
+        // LDRH r0, [r1] / LDRSB r2, [r1]
+        let mut gba = setup(&[0xE1D1_00B0, 0xE1D1_20D0]);
+        gba.bus.write16(IWRAM + 0x300, 0x80FE);
+        gba.cpu.regs[1] = IWRAM + 0x300;
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.regs[0], 0x80FE);
+        assert_eq!(gba.cpu.regs[2], 0xFFFF_FFFE); // 0xFE の符号拡張
+    }
+
+    #[test]
+    fn arm_stm_ldm() {
+        // STMIA r4!, {r0-r3} → LDMDB r4!, {r5-r8}
+        let mut gba = setup(&[0xE8A4_000F, 0xE934_01E0]);
+        for r in 0..4 {
+            gba.cpu.regs[r] = 0x10 + r as u32;
+        }
+        gba.cpu.regs[4] = IWRAM + 0x400;
+        step(&mut gba, 1);
+        assert_eq!(gba.cpu.regs[4], IWRAM + 0x410);
+        assert_eq!(gba.bus.read32(IWRAM + 0x400), 0x10);
+        assert_eq!(gba.bus.read32(IWRAM + 0x40C), 0x13);
+        step(&mut gba, 1);
+        assert_eq!(gba.cpu.regs[4], IWRAM + 0x400); // ライトバック
+        assert_eq!(gba.cpu.regs[5], 0x10);
+        assert_eq!(gba.cpu.regs[8], 0x13);
+    }
+
+    #[test]
+    fn arm_stm_with_base_in_list() {
+        // STMIA r4, {r0, r4} は書き戻さないので、格納される r4 も元の値
+        // STMIA r4!, {r0, r4} は r4 がリスト先頭でないので、書き戻し後の値
+        for (op, stored) in [(0xE884_0011, 0x400), (0xE8A4_0011, 0x408)] {
+            let mut gba = setup(&[op]);
+            gba.cpu.regs[4] = IWRAM + 0x400;
+            step(&mut gba, 1);
+            assert_eq!(gba.bus.read32(IWRAM + 0x404), IWRAM + stored);
+            assert_eq!(gba.cpu.regs[4], IWRAM + stored);
+        }
+    }
+
+    #[test]
+    fn arm_branch_link() {
+        // BL +4 (0x03000000 → 0x0300000C)
+        let mut gba = setup(&[0xEB00_0001]);
+        step(&mut gba, 1);
+        assert_eq!(gba.cpu.regs[15], IWRAM + 0xC);
+        assert_eq!(gba.cpu.regs[14], IWRAM + 4);
+    }
+
+    #[test]
+    fn arm_mul_umull() {
+        // MUL r0, r1, r2 / UMULL r3, r4, r1, r2
+        let mut gba = setup(&[0xE000_0291, 0xE084_3291]);
+        gba.cpu.regs[1] = 0xFFFF_FFFF;
+        gba.cpu.regs[2] = 2;
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.regs[0], 0xFFFF_FFFE);
+        assert_eq!(gba.cpu.regs[3], 0xFFFF_FFFE); // 下位
+        assert_eq!(gba.cpu.regs[4], 1); // 上位
+    }
+
+    #[test]
+    fn arm_msr_mode_switch() {
+        // MSR cpsr_c, #0x12: IRQ モードへ切り替え → r13 が IRQ バンクに変わる
+        let mut gba = setup(&[0xE321_F012]);
+        let sys_sp = gba.cpu.regs[13];
+        step(&mut gba, 1);
+        assert_eq!(gba.cpu.cpsr & 0x1F, MODE_IRQ);
+        assert_eq!(gba.cpu.regs[13], 0x0300_7FA0); // HLE BIOS 初期化の sp_irq
+        assert_ne!(gba.cpu.regs[13], sys_sp);
+    }
+}

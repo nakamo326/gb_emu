@@ -12,10 +12,9 @@
 //!
 //! すべて `run_frame()`（イベント駆動バッチ高速パス）と `step()`（1 命令リファレンス）の
 //! 両方で実行し、結果レジスタおよび全 38,400 ピクセルの完全一致を検証する。
-#![cfg(feature = "alloc")]
 
-use gba_core::gba::Gba;
-use gba_core::ppu::{HEIGHT, WIDTH, encode_color};
+use crate::gba::Gba;
+use crate::ppu::{HEIGHT, WIDTH, encode_color};
 
 const MAX_FRAMES: usize = 30;
 
@@ -38,7 +37,7 @@ fn run_jsmolka_rom(rom: &[u8], result_reg: usize, exact: bool) -> (u32, u32, Vec
         }
         #[cfg(feature = "scanline-only")]
         {
-            use gba_core::ppu::ScanlineSink;
+            use crate::ppu::ScanlineSink;
             struct Cap<'a>(&'a mut [u16]);
             impl ScanlineSink for Cap<'_> {
                 fn on_scanline(&mut self, y: usize, line: &[u16; WIDTH]) {
@@ -227,7 +226,7 @@ fn run_frames(gba: &mut Gba, frames: usize, exact: bool) -> Vec<u16> {
         }
         #[cfg(feature = "scanline-only")]
         {
-            use gba_core::ppu::ScanlineSink;
+            use crate::ppu::ScanlineSink;
             struct Cap<'a>(&'a mut [u16]);
             impl ScanlineSink for Cap<'_> {
                 fn on_scanline(&mut self, y: usize, line: &[u16; WIDTH]) {

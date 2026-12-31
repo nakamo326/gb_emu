@@ -230,3 +230,48 @@ impl Gba {
         self.bus.set_keys(keys);
     }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    #[cfg(feature = "scanline-only")]
+    use crate::test_util::NullSink;
+    use crate::test_util::{IWRAM, setup, step_gba};
+
+    #[test]
+    fn ppu_vblank_irq_and_intr_wait() {
+        // VBlankIntrWait がハンドラのフラグ書き込みで解除されるか
+        let mut gba = setup(&[]);
+        // メイン: SWI 5 (VBlankIntrWait) → 次命令で r5 = 1
+        gba.bus.write32(IWRAM, 0xEF05_0000);
+        gba.bus.write32(IWRAM + 4, 0xE3A0_5001); // MOV r5, #1
+        gba.bus.write32(IWRAM + 8, 0xEAFF_FFFE); // B self
+        // ハンドラ: BIOS フラグに VBlank を立て、IF を ack して復帰
+        let handler = IWRAM + 0x100;
+        gba.bus.write32(0x0300_7FFC, handler);
+        // MOV r1, #0x04000000 / ADD r1, r1, #0x200 / MOV r2, #1 / STRH r2, [r1, #2]
+        gba.bus.write32(handler, 0xE3A0_1301);
+        gba.bus.write32(handler + 4, 0xE281_1C02);
+        gba.bus.write32(handler + 8, 0xE3A0_2001);
+        gba.bus.write32(handler + 12, 0xE1C1_20B2);
+        // MOV r3, #0x03000000 / ORR r3, r3, #0x7F00 / ORR r3, r3, #0xF8 / STRH r2, [r3]
+        gba.bus.write32(handler + 16, 0xE3A0_3403);
+        gba.bus.write32(handler + 20, 0xE383_3C7F);
+        gba.bus.write32(handler + 24, 0xE383_30F8);
+        gba.bus.write32(handler + 28, 0xE1C3_20B0);
+        gba.bus.write32(handler + 32, 0xE12F_FF1E); // BX lr
+        // IE: VBlank, IME on, DISPSTAT: VBlank IRQ 有効
+        gba.bus.write16(0x0400_0200, 0x0001);
+        gba.bus.write16(0x0400_0208, 1);
+        gba.bus.write16(0x0400_0004, 0x0008);
+
+        #[cfg(not(feature = "scanline-only"))]
+        gba.run_frame();
+        #[cfg(feature = "scanline-only")]
+        gba.run_frame_with_sink(&mut NullSink);
+        // フレーム末尾の VBlank でハンドラが走り、IntrWait が解除されて r5 = 1
+        for _ in 0..100 {
+            step_gba(&mut gba);
+        }
+        assert_eq!(gba.cpu.regs[5], 1);
+    }
+}

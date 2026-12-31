@@ -621,3 +621,56 @@ impl Cpu {
         self.extra_cycles += n;
     }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use crate::cpu::FLAG_T;
+    use crate::test_util::{IWRAM, setup, step};
+
+    #[test]
+    fn bx_to_thumb_and_back() {
+        // BX r1 (bit0=1) で Thumb へ。Thumb 側: MOV r0, #42 / BX r2 で ARM へ復帰
+        let mut gba = setup(&[0xE12F_FF11]);
+        gba.bus.write16(IWRAM + 0x100, 0x202A); // MOV r0, #42
+        gba.bus.write16(IWRAM + 0x102, 0x4710); // BX r2
+        gba.cpu.regs[1] = IWRAM + 0x101;
+        gba.cpu.regs[2] = IWRAM + 0x10;
+        step(&mut gba, 1);
+        assert_ne!(gba.cpu.cpsr & FLAG_T, 0);
+        assert_eq!(gba.cpu.regs[15], IWRAM + 0x100);
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.regs[0], 42);
+        assert_eq!(gba.cpu.cpsr & FLAG_T, 0);
+        assert_eq!(gba.cpu.regs[15], IWRAM + 0x10);
+    }
+
+    #[test]
+    fn thumb_push_pop() {
+        let mut gba = setup(&[]);
+        gba.bus.write16(IWRAM, 0xB501); // PUSH {r0, lr}
+        gba.bus.write16(IWRAM + 2, 0xBD02); // POP {r1, pc}
+        gba.cpu.regs[15] = IWRAM;
+        gba.cpu.cpsr |= FLAG_T;
+        gba.cpu.regs[0] = 0x1234;
+        gba.cpu.regs[14] = IWRAM + 0x21; // Thumb の戻り先
+        let sp = gba.cpu.regs[13];
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.regs[1], 0x1234);
+        assert_eq!(gba.cpu.regs[15], IWRAM + 0x20);
+        assert_eq!(gba.cpu.regs[13], sp);
+    }
+
+    #[test]
+    fn thumb_bl_pair() {
+        let mut gba = setup(&[]);
+        // BL +0x10: 前半 0xF000, 後半 0xF806 (offset 0x10 → 前半0, 後半 (0x10-4)/2 +? )
+        // target = (pc+4) + 0 + (imm11 << 1)。pc=IWRAM: target = IWRAM+4+0xC = IWRAM+0x10
+        gba.bus.write16(IWRAM, 0xF000);
+        gba.bus.write16(IWRAM + 2, 0xF806);
+        gba.cpu.regs[15] = IWRAM;
+        gba.cpu.cpsr |= FLAG_T;
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.regs[15], IWRAM + 0x10);
+        assert_eq!(gba.cpu.regs[14], (IWRAM + 4) | 1);
+    }
+}

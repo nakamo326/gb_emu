@@ -34,7 +34,7 @@ check_test() {
     cargo test --workspace --release &&
     cargo test -p gb-core --release --features rgb565-output &&
     # 既定の feature では、確保なしの構成のテストが丸ごと消える
-    cargo test -p gba-core --release --no-default-features --test no_alloc
+    cargo test -p gba-core --release --lib --no-default-features
 }
 
 # 公開している検証 ROM の合否の表が、今の結果と一致すること。初回は ROM を取得する

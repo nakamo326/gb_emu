@@ -118,3 +118,71 @@ impl Dma {
         }
     }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use crate::gba::Gba;
+    use crate::test_util::{IWRAM, setup, step_gba};
+
+    const EWRAM: u32 = 0x0200_0000;
+
+    #[test]
+    fn dma_immediate_transfer() {
+        let mut gba = setup(&[0xE1A0_0000]); // NOP
+        for i in 0..4u32 {
+            gba.bus.write32(IWRAM + 0x700 + i * 4, 0x1111_0000 + i);
+        }
+        // DMA3: src=IWRAM+0x700, dst=IWRAM+0x800, 4 ワード, 32bit, 即時
+        gba.bus.write32(0x0400_00D4, IWRAM + 0x700);
+        gba.bus.write32(0x0400_00D8, IWRAM + 0x800);
+        gba.bus.write16(0x0400_00DC, 4);
+        gba.bus.write16(0x0400_00DE, 0x8400);
+        step_gba(&mut gba);
+        for i in 0..4u32 {
+            assert_eq!(gba.bus.read32(IWRAM + 0x800 + i * 4), 0x1111_0000 + i);
+        }
+    }
+
+    #[test]
+    fn dma_modes_inc_dec_fixed_and_bulk() {
+        let rom: Vec<u8> = (0..0x400u32).map(|i| (i & 0xFF) as u8).collect();
+        let mut gba = Gba::new(rom, None);
+
+        // DMA3: ROM -> VRAM 32bit inc (64 words = 256 bytes)
+        gba.bus.write32(0x0400_00D4, 0x0800_0020);
+        gba.bus.write32(0x0400_00D8, 0x0600_0100);
+        gba.bus.write16(0x0400_00DC, 64);
+        gba.bus.write16(0x0400_00DE, 0x8400);
+        gba.bus.dma_service();
+        for i in 0..64u32 {
+            assert_eq!(
+                gba.bus.read32(0x0600_0100 + i * 4),
+                gba.bus.read32(0x0800_0020 + i * 4)
+            );
+        }
+
+        // DMA3: IWRAM -> EWRAM 16bit fixed src (fill 16 halfwords)
+        gba.bus.write16(IWRAM + 0x10, 0x5AA5);
+        gba.bus.write32(0x0400_00D4, IWRAM + 0x10);
+        gba.bus.write32(0x0400_00D8, EWRAM + 0x200);
+        gba.bus.write16(0x0400_00DC, 16);
+        gba.bus.write16(0x0400_00DE, 0x8100); // src=fixed(2<<7=0x100), 16bit, immediate
+        gba.bus.dma_service();
+        for i in 0..16u32 {
+            assert_eq!(gba.bus.read16(EWRAM + 0x200 + i * 2), 0x5AA5);
+        }
+
+        // DMA3: decrementing src & dst (4 words)
+        for i in 0..4u32 {
+            gba.bus.write32(IWRAM + 0x100 + i * 4, 0xA000_0000 + i);
+        }
+        gba.bus.write32(0x0400_00D4, IWRAM + 0x10C);
+        gba.bus.write32(0x0400_00D8, IWRAM + 0x20C);
+        gba.bus.write16(0x0400_00DC, 4);
+        gba.bus.write16(0x0400_00DE, 0x84A0); // dst=dec(1<<5), src=dec(1<<7), 32bit
+        gba.bus.dma_service();
+        for i in 0..4u32 {
+            assert_eq!(gba.bus.read32(IWRAM + 0x200 + i * 4), 0xA000_0000 + i);
+        }
+    }
+}

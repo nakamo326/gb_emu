@@ -583,3 +583,30 @@ pub(crate) fn shift_by_register(val: u32, ty: u32, amount: u32, carry: &mut bool
         }
     }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use crate::cpu::{MODE_IRQ, MODE_SYS};
+    use crate::test_util::{IWRAM, setup, step_gba};
+
+    #[test]
+    fn hle_irq_dispatch_and_return() {
+        // IRQ 発生 → HLE で [0x03007FFC] のハンドラへ、復帰マジックで元の位置へ戻る
+        let mut gba = setup(&[0xE1A0_0000, 0xE1A0_0000]); // NOP; NOP
+        gba.bus.write32(0x0300_7FFC, IWRAM + 0x100); // ユーザーハンドラ
+        gba.bus.write16(0x0400_0200, 0x0001); // IE: VBlank
+        gba.bus.write16(0x0400_0208, 1); // IME
+        gba.bus.if_ |= 1; // VBlank IRQ 要求
+        let step_result = step_gba(&mut gba); // IRQ ディスパッチ + ハンドラ 1 命令目
+        assert!(!step_result);
+        assert_eq!(gba.cpu.cpsr & 0x1F, MODE_IRQ);
+        // ハンドラ先頭 (IWRAM+0x100) の命令が実行された後の PC を確認
+        assert_eq!(gba.cpu.regs[15], IWRAM + 0x104);
+        // ハンドラが IF を ack して復帰する状況を再現
+        gba.bus.write16(0x0400_0202, 0x0001);
+        gba.cpu.regs[15] = gba.cpu.regs[14]; // BX lr 相当（マジックアドレスへ）
+        step_gba(&mut gba);
+        assert_eq!(gba.cpu.cpsr & 0x1F, MODE_SYS);
+        assert_eq!(gba.cpu.regs[15], IWRAM); // 中断された NOP へ復帰
+    }
+}
