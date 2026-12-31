@@ -75,6 +75,8 @@ pub struct GbaDmaDisplay {
     skipped: u32,
     /// 転送を待ったサイクル数。エミュレーションの負荷ではないので、負荷から除く
     blocked: u32,
+    /// このフレームは描画しない
+    skip: bool,
 }
 
 impl<P, SPI, DC> Sender<P, SPI, DC>
@@ -263,7 +265,13 @@ impl GbaDmaDisplay {
             drop_count: 0,
             skipped: 0,
             blocked: 0,
+            skip: false,
         }
+    }
+
+    /// 次のフレームを描画するかを決める
+    pub fn set_skip(&mut self, skip: bool) {
+        self.skip = skip;
     }
 
     /// 前回の呼び出しから転送待ちに使った µs を返し、0 に戻す
@@ -272,9 +280,9 @@ impl GbaDmaDisplay {
     }
 
     /// 1 フレーム分の計測を足し、1 秒ごとに USB シリアルへ出す。
-    pub fn finish_frame(&mut self, work_us: u32, budget_us: u32, skipped: bool) {
+    pub fn finish_frame(&mut self, work_us: u32, budget_us: u32) {
         self.frame_count += 1;
-        self.skipped += skipped as u32;
+        self.skipped += self.skip as u32;
         if work_us > self.work_max {
             self.work_max = work_us;
         }
@@ -350,5 +358,9 @@ impl ScanlineSink for GbaDmaDisplay {
         WRITTEN.store(written.wrapping_add(1), Ordering::Release);
         // 転送が止まっていれば始めさせる。動いていれば、ハンドラは何もせずに戻る
         NVIC::pend(DMA_INTERRUPT);
+    }
+
+    fn skips_rendering(&self) -> bool {
+        self.skip
     }
 }
