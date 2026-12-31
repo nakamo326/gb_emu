@@ -256,39 +256,22 @@ impl SaiAudio {
 #[cfg(feature = "gba")]
 const SAI_RATE: u32 = 11_293_920 / 8 / 32;
 
-/// `gba-core` の音を直線補間で SAI のレートへ直して送る。
+/// `gba-core` の音を SAI のレートへ直して送る。
 #[cfg(feature = "gba")]
-pub struct GbaResampler {
-    /// 前回の最後のサンプル
-    prev: [i16; 2],
-    /// `prev` から次のサンプルまでの位置 (16.16 固定小数点)
-    pos: u32,
-}
+pub struct GbaResampler(gba_core::resample::Resampler);
 
 #[cfg(feature = "gba")]
 impl GbaResampler {
-    const STEP: u32 = ((gba_core::apu::SAMPLE_RATE as u64 * 65536) / SAI_RATE as u64) as u32;
-
     pub const fn new() -> Self {
-        Self { prev: [0; 2], pos: 0 }
+        Self(gba_core::resample::Resampler::new(SAI_RATE))
     }
 
     /// リングバッファが一杯なら空くまで待つので、エミュレーションの速さは SAI に揃う。
     pub fn push(&mut self, audio: &mut SaiAudio, samples: &[[i16; 2]]) {
-        for &next in samples {
-            while self.pos < 0x1_0000 {
-                let t = (self.pos >> 1) as i32;
-                let [l, r] = [0, 1].map(|i| {
-                    let (a, b) = (self.prev[i] as i32, next[i] as i32);
-                    let v = a + ((b - a) * t >> 15);
-                    (v * VOLUME_PCT as i32 / 100) as i16 as u16
-                });
-                audio.push_pcm(l, r);
-                self.pos += Self::STEP;
-            }
-            self.pos -= 0x1_0000;
-            self.prev = next;
-        }
+        self.0.push(samples, |s| {
+            let [l, r] = s.map(|v| (v as i32 * VOLUME_PCT as i32 / 100) as i16 as u16);
+            audio.push_pcm(l, r);
+        });
     }
 }
 
