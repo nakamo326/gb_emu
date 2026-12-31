@@ -128,3 +128,88 @@ impl Timers {
         }
     }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::Timers;
+    use crate::test_util::{setup, step_gba};
+
+    #[test]
+    fn timer_overflow_irq() {
+        let mut gba = setup(&[0xE1A0_0000; 64]);
+        // タイマー0: リロード 0xFFF0、プリスケーラ 1、IRQ 有効
+        gba.bus.write16(0x0400_0100, 0xFFF0);
+        gba.bus.write16(0x0400_0102, 0x00C0);
+        // 0x10 = 16 サイクルでオーバーフロー
+        for _ in 0..16 {
+            step_gba(&mut gba);
+        }
+        assert_ne!(gba.bus.if_ & 0x08, 0);
+    }
+
+    fn timers(regs: &[(usize, u16, u16)]) -> Timers {
+        let mut timers = Timers::new();
+        for &(n, reload, ctrl) in regs {
+            timers.write_io(0x100 + n * 4, reload, 0xFFFF);
+            timers.write_io(0x102 + n * 4, ctrl, 0xFFFF);
+        }
+        timers
+    }
+
+    fn counter(timers: &Timers, n: usize) -> u16 {
+        timers.read_io(0x100 + n * 4)
+    }
+
+    #[test]
+    fn prescalers_divide_the_clock() {
+        for (select, cycles) in [(0, 1), (1, 64), (2, 256), (3, 1024)] {
+            let mut t = timers(&[(0, 0, 0x80 | select)]);
+            t.step(cycles * 5 - 1);
+            assert_eq!(counter(&t, 0), 4, "分周 {cycles}");
+            t.step(1);
+            assert_eq!(counter(&t, 0), 5, "分周 {cycles}");
+        }
+    }
+
+    #[test]
+    fn overflow_reloads_and_drives_cascade() {
+        // タイマー 0 は 16 カウントごと、タイマー 1 はその 3 回ごとにあふれる
+        let mut t = timers(&[(0, 0xFFF0, 0x80), (1, 0xFFFD, 0xC4)]);
+        assert_eq!(t.step(16 * 2 + 5), 0);
+        assert_eq!([counter(&t, 0), counter(&t, 1)], [0xFFF5, 0xFFFF]);
+        assert_eq!(t.step(11), 0x10, "割り込みは有効にしたタイマー 1 だけ");
+        assert_eq!([counter(&t, 0), counter(&t, 1)], [0xFFF0, 0xFFFD]);
+        assert_eq!(t.overflows, [3, 1]);
+    }
+
+    #[test]
+    fn reload_takes_effect_at_overflow_or_start() {
+        let mut t = timers(&[(0, 0xFF00, 0x80)]);
+        t.write_io(0x100, 0x1234, 0xFFFF);
+        assert_eq!(counter(&t, 0), 0xFF00, "動いている間はすぐに効かない");
+        t.step(0x100);
+        assert_eq!(counter(&t, 0), 0x1234);
+        t.write_io(0x102, 0, 0xFFFF);
+        t.step(100);
+        assert_eq!(counter(&t, 0), 0x1234, "止めると値が残る");
+        t.write_io(0x100, 0x5678, 0xFFFF);
+        t.write_io(0x102, 0x80, 0xFFFF);
+        assert_eq!(counter(&t, 0), 0x5678);
+    }
+
+    #[test]
+    fn next_overflow_is_exact() {
+        // 分周比を動いたまま変えて、端数を残した状態から始める
+        let mut t = timers(&[(0, 0xFFFE, 0x83), (2, 0xFF00, 0xC1)]);
+        t.step(1000);
+        t.write_io(0x102, 0x81, 0xFFFF);
+        for _ in 0..50 {
+            let n = t.cycles_to_next_overflow();
+            let before = t.overflows[0];
+            assert_eq!((t.step(n - 1), t.overflows[0]), (0, before));
+            assert!(t.step(1) != 0 || t.overflows[0] == before + 1);
+        }
+        assert_eq!(Timers::new().cycles_to_next_overflow(), u32::MAX);
+        assert_eq!(timers(&[(1, 0, 0x84)]).cycles_to_next_overflow(), u32::MAX, "カスケードだけなら来ない");
+    }
+}

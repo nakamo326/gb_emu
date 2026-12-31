@@ -881,3 +881,126 @@ fn vram_index(addr: u32) -> usize {
     let a = addr as usize & 0x1_FFFF;
     if a >= 0x1_8000 { a - 0x8000 } else { a }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use crate::gba::Gba;
+    use crate::test_util::{IWRAM, setup};
+
+    const EWRAM: u32 = 0x0200_0000;
+
+    #[test]
+    fn keypad_input() {
+        let mut gba = setup(&[]);
+        gba.set_keys(0x0001); // A 押下
+        assert_eq!(gba.bus.read16(0x0400_0130), 0x3FE);
+    }
+
+    #[test]
+    fn bus_native_width_mirrors_alignment_and_special_writes() {
+        // 0x202 バイト長にすることで 0x0800_0200 の read32 が ROM 末尾をまたぐ境界ケースを検証
+        let rom: Vec<u8> = (0..0x202u32).map(|i| (i * 37 + 13) as u8).collect();
+        let mut gba = Gba::new(rom, None);
+
+        // 1. EWRAM / IWRAM の 8/16/32bit 読み書き・非アライン切り下げ・ミラー確認
+        gba.bus.write32(EWRAM + 0x3_FFFC, 0x1122_3344);
+        assert_eq!(gba.bus.read32(EWRAM + 0x3_FFFC), 0x1122_3344);
+        assert_eq!(gba.bus.read32(EWRAM + 0x3_FFFF), 0x1122_3344); // align & !3
+        assert_eq!(gba.bus.read32(EWRAM + 0x7_FFFC), 0x1122_3344); // 256KB ミラー
+        assert_eq!(gba.bus.read16(EWRAM + 0x3_FFFD), 0x3344); // align & !1
+        assert_eq!(gba.bus.read16(EWRAM + 0x3_FFFE), 0x1122);
+        assert_eq!(gba.bus.read8(EWRAM + 0x3_FFFD), 0x33);
+
+        gba.bus.write32(IWRAM + 0x7FFC, 0xAABB_CCDD);
+        assert_eq!(gba.bus.read32(IWRAM + 0xFFFC), 0xAABB_CCDD); // 32KB ミラー
+        gba.bus.write16(IWRAM + 0x7FFD, 0x1234); // 切り下げ -> 0x7FFC
+        assert_eq!(gba.bus.read32(IWRAM + 0x7FFC), 0xAABB_1234);
+
+        // 2. Palette バイト書き込み複製 & 16/32bit
+        gba.bus.write8(0x0500_0005, 0x5A);
+        assert_eq!(gba.bus.read16(0x0500_0004), 0x5A5A);
+        gba.bus.write32(0x0500_0400, 0xDEAD_BEEF); // 1KB ミラー -> 0x0000
+        assert_eq!(gba.bus.read32(0x0500_0000), 0xDEAD_BEEF);
+
+        // 3. VRAM 64K+32K+32K ミラー & バイト書き込み境界 (タイル vs ビットマップ)
+        gba.bus.write16(0x0400_0000, 0x0000); // Mode 0 (OBJ start = 0x10000)
+        gba.bus.write8(0x0600_FFFE, 0x77);
+        assert_eq!(gba.bus.read16(0x0600_FFFE), 0x7777);
+        gba.bus.write16(0x0601_0000, 0x1234);
+        gba.bus.write8(0x0601_0000, 0x99); // OBJ 領域はバイト書込無視
+        assert_eq!(gba.bus.read16(0x0601_0000), 0x1234);
+        assert_eq!(gba.bus.read16(0x0601_8000), 0x1234); // 後半 32KB ミラー
+
+        gba.bus.write16(0x0400_0000, 0x0003); // Mode 3 (OBJ start = 0x14000)
+        gba.bus.write8(0x0601_2001, 0xAB);
+        assert_eq!(gba.bus.read16(0x0601_2000), 0xABAB);
+        gba.bus.write16(0x0601_4000, 0x5678);
+        gba.bus.write8(0x0601_4000, 0xCD); // OBJ 領域無視
+        assert_eq!(gba.bus.read16(0x0601_4000), 0x5678);
+
+        // 4. OAM バイト書き込み無視 & 16/32bit 書込 & ミラー
+        gba.bus.write32(0x0700_0000, 0x1357_2468);
+        gba.bus.write8(0x0700_0000, 0xFF);
+        assert_eq!(gba.bus.read32(0x0700_0400), 0x1357_2468);
+
+        // 5. ROM 通常読出 & 範囲外オープンバス (8/16/32bit)
+        let r0 = gba.bus.read32(0x0800_0004);
+        assert_eq!(
+            r0,
+            u32::from_le_bytes([
+                gba.bus.rom[4],
+                gba.bus.rom[5],
+                gba.bus.rom[6],
+                gba.bus.rom[7]
+            ])
+        );
+        // 0x0800_0204 は完全範囲外 (rom.len() == 0x202)
+        // addr >> 1 = 0x0400_0102 -> low halfword = 0x0102, +2 -> 0x0103
+        assert_eq!(gba.bus.read16(0x0800_0204), 0x0102);
+        assert_eq!(gba.bus.read32(0x0800_0204), 0x0103_0102);
+        // 境界またぎ: 0x0800_0200 (rom 内 2B [0x200..0x202] + 範囲外 2B [0x202 -> halfword 0x0101])
+        let b0 = gba.bus.rom[0x200] as u32;
+        let b1 = gba.bus.rom[0x201] as u32;
+        assert_eq!(gba.bus.read32(0x0800_0200), b0 | (b1 << 8) | (0x0101 << 16));
+
+        // 6. SRAM 8bit バス (16/32bit 読出は 1 バイト複製、16/32bit 書込は回転した 1 バイトのみ) & dirty フラグ
+        assert!(!gba.bus.backup.dirty);
+        gba.bus.write32(0x0E00_0010, 0x0102_0304);
+        assert!(gba.bus.backup.dirty);
+        assert_eq!(gba.bus.read8(0x0E01_0010), 0x04);
+        assert_eq!(gba.bus.read8(0x0E01_0011), 0xFF);
+        assert_eq!(gba.bus.read16(0x0E01_0010), 0x0404);
+        assert_eq!(gba.bus.read32(0x0E01_0010), 0x0404_0404);
+        gba.bus.write32(0x0E00_0011, 0x0102_0304);
+        assert_eq!(gba.bus.read8(0x0E00_0011), 0x03);
+        gba.bus.write16(0x0E00_0013, 0xAABB);
+        assert_eq!(gba.bus.read8(0x0E00_0013), 0xAA);
+    }
+
+    #[test]
+    fn keypad_irq_conditions() {
+        // (KEYCNT, キー, 割り込みが来るか)
+        for (cnt, keys, hit) in [
+            (0x4003, 0x001, true),  // どちらか
+            (0x4003, 0x004, false),
+            (0xC003, 0x001, false), // 両方
+            (0xC003, 0x007, true),
+            (0x0003, 0x003, false), // 無効
+        ] {
+            let mut gba = setup(&[]);
+            gba.bus.write16(0x0400_0132, cnt);
+            gba.set_keys(keys);
+            assert_eq!(gba.bus.if_ == 0x1000, hit, "{cnt:04X} {keys:03X}");
+        }
+    }
+
+    #[test]
+    fn if_clears_only_written_bits() {
+        let mut gba = setup(&[]);
+        gba.bus.if_ = 0x3FFF;
+        gba.bus.write16(0x0400_0202, 0x0101);
+        assert_eq!(gba.bus.read16(0x0400_0202), 0x3EFE);
+        gba.bus.write8(0x0400_0203, 0xFF);
+        assert_eq!(gba.bus.read16(0x0400_0202), 0x00FE);
+    }
+}

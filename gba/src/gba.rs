@@ -230,3 +230,96 @@ impl Gba {
         self.bus.set_keys(keys);
     }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    #[cfg(feature = "scanline-only")]
+    use crate::test_util::NullSink;
+    use super::Gba;
+    use crate::test_util::{IWRAM, setup, step_gba};
+
+    #[test]
+    fn ppu_vblank_irq_and_intr_wait() {
+        // VBlankIntrWait がハンドラのフラグ書き込みで解除されるか
+        let mut gba = setup(&[]);
+        // メイン: SWI 5 (VBlankIntrWait) → 次命令で r5 = 1
+        gba.bus.write32(IWRAM, 0xEF05_0000);
+        gba.bus.write32(IWRAM + 4, 0xE3A0_5001); // MOV r5, #1
+        gba.bus.write32(IWRAM + 8, 0xEAFF_FFFE); // B self
+        // ハンドラ: BIOS フラグに VBlank を立て、IF を ack して復帰
+        let handler = IWRAM + 0x100;
+        gba.bus.write32(0x0300_7FFC, handler);
+        // MOV r1, #0x04000000 / ADD r1, r1, #0x200 / MOV r2, #1 / STRH r2, [r1, #2]
+        gba.bus.write32(handler, 0xE3A0_1301);
+        gba.bus.write32(handler + 4, 0xE281_1C02);
+        gba.bus.write32(handler + 8, 0xE3A0_2001);
+        gba.bus.write32(handler + 12, 0xE1C1_20B2);
+        // MOV r3, #0x03000000 / ORR r3, r3, #0x7F00 / ORR r3, r3, #0xF8 / STRH r2, [r3]
+        gba.bus.write32(handler + 16, 0xE3A0_3403);
+        gba.bus.write32(handler + 20, 0xE383_3C7F);
+        gba.bus.write32(handler + 24, 0xE383_30F8);
+        gba.bus.write32(handler + 28, 0xE1C3_20B0);
+        gba.bus.write32(handler + 32, 0xE12F_FF1E); // BX lr
+        // IE: VBlank, IME on, DISPSTAT: VBlank IRQ 有効
+        gba.bus.write16(0x0400_0200, 0x0001);
+        gba.bus.write16(0x0400_0208, 1);
+        gba.bus.write16(0x0400_0004, 0x0008);
+
+        #[cfg(not(feature = "scanline-only"))]
+        gba.run_frame();
+        #[cfg(feature = "scanline-only")]
+        gba.run_frame_with_sink(&mut NullSink);
+        // フレーム末尾の VBlank でハンドラが走り、IntrWait が解除されて r5 = 1
+        for _ in 0..100 {
+            step_gba(&mut gba);
+        }
+        assert_eq!(gba.cpu.regs[5], 1);
+    }
+
+    #[test]
+    fn halt_wakes_at_once_when_irq_is_pending() {
+        // IME が 0 でも、IE と IF が重なれば HALT は解ける。ハンドラには飛ばない
+        let mut gba = setup(&[
+            0xE5C1_0301, // strb r0, [r1, #0x301] (HALTCNT)
+            0xE1D2_30B0, // ldrh r3, [r2] (タイマー 0)
+            0xEAFF_FFFE,
+        ]);
+        gba.cpu.regs[1] = 0x0400_0000;
+        gba.cpu.regs[2] = 0x0400_0100;
+        gba.bus.write16(0x0400_0200, 0x0008);
+        gba.bus.if_ = 0x0008;
+        gba.bus.write32(0x0400_0100, 0x0080_0000);
+        let mut other = setup(&[0xE5C1_0301, 0xE1D2_30B0, 0xEAFF_FFFE]);
+        other.cpu.regs = gba.cpu.regs;
+        other.bus.write16(0x0400_0200, 0x0008);
+        other.bus.if_ = 0x0008;
+        other.bus.write32(0x0400_0100, 0x0080_0000);
+        while !step_gba(&mut gba) {}
+        run_frame(&mut other);
+        for gba in [&gba, &other] {
+            assert!((1..32).contains(&gba.cpu.regs[3]), "{} サイクル止まった", gba.cpu.regs[3]);
+            assert_eq!(gba.cpu.regs[15], IWRAM + 8);
+        }
+    }
+
+    #[test]
+    fn halt_waits_for_enabled_irq() {
+        // IE にない VBlank では起きず、VCOUNT 200 で起きる
+        let mut gba = setup(&[0xE5C1_0301, 0xE1D1_30B6, 0xEAFF_FFFE]); // strb; ldrh r3, [r1, #6]
+        gba.cpu.regs[1] = 0x0400_0000;
+        gba.bus.write16(0x0400_0004, 200 << 8 | 0x28);
+        gba.bus.write16(0x0400_0200, 0x0004);
+        run_frame(&mut gba);
+        assert!(gba.cpu.halted);
+        assert_eq!(gba.bus.if_, 1);
+        run_frame(&mut gba);
+        assert_eq!(gba.cpu.regs[3], 200);
+    }
+
+    fn run_frame(gba: &mut Gba) {
+        #[cfg(not(feature = "scanline-only"))]
+        gba.run_frame();
+        #[cfg(feature = "scanline-only")]
+        gba.run_frame_with_sink(&mut NullSink);
+    }
+}

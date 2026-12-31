@@ -2,13 +2,11 @@
 //!
 //! - `Gba::step()`（1 命令単位のリファレンス）と `Gba::run_frame()`（高速パス）の
 //!   全レジスタ・メモリ・I/O・フレームバッファ完全一致テスト
-//! - メモリバス境界（ミラー・非アライン・VRAM/Palette/OAM バイト書込・オープンバス・DMA）テスト
 //! - PPU 全モード（Mode 0〜5・4bpp/8bpp・512x512・アフィン・OBJ・ウィンドウ・ブレンド）の
 //!   決定論的フレームバッファ検証テスト
-#![cfg(feature = "alloc")]
 
-use gba_core::gba::Gba;
-use gba_core::ppu::{HEIGHT, Ppu, ScanlineSink, WIDTH, encode_color};
+use crate::gba::Gba;
+use crate::ppu::{HEIGHT, Ppu, ScanlineSink, WIDTH, encode_color};
 
 const IWRAM: u32 = 0x0300_0000;
 const EWRAM: u32 = 0x0200_0000;
@@ -572,132 +570,6 @@ fn scanline_sink_matches_framebuffer_across_scenarios() {
     }
 }
 
-// ---- メモリバス境界・特殊アクセス検証テスト ----
-
-#[test]
-fn bus_native_width_mirrors_alignment_and_special_writes() {
-    // 0x202 バイト長にすることで 0x0800_0200 の read32 が ROM 末尾をまたぐ境界ケースを検証
-    let rom: Vec<u8> = (0..0x202u32).map(|i| (i * 37 + 13) as u8).collect();
-    let mut gba = Gba::new(rom, None);
-
-    // 1. EWRAM / IWRAM の 8/16/32bit 読み書き・非アライン切り下げ・ミラー確認
-    gba.bus.write32(EWRAM + 0x3_FFFC, 0x1122_3344);
-    assert_eq!(gba.bus.read32(EWRAM + 0x3_FFFC), 0x1122_3344);
-    assert_eq!(gba.bus.read32(EWRAM + 0x3_FFFF), 0x1122_3344); // align & !3
-    assert_eq!(gba.bus.read32(EWRAM + 0x7_FFFC), 0x1122_3344); // 256KB ミラー
-    assert_eq!(gba.bus.read16(EWRAM + 0x3_FFFD), 0x3344); // align & !1
-    assert_eq!(gba.bus.read16(EWRAM + 0x3_FFFE), 0x1122);
-    assert_eq!(gba.bus.read8(EWRAM + 0x3_FFFD), 0x33);
-
-    gba.bus.write32(IWRAM + 0x7FFC, 0xAABB_CCDD);
-    assert_eq!(gba.bus.read32(IWRAM + 0xFFFC), 0xAABB_CCDD); // 32KB ミラー
-    gba.bus.write16(IWRAM + 0x7FFD, 0x1234); // 切り下げ -> 0x7FFC
-    assert_eq!(gba.bus.read32(IWRAM + 0x7FFC), 0xAABB_1234);
-
-    // 2. Palette バイト書き込み複製 & 16/32bit
-    gba.bus.write8(0x0500_0005, 0x5A);
-    assert_eq!(gba.bus.read16(0x0500_0004), 0x5A5A);
-    gba.bus.write32(0x0500_0400, 0xDEAD_BEEF); // 1KB ミラー -> 0x0000
-    assert_eq!(gba.bus.read32(0x0500_0000), 0xDEAD_BEEF);
-
-    // 3. VRAM 64K+32K+32K ミラー & バイト書き込み境界 (タイル vs ビットマップ)
-    gba.bus.write16(0x0400_0000, 0x0000); // Mode 0 (OBJ start = 0x10000)
-    gba.bus.write8(0x0600_FFFE, 0x77);
-    assert_eq!(gba.bus.read16(0x0600_FFFE), 0x7777);
-    gba.bus.write16(0x0601_0000, 0x1234);
-    gba.bus.write8(0x0601_0000, 0x99); // OBJ 領域はバイト書込無視
-    assert_eq!(gba.bus.read16(0x0601_0000), 0x1234);
-    assert_eq!(gba.bus.read16(0x0601_8000), 0x1234); // 後半 32KB ミラー
-
-    gba.bus.write16(0x0400_0000, 0x0003); // Mode 3 (OBJ start = 0x14000)
-    gba.bus.write8(0x0601_2001, 0xAB);
-    assert_eq!(gba.bus.read16(0x0601_2000), 0xABAB);
-    gba.bus.write16(0x0601_4000, 0x5678);
-    gba.bus.write8(0x0601_4000, 0xCD); // OBJ 領域無視
-    assert_eq!(gba.bus.read16(0x0601_4000), 0x5678);
-
-    // 4. OAM バイト書き込み無視 & 16/32bit 書込 & ミラー
-    gba.bus.write32(0x0700_0000, 0x1357_2468);
-    gba.bus.write8(0x0700_0000, 0xFF);
-    assert_eq!(gba.bus.read32(0x0700_0400), 0x1357_2468);
-
-    // 5. ROM 通常読出 & 範囲外オープンバス (8/16/32bit)
-    let r0 = gba.bus.read32(0x0800_0004);
-    assert_eq!(
-        r0,
-        u32::from_le_bytes([
-            gba.bus.rom[4],
-            gba.bus.rom[5],
-            gba.bus.rom[6],
-            gba.bus.rom[7]
-        ])
-    );
-    // 0x0800_0204 は完全範囲外 (rom.len() == 0x202)
-    // addr >> 1 = 0x0400_0102 -> low halfword = 0x0102, +2 -> 0x0103
-    assert_eq!(gba.bus.read16(0x0800_0204), 0x0102);
-    assert_eq!(gba.bus.read32(0x0800_0204), 0x0103_0102);
-    // 境界またぎ: 0x0800_0200 (rom 内 2B [0x200..0x202] + 範囲外 2B [0x202 -> halfword 0x0101])
-    let b0 = gba.bus.rom[0x200] as u32;
-    let b1 = gba.bus.rom[0x201] as u32;
-    assert_eq!(gba.bus.read32(0x0800_0200), b0 | (b1 << 8) | (0x0101 << 16));
-
-    // 6. SRAM 8bit バス (16/32bit 読出は 1 バイト複製、16/32bit 書込は回転した 1 バイトのみ) & dirty フラグ
-    assert!(!gba.bus.backup.dirty);
-    gba.bus.write32(0x0E00_0010, 0x0102_0304);
-    assert!(gba.bus.backup.dirty);
-    assert_eq!(gba.bus.read8(0x0E01_0010), 0x04);
-    assert_eq!(gba.bus.read8(0x0E01_0011), 0xFF);
-    assert_eq!(gba.bus.read16(0x0E01_0010), 0x0404);
-    assert_eq!(gba.bus.read32(0x0E01_0010), 0x0404_0404);
-    gba.bus.write32(0x0E00_0011, 0x0102_0304);
-    assert_eq!(gba.bus.read8(0x0E00_0011), 0x03);
-    gba.bus.write16(0x0E00_0013, 0xAABB);
-    assert_eq!(gba.bus.read8(0x0E00_0013), 0xAA);
-}
-
-#[test]
-fn dma_modes_inc_dec_fixed_and_bulk() {
-    let rom: Vec<u8> = (0..0x400u32).map(|i| (i & 0xFF) as u8).collect();
-    let mut gba = Gba::new(rom, None);
-
-    // DMA3: ROM -> VRAM 32bit inc (64 words = 256 bytes)
-    gba.bus.write32(0x0400_00D4, 0x0800_0020);
-    gba.bus.write32(0x0400_00D8, 0x0600_0100);
-    gba.bus.write16(0x0400_00DC, 64);
-    gba.bus.write16(0x0400_00DE, 0x8400);
-    gba.bus.dma_service();
-    for i in 0..64u32 {
-        assert_eq!(
-            gba.bus.read32(0x0600_0100 + i * 4),
-            gba.bus.read32(0x0800_0020 + i * 4)
-        );
-    }
-
-    // DMA3: IWRAM -> EWRAM 16bit fixed src (fill 16 halfwords)
-    gba.bus.write16(IWRAM + 0x10, 0x5AA5);
-    gba.bus.write32(0x0400_00D4, IWRAM + 0x10);
-    gba.bus.write32(0x0400_00D8, EWRAM + 0x200);
-    gba.bus.write16(0x0400_00DC, 16);
-    gba.bus.write16(0x0400_00DE, 0x8100); // src=fixed(2<<7=0x100), 16bit, immediate
-    gba.bus.dma_service();
-    for i in 0..16u32 {
-        assert_eq!(gba.bus.read16(EWRAM + 0x200 + i * 2), 0x5AA5);
-    }
-
-    // DMA3: decrementing src & dst (4 words)
-    for i in 0..4u32 {
-        gba.bus.write32(IWRAM + 0x100 + i * 4, 0xA000_0000 + i);
-    }
-    gba.bus.write32(0x0400_00D4, IWRAM + 0x10C);
-    gba.bus.write32(0x0400_00D8, IWRAM + 0x20C);
-    gba.bus.write16(0x0400_00DC, 4);
-    gba.bus.write16(0x0400_00DE, 0x84A0); // dst=dec(1<<5), src=dec(1<<7), 32bit
-    gba.bus.dma_service();
-    for i in 0..4u32 {
-        assert_eq!(gba.bus.read32(IWRAM + 0x200 + i * 4), 0xA000_0000 + i);
-    }
-}
-
 // ---- PPU 全モード＆エフェクト ゴールデンフレームハッシュ検証 ----
 
 fn render_one_frame_fb(ppu: &mut Ppu) -> Vec<u16> {
@@ -734,28 +606,6 @@ fn render_one_frame_hash(ppu: &mut Ppu) -> (u64, u64) {
     #[cfg(feature = "rgb565-output")]
     let h565 = h;
     (h, h565)
-}
-
-#[test]
-fn encode_color_values() {
-    #[cfg(not(feature = "rgb565-output"))]
-    {
-        assert_eq!(encode_color(0x0000), 0x0000);
-        assert_eq!(encode_color(0x001F), 0x001F);
-        assert_eq!(encode_color(0x03E0), 0x03E0);
-        assert_eq!(encode_color(0x7C00), 0x7C00);
-        assert_eq!(encode_color(0x7FFF), 0x7FFF);
-    }
-    #[cfg(feature = "rgb565-output")]
-    {
-        assert_eq!(encode_color(0x0000), 0x0000); // 黒
-        assert_eq!(encode_color(0x001F), 0xF800); // 赤 (R=31)
-        assert_eq!(encode_color(0x03E0), 0x07E0); // 緑 (G=31 -> 6bit 63)
-        assert_eq!(encode_color(0x7C00), 0x001F); // 青 (B=31)
-        assert_eq!(encode_color(0x7FFF), 0xFFFF); // 白
-        // 中間色: R=16(10000), G=16(10000 -> 100001), B=8(01000)
-        assert_eq!(encode_color(16 | (16 << 5) | (8 << 10)), (16 << 11) | (33 << 5) | 8);
-    }
 }
 
 #[test]
@@ -927,90 +777,4 @@ fn ppu_golden_hashes_all_modes_and_effects() {
     assert_eq!(h_m4_p1.1, 0x09db_55a8_304f_4625, "Mode4 page1 RGB565 mismatch");
     assert_eq!(h_m5_p1.1, 0x0bbf_33cb_0dc0_a585, "Mode5 page1 RGB565 mismatch");
     assert_eq!(h_blank.1, 0x7fdc_5b7a_b6c2_8525, "Forced blank RGB565 mismatch");
-}
-
-#[test]
-fn swi_lz77_and_rl_zero_alloc_streaming() {
-    // テスト用 LZ77 ストリームを構築:
-    // 1) 0..4100 のうち先頭 4096 バイトは 1 バイトずつリテラル（リングバッファ全体を満たす）
-    // 2) 続く 16 バイトは disp=4096（リング折り返し最大距離）で先頭 16 バイトを再参照
-    // 3) 続く 10 バイトは disp=1（RLE オーバーラップ）で直前バイトを 10 回繰り返し
-    // 4) 最後の 1 バイトはリテラル 0xEE（合計 4123 バイト = 奇数長）
-    let mut expected_lz = Vec::new();
-    for i in 0..4096usize {
-        expected_lz.push(((i * 37 + 11) & 0xFF) as u8);
-    }
-    for i in 0..16usize {
-        expected_lz.push(expected_lz[i]);
-    }
-    let last_byte = *expected_lz.last().unwrap();
-    for _ in 0..10 {
-        expected_lz.push(last_byte);
-    }
-    expected_lz.push(0xEE);
-    assert_eq!(expected_lz.len(), 4123);
-
-    let mut lz_stream = Vec::new();
-    let hdr = 0x10u32 | ((expected_lz.len() as u32) << 8);
-    lz_stream.extend_from_slice(&hdr.to_le_bytes());
-    // 4096 リテラル = 512 ブロック × (flags=0x00 + 8 bytes)
-    for chunk in expected_lz[..4096].chunks_exact(8) {
-        lz_stream.push(0x00);
-        lz_stream.extend_from_slice(chunk);
-    }
-    // 最後のフラグバイト:
-    // bit7=1 (compressed: len=16 -> n=13, disp=4096 -> d=4095=0xFFF)
-    // bit6=1 (compressed: len=10 -> n=7, disp=1 -> d=0=0x000)
-    // bit5=0 (literal 0xEE)
-    lz_stream.push(0xC0);
-    lz_stream.push((13 << 4) | 0x0F);
-    lz_stream.push(0xFF);
-    lz_stream.push((7 << 4) | 0x00);
-    lz_stream.push(0x00);
-    lz_stream.push(0xEE);
-
-    // テスト用 RL ストリームを構築（合計 19 バイト = 奇数長）:
-    // - 非圧縮 4 バイト: [0x11, 0x22, 0x33, 0x44]
-    // - 圧縮 12 バイト: 0xAA × 12 (flag = 0x80 | (12 - 3) = 0x89)
-    // - 非圧縮 3 バイト: [0x55, 0x66, 0x77]
-    let expected_rl: Vec<u8> = vec![
-        0x11, 0x22, 0x33, 0x44, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
-        0xAA, 0x55, 0x66, 0x77,
-    ];
-    let mut rl_stream = Vec::new();
-    let rl_hdr = 0x30u32 | ((expected_rl.len() as u32) << 8);
-    rl_stream.extend_from_slice(&rl_hdr.to_le_bytes());
-    rl_stream.push(3); // 4 literals
-    rl_stream.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-    rl_stream.push(0x80 | 9); // 12 repeated 0xAA
-    rl_stream.push(0xAA);
-    rl_stream.push(2); // 3 literals
-    rl_stream.extend_from_slice(&[0x55, 0x66, 0x77]);
-
-    let mut rom = vec![0u8; 0x4000];
-    rom[0x100..0x100 + lz_stream.len()].copy_from_slice(&lz_stream);
-    rom[0x2000..0x2000 + rl_stream.len()].copy_from_slice(&rl_stream);
-
-    let mut gba = Gba::new(rom, None);
-    // VRAM (0x0600_0000) へ LZ77UnCompVram (SWI 0x12) で伸長し、16bit 書込安全性と内容を検証
-    gba.bus.write32(IWRAM, 0xEF12_0000); // SWI 0x12 (ARM)
-    gba.bus.write32(IWRAM + 4, 0xEF15_0000); // SWI 0x15 (RLUnCompVram)
-    gba.cpu.regs[15] = IWRAM;
-    gba.cpu.regs[0] = 0x0800_0100;
-    gba.cpu.regs[1] = 0x0600_0000;
-    gba.cpu.step(&mut gba.bus);
-
-    assert_eq!(&gba.bus.ppu.vram[..expected_lz.len()], &expected_lz[..]);
-    // 奇数末尾のパディング上位バイトは 0
-    assert_eq!(gba.bus.ppu.vram[expected_lz.len()], 0);
-
-    // 続けて VRAM + 0x2000 へ RLUnCompVram (SWI 0x15)
-    gba.cpu.regs[0] = 0x0800_2000;
-    gba.cpu.regs[1] = 0x0600_2000;
-    gba.cpu.step(&mut gba.bus);
-    assert_eq!(
-        &gba.bus.ppu.vram[0x2000..0x2000 + expected_rl.len()],
-        &expected_rl[..]
-    );
-    assert_eq!(gba.bus.ppu.vram[0x2000 + expected_rl.len()], 0);
 }

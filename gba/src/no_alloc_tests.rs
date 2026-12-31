@@ -2,12 +2,11 @@
 //!
 //! Teensy 4.1 等のマルチ階層 SRAM（DTCM / OCRAM2 / PSRAM）を想定した
 //! [`Gba::new_static`] + [`GbaMemory`] + [`ScanlineSink`] の動作・サイズを検証する。
-#![cfg(not(feature = "alloc"))]
 
-use gba_core::bus::{Bus, EWRAM_SIZE, GbaMemory, IWRAM_SIZE, SAVE_SIZE};
-use gba_core::cpu::Cpu;
-use gba_core::gba::Gba;
-use gba_core::ppu::{HEIGHT, OAM_SIZE, PALETTE_SIZE, Ppu, ScanlineSink, VRAM_SIZE, WIDTH, encode_color};
+use crate::bus::{Bus, EWRAM_SIZE, GbaMemory, IWRAM_SIZE, SAVE_SIZE};
+use crate::cpu::Cpu;
+use crate::gba::Gba;
+use crate::ppu::{HEIGHT, OAM_SIZE, PALETTE_SIZE, Ppu, ScanlineSink, VRAM_SIZE, WIDTH, encode_color};
 
 const IWRAM: u32 = 0x0300_0000;
 

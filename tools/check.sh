@@ -33,8 +33,10 @@ check_commits() {
 check_test() {
     cargo test --workspace --release &&
     cargo test -p gb-core --release --features rgb565-output &&
-    # 既定の feature では、確保なしの構成のテストが丸ごと消える
-    cargo test -p gba-core --release --no-default-features --test no_alloc
+    # Teensy が使う構成。確保なしのテストは、既定の feature では丸ごと消える
+    cargo test -p gba-core --release --lib --features rgb565-output &&
+    cargo test -p gba-core --release --lib --features scanline-only &&
+    cargo test -p gba-core --release --lib --no-default-features
 }
 
 # 公開している検証 ROM の合否の表が、今の結果と一致すること。初回は ROM を取得する

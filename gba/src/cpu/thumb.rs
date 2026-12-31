@@ -621,3 +621,118 @@ impl Cpu {
         self.extra_cycles += n;
     }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use crate::cpu::{FLAG_C, FLAG_T, FLAG_Z};
+    use crate::gba::Gba;
+    use crate::test_util::{IWRAM, setup, step};
+
+    #[test]
+    fn bx_to_thumb_and_back() {
+        // BX r1 (bit0=1) で Thumb へ。Thumb 側: MOV r0, #42 / BX r2 で ARM へ復帰
+        let mut gba = setup(&[0xE12F_FF11]);
+        gba.bus.write16(IWRAM + 0x100, 0x202A); // MOV r0, #42
+        gba.bus.write16(IWRAM + 0x102, 0x4710); // BX r2
+        gba.cpu.regs[1] = IWRAM + 0x101;
+        gba.cpu.regs[2] = IWRAM + 0x10;
+        step(&mut gba, 1);
+        assert_ne!(gba.cpu.cpsr & FLAG_T, 0);
+        assert_eq!(gba.cpu.regs[15], IWRAM + 0x100);
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.regs[0], 42);
+        assert_eq!(gba.cpu.cpsr & FLAG_T, 0);
+        assert_eq!(gba.cpu.regs[15], IWRAM + 0x10);
+    }
+
+    #[test]
+    fn thumb_push_pop() {
+        let mut gba = setup(&[]);
+        gba.bus.write16(IWRAM, 0xB501); // PUSH {r0, lr}
+        gba.bus.write16(IWRAM + 2, 0xBD02); // POP {r1, pc}
+        gba.cpu.regs[15] = IWRAM;
+        gba.cpu.cpsr |= FLAG_T;
+        gba.cpu.regs[0] = 0x1234;
+        gba.cpu.regs[14] = IWRAM + 0x21; // Thumb の戻り先
+        let sp = gba.cpu.regs[13];
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.regs[1], 0x1234);
+        assert_eq!(gba.cpu.regs[15], IWRAM + 0x20);
+        assert_eq!(gba.cpu.regs[13], sp);
+    }
+
+    #[test]
+    fn thumb_bl_pair() {
+        let mut gba = setup(&[]);
+        // BL +0x10: 前半 0xF000, 後半 0xF806 (offset 0x10 → 前半0, 後半 (0x10-4)/2 +? )
+        // target = (pc+4) + 0 + (imm11 << 1)。pc=IWRAM: target = IWRAM+4+0xC = IWRAM+0x10
+        gba.bus.write16(IWRAM, 0xF000);
+        gba.bus.write16(IWRAM + 2, 0xF806);
+        gba.cpu.regs[15] = IWRAM;
+        gba.cpu.cpsr |= FLAG_T;
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.regs[15], IWRAM + 0x10);
+        assert_eq!(gba.cpu.regs[14], (IWRAM + 4) | 1);
+    }
+
+    /// Thumb の命令列を IWRAM + `at` に置いて、そこから始める。
+    fn thumb(at: u32, ops: &[u16]) -> Gba {
+        let mut gba = setup(&[]);
+        for (i, &op) in ops.iter().enumerate() {
+            gba.bus.write16(IWRAM + at + i as u32 * 2, op);
+        }
+        gba.cpu.regs[15] = IWRAM + at;
+        gba.cpu.cpsr |= FLAG_T;
+        gba
+    }
+
+    #[test]
+    fn thumb_shift_sets_carry_and_branches() {
+        // LSL r0, r0, #1 / BEQ +0x10 / BNE 自分自身
+        let mut gba = thumb(0, &[0x0040, 0xD006, 0xD1FE]);
+        gba.cpu.regs[0] = 0x8000_0000;
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.regs[0], 0);
+        assert_eq!(gba.cpu.cpsr & (FLAG_C | FLAG_Z), FLAG_C | FLAG_Z);
+        assert_eq!(gba.cpu.regs[15], IWRAM + 2 + 4 + 12);
+
+        let mut gba = thumb(0, &[0x0040, 0xD006, 0xD1FE]);
+        gba.cpu.regs[0] = 1;
+        step(&mut gba, 5);
+        assert_eq!(gba.cpu.regs[15], IWRAM + 4);
+    }
+
+    #[test]
+    fn thumb_pc_relative_load_is_word_aligned() {
+        for at in [0, 2] {
+            let mut gba = thumb(at, &[0x4801]); // LDR r0, [pc, #4]
+            gba.bus.write32(IWRAM + 8, 0xCAFE_BABE);
+            step(&mut gba, 1);
+            assert_eq!(gba.cpu.regs[0], 0xCAFE_BABE, "+{at}");
+        }
+    }
+
+    #[test]
+    fn thumb_high_registers_and_sp_offset() {
+        // ADD r8, r0 / MOV r1, r8 / ADD sp, #-16。どれもフラグを変えない
+        let mut gba = thumb(0, &[0x4480, 0x4641, 0xB084]);
+        gba.cpu.regs[0] = 0xFFFF_FFFF;
+        gba.cpu.regs[8] = 1;
+        let (sp, cpsr) = (gba.cpu.regs[13], gba.cpu.cpsr);
+        step(&mut gba, 3);
+        assert_eq!((gba.cpu.regs[8], gba.cpu.regs[1]), (0, 0));
+        assert_eq!((gba.cpu.regs[13], gba.cpu.cpsr), (sp - 16, cpsr));
+    }
+
+    #[test]
+    fn thumb_stmia_ldmia() {
+        // STMIA r1!, {r0, r2} / SUB r1, #8 / LDMIA r1!, {r3, r4}
+        let mut gba = thumb(0, &[0xC105, 0x3908, 0xC918]);
+        gba.cpu.regs[0] = 0x11;
+        gba.cpu.regs[1] = IWRAM + 0x100;
+        gba.cpu.regs[2] = 0x22;
+        step(&mut gba, 3);
+        assert_eq!((gba.cpu.regs[3], gba.cpu.regs[4]), (0x11, 0x22));
+        assert_eq!(gba.cpu.regs[1], IWRAM + 0x108);
+    }
+}

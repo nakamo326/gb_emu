@@ -1,8 +1,7 @@
 //! 乱数で作ったプログラムを、1 命令ずつとまとめての 2 通りで実行し、状態が一致することを確かめる。
 //! メモリや I/O への無茶な読み書きと BIOS 呼び出しで、パニックしないことの確認も兼ねる。
-#![cfg(all(feature = "alloc", not(feature = "scanline-only")))]
 
-use gba_core::gba::Gba;
+use crate::gba::Gba;
 
 struct Rng(u64);
 
