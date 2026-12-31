@@ -200,6 +200,12 @@ fn main() -> ! {
 
     let display = DmaDisplay::<St7789, _, _>::new(spi, dc, dma_channel);
 
+    // ボタン入力 (2x4 マトリクス, Left 下端 P27-P32 連続)。ピンの GPIO ポートは型で固定されている。
+    let input = GpioInput::new(
+        &mut gpio1, &mut gpio2, &mut gpio3, &mut gpio4, pins.p27, pins.p28, pins.p29, pins.p30,
+        pins.p31, pins.p32,
+    );
+
     // ------- SAI2 オーディオ (MAX98357A, I2S, Left L4-L6) -------
     let audio = audio::SaiAudio::new(&mut ccm, sai2, pins.p2, pins.p33, pins.p4, pins.p3);
     unsafe {
@@ -209,12 +215,6 @@ fn main() -> ! {
     // ------- GB コア -------
 
     let bootrom = Bootrom::disabled();
-
-    // ボタン入力 (2x4 マトリクス, Left 下端 P27-P32 連続)。ピンの GPIO ポートは型で固定されている。
-    let input = GpioInput::new(
-        &mut gpio1, &mut gpio2, &mut gpio3, &mut gpio4, pins.p27, pins.p28, pins.p29, pins.p30,
-        pins.p31, pins.p32,
-    );
 
     // ------- カートリッジ -------
     #[cfg(not(feature = "real-cart"))]
