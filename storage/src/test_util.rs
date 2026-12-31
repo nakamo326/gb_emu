@@ -1,0 +1,171 @@
+//! メモリ上の SD カードと Flash。
+
+use lamfat::{FatType, FormatVolumeOptions, FsOptions, NullTimeProvider, Write};
+
+use crate::block::{BLOCK_SIZE, Block, BlockDevice, DeviceError, Stream};
+use crate::card::Card;
+use crate::rom_store::{ERASE_SIZE, PAGE_SIZE, RomFlash};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FatKind {
+    Fat16,
+    Fat32,
+    /// パーティションに分けない FAT32
+    WholeDisk,
+}
+
+const FIRST_LBA: u32 = 2048;
+
+pub struct RamDisk {
+    blocks: Vec<Block>,
+    pub fail_reads: bool,
+    pub missing: bool,
+}
+
+impl BlockDevice for RamDisk {
+    fn read_block(&mut self, lba: u32, block: &mut Block) -> Result<(), DeviceError> {
+        if self.fail_reads {
+            return Err(DeviceError);
+        }
+        *block = *self.blocks.get(lba as usize).ok_or(DeviceError)?;
+        Ok(())
+    }
+    fn write_block(&mut self, lba: u32, block: &Block) -> Result<(), DeviceError> {
+        *self.blocks.get_mut(lba as usize).ok_or(DeviceError)? = *block;
+        Ok(())
+    }
+}
+
+impl RamDisk {
+    pub fn blank() -> Self {
+        Self { blocks: vec![[0; BLOCK_SIZE]; 80_000], fail_reads: false, missing: false }
+    }
+
+    pub fn formatted(kind: FatKind) -> Self {
+        let mut disk = Self::blank();
+        let first = if kind == FatKind::WholeDisk { 0 } else { FIRST_LBA };
+        let sectors = disk.blocks.len() as u32 - first;
+        let fat_type = if kind == FatKind::Fat16 { FatType::Fat16 } else { FatType::Fat32 };
+        // クラスタを小さくして、セーブが複数のクラスタに分かれるようにする
+        let cluster = if kind == FatKind::Fat16 { 2048 } else { 512 };
+        let options = FormatVolumeOptions::new()
+            .fat_type(fat_type)
+            .bytes_per_cluster(cluster)
+            .bytes_per_sector(512)
+            .total_sectors(sectors);
+        let mut stream = Stream::new(&mut disk, first);
+        lamfat::format_volume(&mut stream, options).unwrap();
+        stream.flush().unwrap();
+        if first != 0 {
+            let mbr = &mut disk.blocks[0];
+            mbr[446 + 4] = 0x0C;
+            mbr[446 + 8..446 + 12].copy_from_slice(&first.to_le_bytes());
+            mbr[510..].copy_from_slice(&[0x55, 0xAA]);
+        }
+        disk
+    }
+
+    pub fn set_partition_type(&mut self, kind: u8) {
+        self.blocks[0][446 + 4] = kind;
+    }
+
+    fn with_root(&mut self, f: impl FnOnce(&lamfat::Dir<Stream, NullTimeProvider, lamfat::LossyOemCpConverter>)) {
+        let first = if self.blocks[0][0x52..0x55] == *b"FAT" { 0 } else { FIRST_LBA };
+        let options = FsOptions::new().time_provider(NullTimeProvider::new());
+        let fs = lamfat::FileSystem::new(Stream::new(self, first), options).unwrap();
+        f(&fs.root_dir());
+        fs.unmount().unwrap();
+    }
+
+    /// ファイルを置く。途中のフォルダーは作る。
+    pub fn add(&mut self, path: &str, data: &[u8]) {
+        self.with_root(|root| {
+            if let Some((dir, _)) = path.rsplit_once('/') {
+                root.create_dir(dir).unwrap();
+            }
+            let mut file = root.create_file(path).unwrap();
+            file.truncate().unwrap();
+            file.write_all(data).unwrap();
+        });
+    }
+
+    /// 空きがなくなるまで書く。
+    pub fn fill(&mut self) {
+        self.with_root(|root| {
+            let mut file = root.create_file("fill").unwrap();
+            while file.write_all(&[0; 4096]).is_ok() {}
+        });
+    }
+
+    pub fn contents(&mut self, path: &str) -> Vec<u8> {
+        let card = Card::mount(self).unwrap();
+        let mut data = vec![0; card.stamp(path).unwrap().size as usize];
+        card.open(path).unwrap().read_exact(&mut data).unwrap();
+        data
+    }
+}
+
+/// 消した後でないと正しく書けない Flash。
+pub struct RamFlash {
+    rom: Vec<u8>,
+    record: Vec<u8>,
+    pub erases: usize,
+    /// この回数だけ ROM のページを書いた後は、書き込みに失敗する
+    pub fail_after: Option<usize>,
+}
+
+impl RamFlash {
+    pub fn new(blocks: usize) -> Self {
+        Self { rom: vec![0; blocks * ERASE_SIZE], record: vec![0; 4096], erases: 0, fail_after: None }
+    }
+}
+
+fn program(to: &mut [u8], page: &[u8; PAGE_SIZE]) {
+    for (to, from) in to.iter_mut().zip(page) {
+        *to &= from;
+    }
+}
+
+impl RomFlash for RamFlash {
+    fn capacity(&self) -> usize {
+        self.rom.len()
+    }
+    fn rom(&self) -> &[u8] {
+        &self.rom
+    }
+    fn record(&self) -> &[u8] {
+        &self.record
+    }
+    fn erase_rom(&mut self, offset: usize) -> Result<(), DeviceError> {
+        assert_eq!(offset % ERASE_SIZE, 0);
+        self.erases += 1;
+        self.rom[offset..offset + ERASE_SIZE].fill(0xFF);
+        Ok(())
+    }
+    fn program_rom(&mut self, offset: usize, page: &[u8; PAGE_SIZE]) -> Result<(), DeviceError> {
+        if let Some(left) = &mut self.fail_after {
+            *left = left.checked_sub(1).ok_or(DeviceError)?;
+        }
+        program(&mut self.rom[offset..offset + PAGE_SIZE], page);
+        Ok(())
+    }
+    fn erase_record(&mut self) -> Result<(), DeviceError> {
+        self.record.fill(0xFF);
+        Ok(())
+    }
+    fn program_record(&mut self, offset: usize, page: &[u8; PAGE_SIZE]) -> Result<(), DeviceError> {
+        if self.fail_after == Some(0) {
+            return Err(DeviceError);
+        }
+        program(&mut self.record[offset..offset + PAGE_SIZE], page);
+        Ok(())
+    }
+}
+
+/// ヘッダのチェックサムが合った ROM。
+pub fn rom_with_title(title: &str) -> Vec<u8> {
+    let mut rom = vec![0; 0x200];
+    rom[0x134..0x134 + title.len()].copy_from_slice(title.as_bytes());
+    rom[0x14D] = rom[0x134..=0x14C].iter().fold(0u8, |x, &b| x.wrapping_sub(b).wrapping_sub(1));
+    rom
+}

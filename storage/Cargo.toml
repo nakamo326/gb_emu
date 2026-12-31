@@ -1,0 +1,12 @@
+[package]
+name = "gb-storage"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2024"
+
+# SD カードの ROM とセーブを扱う、ハードウェアに依存しない部分。確保なしで動き、PC でテストする。
+[dependencies]
+gb-core  = { path = "../core" }
+heapless = "0.8"
+# FAT16 / FAT32。`fatfs` の crates.io 版は no_std で使えないため、その系統の保守されている版を使う
+lamfat   = { version = "0.5", default-features = false, features = ["lfn", "unicode", "log_level_warn"] }
