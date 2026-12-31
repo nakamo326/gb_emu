@@ -10,7 +10,8 @@ with no FPGA, and drives an SPI LCD and I2S audio. The repository also contains 
 | Part | State |
 |---|---|
 | GB / GBC core (`core/`) | Works. `no_std`, no heap allocation |
-| Teensy 4.1 with the ROM embedded in flash | DMG and CGB games were confirmed running on real hardware in July 2026; the core has changed since. Saves are lost and the MBC3 clock restarts at power-off |
+| Teensy 4.1 running ROMs from a microSD card | Implemented, with saves and the MBC3 clock kept on the card. **Not yet run on real hardware**; see the [open checks](docs/hardware_verification.md) (Japanese) |
+| Teensy 4.1 with the ROM embedded in flash | DMG and CGB games were confirmed running on real hardware in July 2026; the core has changed since. Saves are lost at power-off. To be removed once the microSD version is confirmed |
 | Teensy 4.1 reading a physical cartridge | Implemented. The current version has **not been fully verified on real hardware**; see the [open checks](docs/hardware_verification.md) (Japanese) |
 | Handheld PCB and shell (`pcb/`, `shell/`) | Designed. The pre-order checklist is not finished |
 | GBA core (`gba/`) | **Experimental**. Graphics, sound, all save types, and the cartridge clock; no link cable. Instructions and DMA take simplified, fixed times |
@@ -46,8 +47,9 @@ To flash a Teensy 4.1, install [teensy_loader_cli](https://www.pjrc.com/teensy/l
 
 ```bash
 cd teensy
-make ROM=/path/to/game.gb flash    # embed a ROM
+make flash                         # choose a ROM from the built-in microSD slot
 make FEATURES=real-cart flash      # read a physical cartridge
+make ROM=/path/to/game.gb flash    # embed a ROM
 ```
 
 The [setup guide](docs/teensy_setup_guide.md) covers parts and wiring. The cartridge runs at 5 V and the Teensy is not
@@ -65,6 +67,7 @@ an emulated Cortex-M7. It needs `qemu-system-arm`, `python3`, and `curl`.
 |---|---|
 | `core/` | GB / GBC core |
 | `gba/` | GBA core |
+| `storage/` | ROMs and saves on the microSD card, independent of the hardware |
 | `teensy/` | Firmware |
 | `host/` | Command-line tools for investigation |
 | `tools/` | Checks and benchmarks |
