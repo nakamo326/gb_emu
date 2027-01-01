@@ -3,7 +3,7 @@
 use core::fmt::Write as _;
 use core::ops::Range;
 
-use gb_core::cartridge::RtcState;
+use gb_core::cartridge::{ClockKind, ClockState, RtcState};
 use heapless::String;
 use lamfat::{FileSystem, FsOptions, LossyOemCpConverter, NullTimeProvider, Read, Seek, SeekFrom, Write};
 
@@ -12,10 +12,10 @@ use crate::browser::Entry;
 
 /// 外部 RAM の最大 128KB と、時計の 1 ブロック。
 pub const MAX_SAVE_BLOCKS: usize = 257;
-/// セーブファイルの末尾に付ける時計の長さ。VBA や mGBA と同じ形式。
-pub const RTC_FOOTER_LEN: usize = 48;
+/// MBC3 の時計の長さ。VBA や mGBA と同じ形式。
+const MBC3_FOOTER_LEN: usize = 48;
 /// 時刻が 32bit だった古い形式の長さ。
-const OLD_RTC_FOOTER_LEN: usize = 44;
+const OLD_MBC3_FOOTER_LEN: usize = 44;
 
 /// ルートからの、`/` 区切りのパス。ルート自身は空文字列。
 pub type Path = String<1024>;
@@ -98,33 +98,49 @@ pub struct Stamp {
 /// セーブファイルに残した時計と、そのときの時刻 (Unix 時間)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedClock {
-    pub state: RtcState,
+    pub state: ClockState,
     pub unix_time: u64,
 }
 
 impl SavedClock {
-    pub fn encode(&self) -> [u8; RTC_FOOTER_LEN] {
-        let mut out = [0; RTC_FOOTER_LEN];
-        let regs = self.state.regs.iter().chain(&self.state.latched);
-        for (word, &reg) in out.chunks_exact_mut(4).zip(regs) {
-            word[0] = reg;
+    /// セーブファイルの末尾に付ける長さ。
+    pub fn footer_len(kind: ClockKind) -> usize {
+        match kind {
+            ClockKind::Mbc3 => MBC3_FOOTER_LEN,
         }
-        out[40..].copy_from_slice(&self.unix_time.to_le_bytes());
+    }
+
+    /// 末尾の 1 ブロックに書く内容。[`SavedClock::footer_len`] より後ろは 0。
+    pub fn encode(&self) -> Block {
+        let mut out = [0; BLOCK_SIZE];
+        match &self.state {
+            ClockState::Mbc3(state) => {
+                let regs = state.regs.iter().chain(&state.latched);
+                for (word, &reg) in out.chunks_exact_mut(4).zip(regs) {
+                    word[0] = reg;
+                }
+                out[40..MBC3_FOOTER_LEN].copy_from_slice(&self.unix_time.to_le_bytes());
+            }
+        }
         out
     }
 
     /// 時刻が 0 のものは、ファイルを作ったときに埋めただけなので `None` とする。
-    fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < OLD_RTC_FOOTER_LEN {
-            return None;
-        }
-        let mut time = [0; 8];
-        let n = if bytes.len() >= RTC_FOOTER_LEN { 8 } else { 4 };
-        time[..n].copy_from_slice(&bytes[40..40 + n]);
-        let unix_time = u64::from_le_bytes(time);
-        let state = RtcState {
-            regs: core::array::from_fn(|i| bytes[i * 4]),
-            latched: core::array::from_fn(|i| bytes[20 + i * 4]),
+    fn decode(kind: ClockKind, bytes: &[u8]) -> Option<Self> {
+        let (state, unix_time) = match kind {
+            ClockKind::Mbc3 => {
+                if bytes.len() < OLD_MBC3_FOOTER_LEN {
+                    return None;
+                }
+                let mut time = [0; 8];
+                let n = if bytes.len() >= MBC3_FOOTER_LEN { 8 } else { 4 };
+                time[..n].copy_from_slice(&bytes[40..40 + n]);
+                let state = RtcState {
+                    regs: core::array::from_fn(|i| bytes[i * 4]),
+                    latched: core::array::from_fn(|i| bytes[20 + i * 4]),
+                };
+                (ClockState::Mbc3(state), u64::from_le_bytes(time))
+            }
         };
         (unix_time != 0).then_some(Self { state, unix_time })
     }
@@ -250,7 +266,7 @@ impl<'d> Card<'d> {
         rom_path: &str,
         ram: &mut [u8],
         blank: u8,
-        has_rtc: bool,
+        clock_kind: Option<ClockKind>,
     ) -> Result<(SaveMap, Option<SavedClock>), CardError> {
         let path = save_path(rom_path)?;
         let mut file = self.fs.root_dir().create_file(&path)?;
@@ -262,14 +278,14 @@ impl<'d> Card<'d> {
         ram[from_file..].fill(blank);
 
         let mut clock = None;
-        if has_rtc {
-            let mut footer = [0; RTC_FOOTER_LEN];
-            let n = (size - from_file).min(RTC_FOOTER_LEN);
+        if let Some(kind) = clock_kind {
+            let mut footer = [0; BLOCK_SIZE];
+            let n = (size - from_file).min(SavedClock::footer_len(kind));
             file.read_exact(&mut footer[..n])?;
-            clock = SavedClock::decode(&footer[..n]);
+            clock = SavedClock::decode(kind, &footer[..n]);
         }
 
-        let wanted = ram.len() + if has_rtc { RTC_FOOTER_LEN } else { 0 };
+        let wanted = ram.len() + clock_kind.map_or(0, SavedClock::footer_len);
         file.seek(SeekFrom::Start(size as u64))?;
         for (end, value) in [(ram.len(), blank), (wanted, 0)] {
             let from = file.seek(SeekFrom::Current(0))? as usize;
@@ -468,7 +484,7 @@ mod tests {
             disk.add("dir/Game A.gb", b"x");
             let card = Card::mount(&mut disk).unwrap();
             let mut ram = vec![0xEE; 0x8000];
-            let (map, clock) = card.open_save("dir/Game A.gb", &mut ram, 0, true).unwrap();
+            let (map, clock) = card.open_save("dir/Game A.gb", &mut ram, 0, Some(ClockKind::Mbc3)).unwrap();
             card.unmount().unwrap();
             assert!(clock.is_none());
             assert!(ram.iter().all(|&b| b == 0));
@@ -479,7 +495,7 @@ mod tests {
                 disk.write_block(lba, &[i as u8; BLOCK_SIZE]).unwrap();
             }
             let file = disk.contents("dir/Game A.sav");
-            assert_eq!(file.len(), 0x8000 + RTC_FOOTER_LEN);
+            assert_eq!(file.len(), 0x8000 + MBC3_FOOTER_LEN);
             assert!(file.iter().enumerate().all(|(i, &b)| b == (i / BLOCK_SIZE) as u8), "{kind:?}");
         }
     }
@@ -487,7 +503,7 @@ mod tests {
     #[test]
     fn reads_saves_from_other_emulators() {
         let saved = SavedClock {
-            state: RtcState { regs: [1, 2, 3, 4, 1], latched: [5, 6, 7, 8, 0] },
+            state: ClockState::Mbc3(RtcState { regs: [1, 2, 3, 4, 1], latched: [5, 6, 7, 8, 0] }),
             unix_time: 1_700_000_000,
         };
         for (footer_len, expected) in [(0, None), (44, Some(saved)), (48, Some(saved))] {
@@ -497,7 +513,7 @@ mod tests {
             disk.add("g.sav", &save);
             let card = Card::mount(&mut disk).unwrap();
             let mut ram = vec![0; 0x2000];
-            let (map, clock) = card.open_save("g.gbc", &mut ram, 0, true).unwrap();
+            let (map, clock) = card.open_save("g.gbc", &mut ram, 0, Some(ClockKind::Mbc3)).unwrap();
             assert_eq!((clock, map.lbas().len()), (expected, 17), "footer={footer_len}");
             assert!(ram.iter().all(|&b| b == 0x5A));
             card.unmount().unwrap();
@@ -512,7 +528,7 @@ mod tests {
             disk.add("g.sav", &vec![7; len]);
             let card = Card::mount(&mut disk).unwrap();
             let mut ram = vec![0xEE; 0x2000];
-            let (map, _) = card.open_save("g.gb", &mut ram, 0, false).unwrap();
+            let (map, _) = card.open_save("g.gb", &mut ram, 0, None).unwrap();
             card.unmount().unwrap();
             assert_eq!(map.lbas().len(), 16);
             let n = len.min(0x2000);
@@ -538,7 +554,7 @@ mod tests {
         let mut disk = RamDisk::formatted(FatKind::Fat16);
         disk.fill();
         let card = Card::mount(&mut disk).unwrap();
-        assert_eq!(card.open_save("g.gb", &mut [0; 0x2000], 0, false).err(), Some(CardError::Full));
+        assert_eq!(card.open_save("g.gb", &mut [0; 0x2000], 0, None).err(), Some(CardError::Full));
     }
 
     #[test]
@@ -546,7 +562,7 @@ mod tests {
         for kind in KINDS {
             let mut disk = RamDisk::formatted(kind);
             let card = Card::mount(&mut disk).unwrap();
-            card.open_save("g.gb", &mut [0; 0x2000], 0, false).unwrap();
+            card.open_save("g.gb", &mut [0; 0x2000], 0, None).unwrap();
             card.unmount().unwrap();
             assert!(!disk.is_marked_in_use(), "{kind:?}");
         }

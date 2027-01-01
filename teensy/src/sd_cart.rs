@@ -65,12 +65,10 @@ pub struct SaveWriter {
 impl SaveWriter {
     /// 1 フレームに 1 回呼ぶ。
     pub fn poll(&mut self, cart: &mut SdCart, screen: &mut impl TextScreen) {
-        let clock = cart.rtc_mut().map(|rtc| {
-            if rtc.take_modified() {
-                self.sync.mark_clock();
-            }
-            SavedClock { state: rtc.state(), unix_time: self.clock.unix_time() }
-        });
+        if cart.take_clock_modified() {
+            self.sync.mark_clock();
+        }
+        let clock = cart.clock_state().map(|state| SavedClock { state, unix_time: self.clock.unix_time() });
         self.sync.poll(cart.ram(), clock, &mut self.sd);
         if self.sync.has_failed() && !self.reported {
             self.reported = true;
@@ -125,8 +123,8 @@ pub unsafe fn select(
     });
     let mut cart = Cartridge::new(rom, ram);
     let writer = writer.map(|(writer, saved)| {
-        if let (Some(rtc), Some(saved)) = (cart.rtc_mut(), saved) {
-            rtc.restore(saved.state, writer.clock.unix_time().saturating_sub(saved.unix_time));
+        if let Some(saved) = saved {
+            cart.restore_clock(saved.state, writer.clock.unix_time().saturating_sub(saved.unix_time));
         }
         writer
     });

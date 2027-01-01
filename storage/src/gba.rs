@@ -174,10 +174,10 @@ mod tests {
         {
             let card = Card::mount(&mut disk).unwrap();
             let mut save = [0xFF; 1024];
-            let (map, _) = card.open_save("sub/old.gba", &mut save, 0xFF, false).unwrap();
+            let (map, _) = card.open_save("sub/old.gba", &mut save, 0xFF, None).unwrap();
             assert_eq!(map.lbas().len(), 2);
             assert!(save[..600].iter().all(|&b| b == 7) && save[600..].iter().all(|&b| b == 0xFF));
-            card.open_save(&builtin_save_name(b"123456789"), &mut save, 0xFF, false).unwrap();
+            card.open_save(&builtin_save_name(b"123456789"), &mut save, 0xFF, None).unwrap();
             card.unmount().unwrap();
         }
         assert_eq!(disk.contents("sub/old.sav")[590..620], [[7; 10].as_slice(), &[0xFF; 20]].concat());

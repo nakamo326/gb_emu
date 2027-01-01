@@ -5,7 +5,8 @@
 
 use crate::huc3::Huc3Rtc;
 use crate::platform::CartridgeBus;
-pub use crate::rtc::{Rtc, RtcState};
+use crate::rtc::Rtc;
+pub use crate::rtc::RtcState;
 
 const ROM_BANK: usize = 0x4000;
 const RAM_BANK: usize = 0x2000;
@@ -218,9 +219,25 @@ pub fn has_battery(rom: &[u8]) -> bool {
     )
 }
 
-/// MBC3 の時計が付いたカートか。
-pub fn has_rtc(rom: &[u8]) -> bool {
-    matches!(header_byte(rom, 0x147), 0x0F | 0x10)
+/// カートに付いている時計の種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockKind {
+    Mbc3,
+}
+
+impl ClockKind {
+    pub fn from_header(rom: &[u8]) -> Option<Self> {
+        match header_byte(rom, 0x147) {
+            0x0F | 0x10 => Some(Self::Mbc3),
+            _ => None,
+        }
+    }
+}
+
+/// 電源を切っている間も残す、時計の状態。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockState {
+    Mbc3(RtcState),
 }
 
 pub struct Cartridge<Rom, Ram> {
@@ -241,7 +258,7 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
     pub fn new(rom: Rom, ram: Ram) -> Self {
         let mbc = Mbc::from_header(rom.as_ref());
         // MBC なしと HuC1 には RAM を無効にする機能がない
-        let rtc = has_rtc(rom.as_ref()).then(Rtc::new);
+        let rtc = (ClockKind::from_header(rom.as_ref()) == Some(ClockKind::Mbc3)).then(Rtc::new);
         let ram_enabled = matches!(mbc, Mbc::None | Mbc::Huc1 { .. });
         let huc3_rtc = matches!(mbc, Mbc::Huc3 { .. }).then(Huc3Rtc::new);
         let mut cart =
@@ -255,9 +272,25 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
         self.ram.as_ref()
     }
 
-    /// MBC3 の時計。付いていないカートでは `None`。
-    pub fn rtc_mut(&mut self) -> Option<&mut Rtc> {
-        self.rtc.as_mut()
+    /// 時計の今の状態。時計のないカートでは `None`。
+    pub fn clock_state(&self) -> Option<ClockState> {
+        self.rtc.as_ref().map(|rtc| ClockState::Mbc3(rtc.state()))
+    }
+
+    /// 保存しておいた状態に戻し、電源を切っていた `elapsed_seconds` 秒だけ進める。種類が違えば何もしない。
+    pub fn restore_clock(&mut self, state: ClockState, elapsed_seconds: u64) {
+        match state {
+            ClockState::Mbc3(state) => {
+                if let Some(rtc) = &mut self.rtc {
+                    rtc.restore(state, elapsed_seconds);
+                }
+            }
+        }
+    }
+
+    /// 前回呼んだ後に、ゲームが時計を書き換えたか。
+    pub fn take_clock_modified(&mut self) -> bool {
+        self.rtc.as_mut().is_some_and(Rtc::take_modified)
     }
 
     /// 存在しないバンクは、実機ではアドレス線が足りずに折り返して見える。
