@@ -30,8 +30,8 @@ The core has two ways to run: `step()` advances one M-cycle at a time, and `run_
 between hardware events so that it is fast enough for the Teensy. Tests run thousands of random programs on both and
 require the CPU state, memory, video, and audio to match.
 
-[Test ROM results](docs/test_rom_results.md) lists what passes and what fails. CI reruns the ROMs and fails if the list
-is out of date.
+Test ROM results for [GB / GBC](docs/test_rom_results.md) and [GBA](docs/gba_test_rom_results.md) list what passes and
+what fails. CI reruns the ROMs and fails if the lists are out of date.
 
 ## Building
 

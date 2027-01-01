@@ -4,7 +4,7 @@
 #   tools/check.sh              # すべて並列に実行する（ビルド済みなら 1 分ほど）
 #   tools/check.sh test bench   # 一部だけ
 #
-# 必要なもの: rustup、python3、bench に qemu-system-arm、conformance に curl
+# 必要なもの: rustup、python3、bench に qemu-system-arm、conformance に curl と git
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
