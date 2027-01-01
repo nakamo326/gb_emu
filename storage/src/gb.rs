@@ -2,7 +2,7 @@
 
 use core::fmt::Write as _;
 
-use gb_core::cartridge::{has_battery, has_rtc, ram_size};
+use gb_core::cartridge::{ClockKind, has_battery, ram_size};
 
 use crate::browser::Action;
 use crate::card::{Card, FileKind, Path, SaveMap, SavedClock};
@@ -65,7 +65,7 @@ impl Gb<'_> {
         if !has_battery(rom) {
             return Some(Selected { rom_len, save: None });
         }
-        match card.open_save(path, ram, 0, has_rtc(rom)) {
+        match card.open_save(path, ram, 0, ClockKind::from_header(rom)) {
             Ok(save) => Some(Selected { rom_len, save: Some(save) }),
             Err(e) => {
                 ui.message(e.message(), "CANNOT SAVE");

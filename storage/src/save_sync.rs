@@ -5,7 +5,7 @@
 //! 完了は次のフレーム以降に確かめるため、カードが遅くても映像と音は途切れない。
 
 use crate::block::{BLOCK_SIZE, Block};
-use crate::card::{MAX_SAVE_BLOCKS, RTC_FOOTER_LEN, SaveMap, SavedClock};
+use crate::card::{MAX_SAVE_BLOCKS, SaveMap, SavedClock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteStatus {
@@ -114,9 +114,7 @@ impl<'a> SaveSync<'a> {
         {
             self.clock_dirty = false;
             self.retry[ram_blocks] = false;
-            let mut block = [0; BLOCK_SIZE];
-            block[..RTC_FOOTER_LEN].copy_from_slice(&clock.encode());
-            card.start_write(self.map.lbas()[ram_blocks], &block);
+            card.start_write(self.map.lbas()[ram_blocks], &clock.encode());
             self.in_flight = Some(ram_blocks);
         }
     }
@@ -152,7 +150,7 @@ impl<'a> SaveSync<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gb_core::cartridge::RtcState;
+    use gb_core::cartridge::{ClockState, RtcState};
     use std::collections::HashMap;
 
     /// 書き込みの完了までに `latency` 回の確認がいるカード。
@@ -248,7 +246,8 @@ mod tests {
         let ram = vec![0; 0x2000];
         let mut changed = ram.clone();
         changed[5] = 9;
-        let clock = SavedClock { state: RtcState { regs: [1, 2, 3, 4, 0], latched: [0; 5] }, unix_time: 77 };
+        let state = ClockState::Mbc3(RtcState { regs: [1, 2, 3, 4, 0], latched: [0; 5] });
+        let clock = SavedClock { state, unix_time: 77 };
         for (ram_now, mark, expected) in [(&ram, false, 0), (&ram, true, 1), (&changed, false, 2)] {
             let mut written = vec![0; ram.len()];
             let mut sync = SaveSync::new(lbas(17), &ram, &mut written);
@@ -261,7 +260,7 @@ mod tests {
             }
             assert_eq!(card.writes, expected);
             if expected > 0 {
-                assert_eq!(card.blocks[&1048][..RTC_FOOTER_LEN], clock.encode());
+                assert_eq!(card.blocks[&1048], clock.encode());
             }
         }
     }

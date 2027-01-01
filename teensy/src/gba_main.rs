@@ -249,7 +249,7 @@ fn main() -> ! {
 
     let save = gba.bus.backup.data_mut();
     let opened = Card::mount(&mut sd).and_then(|card| {
-        let (map, _) = card.open_save(&save_path, save, SAVE_BLANK, false)?;
+        let (map, _) = card.open_save(&save_path, save, SAVE_BLANK, None)?;
         card.unmount()?;
         Ok(map)
     });
