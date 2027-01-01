@@ -6,9 +6,7 @@ fn main() {
     let gba = std::env::var_os("CARGO_FEATURE_GBA").is_some();
     if gba {
         resolve_gba_rom_path();
-    } else if std::env::var_os("CARGO_FEATURE_REAL_CART").is_none() {
-        // GB_ROM 環境変数で上書き可能。未指定時は roms/game.gb を使用。
-        // real-cart では ROM を埋め込まないため解決不要。
+    } else if std::env::var_os("CARGO_FEATURE_EMBED_ROM").is_some() {
         resolve_rom_path();
     }
     build_runtime(gba);
@@ -50,10 +48,19 @@ fn resolve_rom_path() {
 }
 
 fn build_runtime(gba: bool) {
+    let embeds_rom = gba || std::env::var_os("CARGO_FEATURE_EMBED_ROM").is_some();
+    let uses_sd = !embeds_rom && std::env::var_os("CARGO_FEATURE_REAL_CART").is_none();
+
     // FlexRAM のバンク数 (各 32KB、計 16) とスタック。
     // GBA 版は、コードが大きい代わりに、スタックに大きなものを置かない。
-    // DTCM 使用量の目安: GB 版 284KB / 384KB、GBA 版 262KB / 320KB (スタックを含む)
-    let (itcm, dtcm, stack) = if gba { (6, 10, 96 * 1024) } else { (4, 12, 160 * 1024) };
+    // GB の SD カード版は、FAT と選択画面の分だけコードが増える。内蔵 Flash の書き換え中にも動く必要があるので、
+    // コードを Flash に残すことはできない。
+    // DTCM 使用量の目安 (スタックを含む): GB 版 284KB、GBA 版 262KB
+    let (itcm, dtcm, stack) = match (gba, uses_sd) {
+        (true, _) => (6, 10, 96 * 1024),
+        (false, true) => (6, 10, 160 * 1024),
+        (false, false) => (4, 12, 160 * 1024),
+    };
 
     // i.MX RT1062 (Teensy 4.1) 向けランタイムを生成する。
     // FCB / IVT / boot data の配置・FlexRAM バンク設定・リンカスクリプト (t4link.x) を
@@ -61,7 +68,11 @@ fn build_runtime(gba: bool) {
     //
     // Teensy 4.1 の QSPI Flash は 8 MB。Arduino が報告する実用プログラム領域に合わせて
     // 7936 KiB (= 8,126,464 byte) を確保する (末尾は EEPROM エミュレーション等に使われる)。
-    RuntimeBuilder::from_flexspi(Family::Imxrt1060, 7936 * 1024)
+    //
+    // ROM を埋め込まない構成では、448 KiB から後ろを SD カードの ROM の置き場所に使う (src/rom_flash.rs)。
+    // プログラムがそこまで伸びたら、リンクで失敗させる。
+    let flash_size = if embeds_rom { 7936 * 1024 } else { 448 * 1024 };
+    RuntimeBuilder::from_flexspi(Family::Imxrt1060, flash_size)
         // FlexRAM 512 KB = 16 バンク(各32KB)を ITCM/DTCM に配分 (OCRAM は専用 OCRAM2 を使用)
         // CGB 対応で GameBoy 構造体が増大 (PPU VRAM 16KB + buffer 46KB + WRAM 32KB = ~95KB;
         // bg_pixel_buffer はスキャンライン化により 23KB → 160B へ削減済み) したため、
@@ -81,6 +92,7 @@ fn build_runtime(gba: bool) {
         .text(Memory::Itcm)
         // 命令表などの定数は毎命令読むので、待ちがなく、ROM や EWRAM と D-cache を奪い合わない DTCM に置く。
         // 数 MB ある埋め込み ROM だけは `embed_rom!` で `.xip` に置き、Flash から直接読む。
+        // GB の SD カード版は、ROM を Flash へ書いている間 Flash を読めないので、`.xip` に何も置いてはいけない。
         .rodata(Memory::Dtcm)
         .data(Memory::Dtcm)
         .bss(Memory::Dtcm)

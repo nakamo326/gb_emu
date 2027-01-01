@@ -4,6 +4,7 @@ pub mod panel;
 use core::marker::PhantomData;
 
 use gb_core::platform::Display;
+use gb_storage::menu::{TEXT_COLUMNS, TEXT_ROWS, TextScreen};
 
 use cortex_m::peripheral::DWT;
 use embedded_hal::blocking::spi::Write as SpiWrite;
@@ -35,6 +36,10 @@ const OVERLAY_BG: u16 = rgb565(0x00, 0x00, 0x00);
 // セル幅 (font::WIDTH + 1) * scale * 2byte。scale<=4 で 48byte に収まる。
 const GLYPH_ROW_BYTES: usize = (font::WIDTH + 1) * 4 * 2;
 
+// --- 文字だけの画面 (ROM 選択) ---
+const TEXT_SCALE: usize = 2;
+const TEXT_LINE_HEIGHT: usize = 18;
+const TEXT_TOP: usize = 3;
 const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
     ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | ((b as u16) >> 3)
 }
@@ -68,6 +73,19 @@ const fn overlay_is_safe(width: u16, col_offset: u16, row_offset: u16) -> bool {
         && is_safe_coordinate(y + cell_h - 1)
         && is_safe_coordinate(y + cell_h)
         && is_safe_coordinate(y + cell_h * 2 - 1)
+}
+
+/// 文字の画面のどの行の座標も、消灯のコマンドと同じ値にならないか。
+const fn text_is_safe(row_offset: u16) -> bool {
+    let mut row = 0;
+    while row < TEXT_ROWS {
+        let y = (TEXT_TOP + row * TEXT_LINE_HEIGHT) as u16 + row_offset;
+        if !is_safe_coordinate(y) || !is_safe_coordinate(y + TEXT_LINE_HEIGHT as u16 - 1) {
+            return false;
+        }
+        row += 1;
+    }
+    true
 }
 
 /// パネルの RST は 3.3V 固定配線とし、GPIO では駆動しない (pin 8 はカートの A15 に転用)。
@@ -111,6 +129,9 @@ where
                 overlay_is_safe(P::WIDTH, P::COL_OFFSET, P::ROW_OFFSET),
                 "OVERLAY_X/Y のどこかのセルの座標が 0x28 (DISPOFF) か 0x10 (SLPIN) になり、画面が消えうる",
             );
+            assert!(text_is_safe(P::ROW_OFFSET), "文字の行の座標が 0x28 か 0x10 になり、画面が消えうる");
+            assert!(TEXT_COLUMNS * (font::WIDTH + 1) * TEXT_SCALE == P::WIDTH as usize);
+            assert!(TEXT_TOP + TEXT_ROWS * TEXT_LINE_HEIGHT <= P::HEIGHT as usize);
         }
         let mut d = Self {
             spi,
@@ -172,7 +193,7 @@ where
         self.clear_screen();
     }
 
-    fn clear_screen(&mut self) {
+    pub fn clear_screen(&mut self) {
         self.window_set = false;
         self.cmd(CASET);
         self.data_pio(&[0, 0, ((P::WIDTH - 1) >> 8) as u8, (P::WIDTH - 1) as u8]);
@@ -510,6 +531,39 @@ where
                 let der_val = core::ptr::read_volatile(LPSPI4_DER);
                 core::ptr::write_volatile(LPSPI4_DER, der_val & !1);
             }
+        }
+    }
+}
+
+impl<P, SPI, DC> TextScreen for DmaDisplay<P, SPI, DC>
+where
+    P: PanelController,
+    SPI: SpiWrite<u8>,
+    DC: OutputPin,
+{
+    fn text_line(&mut self, row: usize, text: &str, inverted: bool) {
+        assert!(row < TEXT_ROWS);
+        self.wait_dma_complete();
+        // 行の幅いっぱいを 1 つの矩形として送り、窓の設定を 1 回で済ませる
+        let y = TEXT_TOP + row * TEXT_LINE_HEIGHT;
+        self.set_rect(0, y as u16, P::WIDTH, TEXT_LINE_HEIGHT as u16);
+        let _ = self.dc.set_high();
+        let (fg, bg) = if inverted { (OVERLAY_BG, OVERLAY_FG) } else { (OVERLAY_FG, OVERLAY_BG) };
+        const MARGIN: usize = (TEXT_LINE_HEIGHT - font::HEIGHT * TEXT_SCALE) / 2;
+        for y in 0..TEXT_LINE_HEIGHT {
+            let mut line = [0; 240 * 2];
+            let glyph_row = y.checked_sub(MARGIN).map(|y| y / TEXT_SCALE).filter(|&y| y < font::HEIGHT);
+            for (x, pixel) in line.chunks_exact_mut(2).enumerate() {
+                let (column, dot) = (x / TEXT_SCALE / (font::WIDTH + 1), x / TEXT_SCALE % (font::WIDTH + 1));
+                let on = match (glyph_row, text.as_bytes().get(column)) {
+                    (Some(glyph_row), Some(&ch)) if dot < font::WIDTH => {
+                        font::glyph(ch)[glyph_row] >> (font::WIDTH - 1 - dot) & 1 != 0
+                    }
+                    _ => false,
+                };
+                pixel.copy_from_slice(&(if on { fg } else { bg }).to_be_bytes());
+            }
+            let _ = self.spi.write(&line);
         }
     }
 }

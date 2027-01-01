@@ -5,11 +5,20 @@ mod audio;
 #[cfg(feature = "real-cart")]
 mod cartridge;
 mod display;
-#[cfg(not(feature = "real-cart"))]
+#[cfg(feature = "embed-rom")]
 mod embedded_rom;
 mod input;
-#[cfg(not(feature = "real-cart"))]
+#[cfg(feature = "embed-rom")]
 mod flash_cart;
+#[cfg(not(any(feature = "real-cart", feature = "embed-rom")))]
+mod rom_flash;
+#[cfg(not(any(feature = "real-cart", feature = "embed-rom")))]
+mod sd_cart;
+#[cfg(not(any(feature = "real-cart", feature = "embed-rom")))]
+mod usdhc;
+
+#[cfg(all(feature = "real-cart", feature = "embed-rom"))]
+compile_error!("real-cart と embed-rom は同時に使えない");
 
 use teensy4_bsp as bsp;
 use teensy4_panic as _;
@@ -70,12 +79,11 @@ use input::GpioInput;
 ///   - U2 データバンクの 1DIR は Teensy P34 (/RD) へ直結する。
 ///
 /// ROM の供給元は feature で切り替える:
-///   - デフォルト: Flash に埋め込んだ ROM (include_bytes!)。
+///   - デフォルト: SD カードから選んだ ROM。本体の microSD スロット (P42-P47, uSDHC1) を使う。
+///   - `embed-rom`: Flash に埋め込んだ ROM (`make ROM=/path/to/game.gbc build`)。
 ///   - `real-cart`: GPIO バス経由で実カートリッジを読む (`make FEATURES=real-cart build`)。
 
-// デフォルトは roms/game.gb。GB_ROM 環境変数または Makefile の ROM 変数で上書き可能:
-//   make ROM=/path/to/game.gbc build
-#[cfg(not(feature = "real-cart"))]
+#[cfg(feature = "embed-rom")]
 embedded_rom::embed_rom!("GB_ROM_PATH");
 
 /// ヘッダチェックサム (0x14D) を検証する。実カートでは未挿入・配線不良・タイミング不足の検出に使う。
@@ -100,6 +108,10 @@ fn main() -> ! {
         mut gpio4,
         mut dma,
         pins,
+        #[cfg(not(any(feature = "real-cart", feature = "embed-rom")))]
+        srtc,
+        #[cfg(not(any(feature = "real-cart", feature = "embed-rom")))]
+        mut snvs_lp_core,
         ..
     } = board::t41(board::instances());
 
@@ -202,6 +214,27 @@ fn main() -> ! {
 
     let display = DmaDisplay::<St7789, _, _>::new(spi, dc, dma_channel);
 
+    // ボタン入力 (2x4 マトリクス, Left 下端 P27-P32 連続)。ピンの GPIO ポートは型で固定されている。
+    let input = GpioInput::new(
+        &mut gpio1, &mut gpio2, &mut gpio3, &mut gpio4, pins.p27, pins.p28, pins.p29, pins.p30,
+        pins.p31, pins.p32,
+    );
+
+    // ------- ROM の選択 -------
+    // 音声が動いていると、選んでいる間ずっと画面へのノイズ源になる (docs/blackscreen_investigation.md) ので、
+    // 音声より先に済ませる。
+    #[cfg(not(any(feature = "real-cart", feature = "embed-rom")))]
+    let (mut display, mut input) = (display, input);
+    #[cfg(not(any(feature = "real-cart", feature = "embed-rom")))]
+    let (cart, mut save_writer) = {
+        let sd = usdhc::SdCard::new(pins.p42, pins.p43, pins.p44, pins.p45, pins.p46, pins.p47);
+        // Safety: ここでしか呼ばない。この構成では、コードも定数も RAM にある (build.rs)。
+        let selected =
+            unsafe { sd_cart::select(sd, srtc, &mut snvs_lp_core, &mut display, &mut input) };
+        display.clear_screen();
+        selected
+    };
+
     // ------- SAI2 オーディオ (MAX98357A, I2S, Left L4-L6) -------
     let audio = audio::SaiAudio::new(&mut ccm, sai2, pins.p2, pins.p33, pins.p4, pins.p3);
     unsafe {
@@ -212,14 +245,8 @@ fn main() -> ! {
 
     let bootrom = Bootrom::disabled();
 
-    // ボタン入力 (2x4 マトリクス, Left 下端 P27-P32 連続)。ピンの GPIO ポートは型で固定されている。
-    let input = GpioInput::new(
-        &mut gpio1, &mut gpio2, &mut gpio3, &mut gpio4, pins.p27, pins.p28, pins.p29, pins.p30,
-        pins.p31, pins.p32,
-    );
-
     // ------- カートリッジ -------
-    #[cfg(not(feature = "real-cart"))]
+    #[cfg(feature = "embed-rom")]
     let cart = flash_cart::new(ROM);
 
     // p33 (A15) は SaiAudio::new() が SAI2_MCLK として IOMUXC を設定済み (MCLK_DIR=0 のため無出力)。
@@ -298,6 +325,12 @@ fn main() -> ! {
         let r = gb.run_frame();
 
         if r.frame_ready {
+            #[cfg(not(any(feature = "real-cart", feature = "embed-rom")))]
+            if let Some(writer) = &mut save_writer {
+                let (cart, display) = gb.cart_and_display_mut();
+                writer.poll(cart, display);
+            }
+
             let now = gpt1.count();
             let blocked = audio::SaiAudio::take_blocked_us();
             // このフレームの実処理時間 (step 群 + draw) を記録。WFI スリープ待機時間は除外する。

@@ -16,14 +16,18 @@ required-features = ["gba"]
 test = false
 bench = false
 
+# 既定では、SD カードの ROM を選んで動かす。
 [features]
-# ROM を Flash 埋め込みではなく GPIO バス経由で実カートリッジから読む。
+# ROM を SD カードから読まず、ファームウェアに埋め込む。SD カード版の実機確認が済んだら廃止する。
+embed-rom = []
+# ROM を SD カードではなく GPIO バス経由で実カートリッジから読む。
 real-cart = []
 # GBA ランナーバイナリ (`gba-teensy`) 向け。gba-core をゼロ alloc / RGB565 / スキャンライン直出力でリンクする。
 gba = ["dep:gba-core"]
 
 [dependencies]
 gb-core         = { path = "../core", features = ["rgb565-output"] }
+gb-storage      = { path = "../storage" }
 gba-core        = { path = "../gba", default-features = false, features = ["rgb565-output", "scanline-only"], optional = true }
 cortex-m        = { version = "0.7", features = ["critical-section-single-core"] }
 # rt フィーチャで imxrt-rt ベースのランタイム (FCB/IVT/FlexRAM 設定/リンカ生成) を利用
@@ -50,3 +54,9 @@ lto = true
 # エミュレータは計算主体なので速度優先で最適化する ("z"=サイズ優先だと大幅に遅い)。
 # .text は ITCM(192KB) に置いており余裕があるためコードサイズ増加は問題ない。
 opt-level = 3
+
+# 起動時とセーブのときだけ動き、速さはカードで決まる。ITCM に入るよう、小さくする
+[profile.release.package.gb-storage]
+opt-level = "z"
+[profile.release.package.lamfat]
+opt-level = "z"
