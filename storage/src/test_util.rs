@@ -1,9 +1,11 @@
 //! メモリ上の SD カードと Flash。
 
+use gb_core::input::{ButtonState, InputSource};
 use lamfat::{FatType, FormatVolumeOptions, FsOptions, NullTimeProvider, Write};
 
 use crate::block::{BLOCK_SIZE, Block, BlockDevice, DeviceError, Stream};
 use crate::card::Card;
+use crate::menu::{CardSlot, TextScreen};
 use crate::rom_store::{ERASE_SIZE, PAGE_SIZE, RomFlash};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -168,4 +170,72 @@ pub fn rom_with_title(title: &str) -> Vec<u8> {
     rom[0x134..0x134 + title.len()].copy_from_slice(title.as_bytes());
     rom[0x14D] = rom[0x134..=0x14C].iter().fold(0u8, |x, &b| x.wrapping_sub(b).wrapping_sub(1));
     rom
+}
+
+pub struct Screen {
+    rows: Vec<(String, bool)>,
+    columns: usize,
+    /// これまでに選択中だった項目
+    pub history: Vec<String>,
+    /// これまでに出たエラーと進み具合（一覧の 2 行目も混ざる）
+    pub messages: Vec<String>,
+}
+
+impl Screen {
+    pub fn new(columns: usize, rows: usize) -> Self {
+        Self { rows: vec![Default::default(); rows], columns, history: Vec::new(), messages: Vec::new() }
+    }
+}
+
+impl TextScreen for Screen {
+    fn size(&self) -> (usize, usize) {
+        (self.columns, self.rows.len())
+    }
+
+    fn text_line(&mut self, row: usize, text: &str, inverted: bool) {
+        self.rows[row] = (text.to_string(), inverted);
+        if inverted {
+            self.history.push(text.to_string());
+        } else if row == 2 {
+            self.messages.push(text.to_string());
+        }
+    }
+}
+
+/// 1 文字を 1 回の操作とみなし、押しては離す。
+pub struct Script(Vec<ButtonState>);
+
+impl Script {
+    pub fn new(keys: &str) -> Self {
+        let mut states: Vec<_> = keys
+            .chars()
+            .flat_map(|key| {
+                let mut b = ButtonState::default();
+                match key {
+                    'u' => b.up = true,
+                    'd' => b.down = true,
+                    'r' => b.right = true,
+                    'a' => b.a = true,
+                    'b' => b.b = true,
+                    _ => unreachable!(),
+                }
+                [b, ButtonState::default()]
+            })
+            .collect();
+        states.reverse();
+        Self(states)
+    }
+}
+
+impl InputSource for Script {
+    fn poll(&mut self) -> ButtonState {
+        self.0.pop().expect("操作が足りず、始まらなかった")
+    }
+}
+
+impl CardSlot for RamDisk {
+    fn init(&mut self) -> Result<(), DeviceError> {
+        // 1 回目だけカードがない
+        if std::mem::take(&mut self.missing) { Err(DeviceError) } else { Ok(()) }
+    }
 }

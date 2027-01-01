@@ -244,11 +244,12 @@ impl<'d> Card<'d> {
 
     /// `rom_path` のセーブを `ram` へ読み、書き戻し先を調べる。
     ///
-    /// なければ作り、短ければ 0 で埋めて延ばす。ゲーム中に大きさを変えなくて済むようにするため。
+    /// なければ作り、短ければ `blank` (時計は 0) で埋めて延ばす。ゲーム中に大きさを変えなくて済むようにするため。
     pub fn open_save(
         &self,
         rom_path: &str,
         ram: &mut [u8],
+        blank: u8,
         has_rtc: bool,
     ) -> Result<(SaveMap, Option<SavedClock>), CardError> {
         let path = save_path(rom_path)?;
@@ -258,7 +259,7 @@ impl<'d> Card<'d> {
 
         let from_file = size.min(ram.len());
         file.read_exact(&mut ram[..from_file])?;
-        ram[from_file..].fill(0);
+        ram[from_file..].fill(blank);
 
         let mut clock = None;
         if has_rtc {
@@ -270,11 +271,14 @@ impl<'d> Card<'d> {
 
         let wanted = ram.len() + if has_rtc { RTC_FOOTER_LEN } else { 0 };
         file.seek(SeekFrom::Start(size as u64))?;
-        let mut missing = wanted.saturating_sub(size);
-        while missing > 0 {
-            let n = missing.min(BLOCK_SIZE);
-            file.write_all(&[0; BLOCK_SIZE][..n])?;
-            missing -= n;
+        for (end, value) in [(ram.len(), blank), (wanted, 0)] {
+            let from = file.seek(SeekFrom::Current(0))? as usize;
+            let mut missing = end.saturating_sub(from);
+            while missing > 0 {
+                let n = missing.min(BLOCK_SIZE);
+                file.write_all(&[value; BLOCK_SIZE][..n])?;
+                missing -= n;
+            }
         }
         file.flush()?;
 
@@ -464,7 +468,7 @@ mod tests {
             disk.add("dir/Game A.gb", b"x");
             let card = Card::mount(&mut disk).unwrap();
             let mut ram = vec![0xEE; 0x8000];
-            let (map, clock) = card.open_save("dir/Game A.gb", &mut ram, true).unwrap();
+            let (map, clock) = card.open_save("dir/Game A.gb", &mut ram, 0, true).unwrap();
             card.unmount().unwrap();
             assert!(clock.is_none());
             assert!(ram.iter().all(|&b| b == 0));
@@ -493,7 +497,7 @@ mod tests {
             disk.add("g.sav", &save);
             let card = Card::mount(&mut disk).unwrap();
             let mut ram = vec![0; 0x2000];
-            let (map, clock) = card.open_save("g.gbc", &mut ram, true).unwrap();
+            let (map, clock) = card.open_save("g.gbc", &mut ram, 0, true).unwrap();
             assert_eq!((clock, map.lbas().len()), (expected, 17), "footer={footer_len}");
             assert!(ram.iter().all(|&b| b == 0x5A));
             card.unmount().unwrap();
@@ -508,7 +512,7 @@ mod tests {
             disk.add("g.sav", &vec![7; len]);
             let card = Card::mount(&mut disk).unwrap();
             let mut ram = vec![0xEE; 0x2000];
-            let (map, _) = card.open_save("g.gb", &mut ram, false).unwrap();
+            let (map, _) = card.open_save("g.gb", &mut ram, 0, false).unwrap();
             card.unmount().unwrap();
             assert_eq!(map.lbas().len(), 16);
             let n = len.min(0x2000);
@@ -534,6 +538,6 @@ mod tests {
         let mut disk = RamDisk::formatted(FatKind::Fat16);
         disk.fill();
         let card = Card::mount(&mut disk).unwrap();
-        assert_eq!(card.open_save("g.gb", &mut [0; 0x2000], false).err(), Some(CardError::Full));
+        assert_eq!(card.open_save("g.gb", &mut [0; 0x2000], 0, false).err(), Some(CardError::Full));
     }
 }

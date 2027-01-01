@@ -65,7 +65,7 @@ impl Gb<'_> {
         if !has_battery(rom) {
             return Some(Selected { rom_len, save: None });
         }
-        match card.open_save(path, ram, has_rtc(rom)) {
+        match card.open_save(path, ram, 0, has_rtc(rom)) {
             Ok(save) => Some(Selected { rom_len, save: Some(save) }),
             Err(e) => {
                 ui.message(e.message(), "CANNOT SAVE");
@@ -89,79 +89,12 @@ impl Gb<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::DeviceError;
     use crate::browser::{Entry, KeyRepeat};
-    use crate::menu::{CardSlot, Menu, TextScreen};
-    use crate::test_util::{FatKind, RamDisk, RamFlash, rom_with_title};
-    use gb_core::input::{ButtonState, InputSource};
-
-    #[derive(Default)]
-    struct Screen {
-        rows: Vec<(std::string::String, bool)>,
-        /// これまでに選択中だった項目
-        history: Vec<std::string::String>,
-        /// これまでに出たエラー（一覧の 2 行目も混ざる）
-        messages: Vec<std::string::String>,
-    }
-
-    const COLUMNS: usize = 20;
-    const ROWS: usize = 13;
-
-    impl TextScreen for Screen {
-        fn size(&self) -> (usize, usize) {
-            (COLUMNS, ROWS)
-        }
-        fn text_line(&mut self, row: usize, text: &str, inverted: bool) {
-            self.rows.resize(ROWS, Default::default());
-            self.rows[row] = (text.to_string(), inverted);
-            if inverted {
-                self.history.push(text.to_string());
-            } else if row == 2 {
-                self.messages.push(text.to_string());
-            }
-        }
-    }
-
-    /// 1 文字を 1 回の操作とみなし、押しては離す。
-    struct Script(Vec<ButtonState>);
-
-    impl Script {
-        fn new(keys: &str) -> Self {
-            let mut states: Vec<_> = keys
-                .chars()
-                .flat_map(|key| {
-                    let mut b = ButtonState::default();
-                    match key {
-                        'u' => b.up = true,
-                        'd' => b.down = true,
-                        'r' => b.right = true,
-                        'a' => b.a = true,
-                        'b' => b.b = true,
-                        _ => unreachable!(),
-                    }
-                    [b, ButtonState::default()]
-                })
-                .collect();
-            states.reverse();
-            Self(states)
-        }
-    }
-
-    impl InputSource for Script {
-        fn poll(&mut self) -> ButtonState {
-            self.0.pop().expect("操作が足りず、始まらなかった")
-        }
-    }
-
-    impl CardSlot for RamDisk {
-        fn init(&mut self) -> Result<(), DeviceError> {
-            // 1 回目だけカードがない
-            if std::mem::take(&mut self.missing) { Err(DeviceError) } else { Ok(()) }
-        }
-    }
+    use crate::menu::Menu;
+    use crate::test_util::{FatKind, RamDisk, RamFlash, Screen, Script, rom_with_title};
 
     fn run(disk: &mut RamDisk, flash: &mut RamFlash, keys: &str) -> (Selected, Screen, Vec<u8>) {
-        let mut screen = Screen::default();
+        let mut screen = Screen::new(20, 13);
         let mut ram = vec![0xEE; 0x2_0000];
         let mut gb = Gb { flash, ram: &mut ram, selected: None };
         Menu {

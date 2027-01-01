@@ -16,6 +16,8 @@ pub trait TextScreen {
     fn size(&self) -> (usize, usize);
     /// 行全体を書き換える。長すぎる分は切り捨てる。`inverted` は白地に黒。
     fn text_line(&mut self, row: usize, text: &str, inverted: bool);
+    /// 書き換えた行を画面に出す。[`TextScreen::text_line`] ですぐ出る画面では何もしなくてよい。
+    fn show(&mut self) {}
 }
 
 /// 差し替えられるカードのスロット。
@@ -32,6 +34,10 @@ pub trait Console {
     fn files(&self) -> &'static FileKind;
     /// 最初に選んでおく ROM のパス
     fn last(&self) -> Option<Path>;
+    /// カードを使わずに始められる ROM があるか。あれば、選ぶものがないときは一覧を出さない。
+    fn has_builtin_rom(&self) -> bool {
+        false
+    }
     /// `path` の ROM とセーブを読み込む。始められなければ理由を見せ、false を返す。
     fn load(&mut self, ui: &mut Ui, card: &Card, path: &Path) -> bool;
 }
@@ -50,6 +56,8 @@ pub struct Menu<'a> {
     pub entries: &'a mut [Entry],
 }
 
+const BUILTIN: &str = "B: BUILT-IN ROM";
+
 pub(crate) type Line = String<MAX_COLUMNS>;
 
 impl Menu<'_> {
@@ -58,19 +66,28 @@ impl Menu<'_> {
         self.ui.screen.size().1 - 3
     }
 
-    /// ROM が選ばれ、始められるようになるまで戻らない。
+    /// ROM が選ばれ、始められるようになるまで戻らない。カードの ROM を使わないことにしたら false を返す。
     #[inline(never)]
-    pub fn run(&mut self, sd: &mut dyn CardSlot, console: &mut dyn Console) {
+    pub fn run(&mut self, sd: &mut dyn CardSlot, console: &mut dyn Console) -> bool {
         loop {
             let error = match sd.init() {
                 Err(_) => "NO SD CARD",
                 Ok(()) => match self.browse(sd, console) {
-                    Ok(()) => return,
+                    Ok(started) => return started,
                     Err(e) => e.message(),
                 },
             };
             self.ui.message(error, "A: RETRY");
-            while self.ui.wait_key() != Action::Open {}
+            if console.has_builtin_rom() {
+                self.ui.screen.text_line(5, BUILTIN, false);
+            }
+            loop {
+                match self.ui.wait_key() {
+                    Action::Open => break,
+                    Action::Back if console.has_builtin_rom() => return false,
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -78,7 +95,7 @@ impl Menu<'_> {
         &mut self,
         device: &mut dyn BlockDevice,
         console: &mut dyn Console,
-    ) -> Result<(), CardError> {
+    ) -> Result<bool, CardError> {
         let (files, rows) = (console.files(), self.list_rows());
         let card = Card::mount(device)?;
         // 前回の ROM を選んだ状態で始める
@@ -96,8 +113,21 @@ impl Menu<'_> {
         let selected = self.entries[..len].iter().position(|e| Some(e.ordinal()) == ordinal);
         let mut cursor = Cursor::new(selected.unwrap_or(0), len, rows);
 
+        if console.has_builtin_rom() {
+            match &self.entries[..len] {
+                [] => return card.unmount().map(|()| false),
+                [rom] if !rom.is_dir() => {
+                    let path = card.path_of(&dir, rom)?;
+                    if console.load(&mut self.ui, &card, &path) {
+                        return card.unmount().map(|()| true);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         loop {
-            self.draw(files, &dir, len, cursor);
+            self.draw(console, &dir, len, cursor);
             match self.ui.wait_key() {
                 Action::Up => cursor.move_by(-1, len, rows),
                 Action::Down => cursor.move_by(1, len, rows),
@@ -111,6 +141,8 @@ impl Menu<'_> {
                         let from = self.entries[..len].iter().position(|e| Some(e.ordinal()) == ordinal);
                         cursor = Cursor::new(from.unwrap_or(0), len, rows);
                         dir = parent;
+                    } else if console.has_builtin_rom() {
+                        return card.unmount().map(|()| false);
                     }
                 }
                 Action::Open if len == 0 => {}
@@ -122,16 +154,20 @@ impl Menu<'_> {
                         dir = path;
                         cursor = Cursor::default();
                     } else if console.load(&mut self.ui, &card, &path) {
-                        return card.unmount();
+                        return card.unmount().map(|()| true);
                     }
                 }
             }
         }
     }
 
-    fn draw(&mut self, files: &FileKind, dir: &str, len: usize, cursor: Cursor) {
+    fn draw(&mut self, console: &dyn Console, dir: &str, len: usize, cursor: Cursor) {
         let (columns, _) = self.ui.screen.size();
-        let title = if dir.is_empty() { "SD CARD" } else { dir };
+        let title = match dir {
+            "" if console.has_builtin_rom() => BUILTIN,
+            "" => "SD CARD",
+            dir => dir,
+        };
         let mut line = Line::new();
         for c in title.chars().take(columns) {
             let _ = line.push(if c.is_ascii() { c } else { '?' });
@@ -142,7 +178,7 @@ impl Menu<'_> {
             let index = cursor.top + row;
             line.clear();
             if len == 0 && row == 0 {
-                let _ = line.push_str(files.none_found);
+                let _ = line.push_str(console.files().none_found);
             } else if index < len {
                 let entry = &self.entries[index];
                 let prefix = if entry.is_dir() { "/" } else { "" };
@@ -177,6 +213,7 @@ impl Ui<'_> {
 
     /// 次の操作を待つ。
     pub fn wait_key(&mut self) -> Action {
+        self.screen.show();
         loop {
             if let Some(action) = self.keys.update(&self.input.poll()) {
                 return action;
