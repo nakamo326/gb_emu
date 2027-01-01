@@ -5,7 +5,7 @@
 //! | 0x00000000-0x00003FFF | BIOS (16KB) |
 //! | 0x02000000- | EWRAM 256KB (ミラー) |
 //! | 0x03000000- | IWRAM 32KB (ミラー) |
-//! | 0x04000000- | I/O レジスタ |
+//! | 0x04000000-0x040003FE | I/O レジスタ |
 //! | 0x05000000- | パレット RAM 1KB (ミラー) |
 //! | 0x06000000- | VRAM 96KB (ミラー) |
 //! | 0x07000000- | OAM 1KB (ミラー) |
@@ -612,7 +612,7 @@ impl Bus {
     }
 
     fn io_read16(&mut self, addr: u32) -> u16 {
-        let off = (addr & 0x3FF) as usize;
+        let off = io_offset(addr);
         match off {
             0x000..=0x056 => self.ppu.read_io(off),
             0x060..=0x0AE => self.apu.read_io(off),
@@ -636,7 +636,7 @@ impl Bus {
     /// I/O レジスタは 16bit 単位が基本のため、バイトアクセスは mask で表現する。
     /// （IF への ack がバイト書き込みでも隣のバイトに波及しないようにするため）
     fn io_write16(&mut self, addr: u32, val: u16, mask: u16) {
-        let off = (addr & 0x3FF) as usize;
+        let off = io_offset(addr);
         match off {
             0x000..=0x056 => self.ppu.write_io(off, val, mask),
             0x060..=0x0AE => self.apu.write_io(off, val, mask),
@@ -875,6 +875,13 @@ fn step_of(mode: u16, unit: u32) -> i32 {
     }
 }
 
+/// I/O レジスタの番地。他の領域と違ってミラーはなく、0x04000400 以降は何も選ばない。
+/// 実機では 0x04000800 のメモリ制御だけが 64KB ごとに現れるが、対応していない
+#[inline(always)]
+fn io_offset(addr: u32) -> usize {
+    addr as usize & 0xFF_FFFF
+}
+
 /// VRAM は 128KB 空間に 96KB が「64K+32K+32K(後半 32K は前半 32K のミラー)」で載る
 #[inline(always)]
 fn vram_index(addr: u32) -> usize {
@@ -1002,5 +1009,32 @@ mod tests {
         assert_eq!(gba.bus.read16(0x0400_0202), 0x3EFE);
         gba.bus.write8(0x0400_0203, 0xFF);
         assert_eq!(gba.bus.read16(0x0400_0202), 0x00FE);
+    }
+
+    /// 実機の I/O は 0x040003FE までで、その先に繰り返し現れない (GBATEK)。
+    /// 0x04FFF600 からは mGBA のログ用の番地で、0x04000800 はメモリ制御。どちらも書くソフトがある
+    #[test]
+    fn io_registers_are_not_mirrored() {
+        let mut gba = setup(&[]);
+        gba.bus.write16(0x0400_0000, 0x0403);
+        gba.bus.write16(0x0400_0200, 0x0001);
+        gba.bus.write16(0x0400_0208, 1);
+        gba.bus.if_ = 0x0001;
+        gba.bus.halt_request = false;
+
+        for base in [0x0400_0400, 0x0400_0800, 0x0401_0000, 0x04FF_F400, 0x04FF_FC00] {
+            for off in (0..0x400).step_by(4) {
+                gba.bus.write32(base + off, 0xFFFF_FFFF);
+                gba.bus.write16(base + off, 0x5A5A);
+                gba.bus.write8(base + off + 1, 0xA5);
+            }
+            assert_eq!(gba.bus.read16(base + 0x200), 0, "{base:08X}");
+        }
+
+        assert_eq!(gba.bus.read16(0x0400_0000), 0x0403);
+        assert_eq!(gba.bus.read16(0x0400_0200), 0x0001);
+        assert_eq!(gba.bus.read16(0x0400_0202), 0x0001);
+        assert_eq!(gba.bus.read16(0x0400_0208), 1);
+        assert!(!gba.bus.halt_request);
     }
 }
