@@ -30,7 +30,8 @@ const DAT0_HIGH: u32 = 1 << 24;
 const COMMAND_COMPLETE: u32 = 1 << 0;
 const TRANSFER_COMPLETE: u32 = 1 << 1;
 const COMMAND_ERRORS: u32 = 0b1111 << 16;
-const DATA_ERRORS: u32 = 0b111 << 20;
+/// 最後は、まとめて読んだ後に自動で送る CMD12 の失敗
+const DATA_ERRORS: u32 = 0b111 << 20 | 1 << 24;
 
 // SYS_CTRL
 const DIVIDER_MASK: u32 = 0xF << 16 | 0xFF << 8 | 0xF << 4;
@@ -53,6 +54,8 @@ const ABORT: u32 = 3 << 22;
 // MIX_CTRL
 const MIX_MODE_MASK: u32 = 0xFF;
 const MIX_READ: u32 = 1 << 4;
+/// 決めた数のブロックを転送し、終わったら CMD12 で止める
+const MIX_MULTIPLE: u32 = 1 << 5 | 1 << 2 | 1 << 1;
 
 /// FIFO を読み書きする単位
 const FIFO_WORDS: usize = 16;
@@ -223,8 +226,8 @@ impl SdCard {
         self.command(index, arg, kind)
     }
 
-    /// 1 ブロックの転送を伴うコマンドを送る。
-    fn data_command(&mut self, index: u32, lba: u32, mode: u32) -> Result<(), DeviceError> {
+    /// `count` ブロックの転送を伴うコマンドを送る。
+    fn data_command(&mut self, index: u32, lba: u32, count: usize, mode: u32) -> Result<(), DeviceError> {
         if self.interrupted {
             self.recover()?;
         }
@@ -233,7 +236,7 @@ impl SdCard {
         } else {
             lba.checked_mul(BLOCK_SIZE as u32).ok_or(DeviceError)?
         };
-        ral::write_reg!(ral::usdhc, self.regs, BLK_ATT, 1 << 16 | BLOCK_SIZE as u32);
+        ral::write_reg!(ral::usdhc, self.regs, BLK_ATT, (count as u32) << 16 | BLOCK_SIZE as u32);
         ral::modify_reg!(ral::usdhc, self.regs, MIX_CTRL, |v| v & !MIX_MODE_MASK | mode);
         let response = self.command(index, arg, R1 | DATA_PRESENT).inspect_err(|_| self.interrupted = true)?;
         if response & CARD_ERRORS != 0 {
@@ -294,8 +297,8 @@ impl SdCard {
         Ok(())
     }
 
-    fn receive(&mut self, block: &mut Block) -> Result<(), DeviceError> {
-        for words in block.chunks_exact_mut(FIFO_WORDS * 4) {
+    fn receive(&mut self, blocks: &mut [Block]) -> Result<(), DeviceError> {
+        for words in blocks.as_flattened_mut().chunks_exact_mut(FIFO_WORDS * 4) {
             self.wait_buffer(BUFFER_READ_ENABLE)?;
             for word in words.chunks_exact_mut(4) {
                 let data = ral::read_reg!(ral::usdhc, self.regs, DATA_BUFF_ACC_PORT);
@@ -321,7 +324,7 @@ impl SdCard {
         if !self.ready {
             return Err(DeviceError);
         }
-        self.data_command(24, lba, 0)?;
+        self.data_command(24, lba, 1, 0)?;
         self.send(block).inspect_err(|_| self.abandon())
     }
 
@@ -401,13 +404,18 @@ impl CardSlot for SdCard {
 
 impl BlockDevice for SdCard {
     fn read_block(&mut self, lba: u32, block: &mut Block) -> Result<(), DeviceError> {
+        self.read_blocks(lba, core::slice::from_mut(block))
+    }
+
+    fn read_blocks(&mut self, lba: u32, blocks: &mut [Block]) -> Result<(), DeviceError> {
         if !self.ready {
             return Err(DeviceError);
         }
+        let (command, mode) = if blocks.len() > 1 { (18, MIX_READ | MIX_MULTIPLE) } else { (17, MIX_READ) };
         // 接触が悪いと、まれに CRC エラーになる。読み直しても害はない
         for _ in 0..3 {
-            if self.data_command(17, lba, MIX_READ).is_ok() {
-                if self.receive(block).is_ok() {
+            if self.data_command(command, lba, blocks.len(), mode).is_ok() {
+                if self.receive(blocks).is_ok() {
                     return Ok(());
                 }
                 self.abandon();
