@@ -10,7 +10,7 @@ with no FPGA, and drives an SPI LCD and I2S audio. The repository also contains 
 | Part | State |
 |---|---|
 | GB / GBC core (`core/`) | Works. `no_std`, no heap allocation |
-| Teensy 4.1 running ROMs from a microSD card | Implemented, with saves and the MBC3 clock kept on the card. **Not yet run on real hardware**; see the [open checks](docs/hardware_verification.md) (Japanese) |
+| Teensy 4.1 running ROMs from a microSD card | Implemented, with saves and the MBC3 and HuC3 clocks kept on the card. **Not yet run on real hardware**; see the [open checks](docs/hardware_verification.md) (Japanese) |
 | Teensy 4.1 with the ROM embedded in flash | DMG and CGB games were confirmed running on real hardware in July 2026; the core has changed since. Saves are lost at power-off. To be removed once the microSD version is confirmed |
 | Teensy 4.1 reading a physical cartridge | Implemented. The current version has **not been fully verified on real hardware**; see the [open checks](docs/hardware_verification.md) (Japanese) |
 | Handheld PCB and shell (`pcb/`, `shell/`) | Designed. The pre-order checklist is not finished |

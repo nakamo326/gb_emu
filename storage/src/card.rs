@@ -3,7 +3,7 @@
 use core::fmt::Write as _;
 use core::ops::Range;
 
-use gb_core::cartridge::{ClockKind, ClockState, RtcState};
+use gb_core::cartridge::{ClockKind, ClockState, Huc3State, RtcState};
 use heapless::String;
 use lamfat::{FileSystem, FsOptions, LossyOemCpConverter, NullTimeProvider, Read, Seek, SeekFrom, Write};
 
@@ -16,6 +16,8 @@ pub const MAX_SAVE_BLOCKS: usize = 257;
 const MBC3_FOOTER_LEN: usize = 48;
 /// 時刻が 32bit だった古い形式の長さ。
 const OLD_MBC3_FOOTER_LEN: usize = 44;
+/// HuC3 の時計の長さ。mGBA と同じ形式で、時計のメモリを 1 バイトに 2 桁ずつ並べ、時刻を続ける。
+const HUC3_FOOTER_LEN: usize = 136;
 
 /// ルートからの、`/` 区切りのパス。ルート自身は空文字列。
 pub type Path = String<1024>;
@@ -107,6 +109,7 @@ impl SavedClock {
     pub fn footer_len(kind: ClockKind) -> usize {
         match kind {
             ClockKind::Mbc3 => MBC3_FOOTER_LEN,
+            ClockKind::Huc3 => HUC3_FOOTER_LEN,
         }
     }
 
@@ -120,6 +123,14 @@ impl SavedClock {
                     word[0] = reg;
                 }
                 out[40..MBC3_FOOTER_LEN].copy_from_slice(&self.unix_time.to_le_bytes());
+            }
+            ClockState::Huc3(state) => {
+                for (byte, pair) in out.iter_mut().zip(state.memory.chunks_exact(2)) {
+                    *byte = pair[0] & 0x0F | pair[1] << 4;
+                }
+                // 秒を入れる場所はないので、最後に分が変わった時刻を残す
+                let minute_start = self.unix_time.saturating_sub(state.seconds as u64);
+                out[128..HUC3_FOOTER_LEN].copy_from_slice(&minute_start.to_le_bytes());
             }
         }
         out
@@ -140,6 +151,12 @@ impl SavedClock {
                     latched: core::array::from_fn(|i| bytes[20 + i * 4]),
                 };
                 (ClockState::Mbc3(state), u64::from_le_bytes(time))
+            }
+            ClockKind::Huc3 => {
+                let (packed, time) = bytes.get(..HUC3_FOOTER_LEN)?.split_at(128);
+                let memory = core::array::from_fn(|i| packed[i / 2] >> (i % 2 * 4) & 0x0F);
+                let time = u64::from_le_bytes(time.try_into().ok()?);
+                (ClockState::Huc3(Huc3State { memory, seconds: 0 }), time)
             }
         };
         (unix_time != 0).then_some(Self { state, unix_time })
@@ -518,6 +535,32 @@ mod tests {
             assert!(ram.iter().all(|&b| b == 0x5A));
             card.unmount().unwrap();
             assert_eq!(disk.contents("g.sav")[..save.len()], save, "既存の内容を変えない");
+        }
+    }
+
+    /// 桁の並びと時刻の位置が mGBA の `GBMBCHuC3SaveBuffer` と同じで、読み戻しても時刻がずれないこと。
+    #[test]
+    fn huc3_clock_uses_the_mgba_format() {
+        let mut memory = [0; 256];
+        (memory[0x10], memory[0x11], memory[0xFF]) = (0x3, 0xA, 0x7);
+        let saved = SavedClock { state: ClockState::Huc3(Huc3State { memory, seconds: 20 }), unix_time: 1_700_000_050 };
+        let mut footer = [0; HUC3_FOOTER_LEN];
+        (footer[0x08], footer[0x7F]) = (0xA3, 0x70);
+        footer[128..].copy_from_slice(&1_700_000_030u64.to_le_bytes());
+        assert_eq!(saved.encode()[..HUC3_FOOTER_LEN], footer);
+
+        let expected = SavedClock { state: ClockState::Huc3(Huc3State { memory, seconds: 0 }), unix_time: 1_700_000_030 };
+        for (footer_len, expected) in [(0, None), (17, None), (HUC3_FOOTER_LEN, Some(expected))] {
+            let mut save = vec![0x5A; 0x8000];
+            save.extend_from_slice(&footer[..footer_len]);
+            let mut disk = RamDisk::formatted(FatKind::Fat32);
+            disk.add("g.sav", &save);
+            let card = Card::mount(&mut disk).unwrap();
+            let mut ram = vec![0; 0x8000];
+            let (map, clock) = card.open_save("g.gb", &mut ram, 0, Some(ClockKind::Huc3)).unwrap();
+            assert_eq!((clock, map.lbas().len()), (expected, 65), "footer={footer_len}");
+            card.unmount().unwrap();
+            assert_eq!(disk.contents("g.sav").len(), 0x8000 + HUC3_FOOTER_LEN);
         }
     }
 

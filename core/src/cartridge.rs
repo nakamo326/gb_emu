@@ -4,6 +4,7 @@
 //! 実カートリッジは本物の MBC が動くので使わない。
 
 use crate::huc3::Huc3Rtc;
+pub use crate::huc3::Huc3State;
 use crate::platform::CartridgeBus;
 use crate::rtc::Rtc;
 pub use crate::rtc::RtcState;
@@ -215,7 +216,7 @@ pub fn ram_size(rom: &[u8]) -> usize {
 pub fn has_battery(rom: &[u8]) -> bool {
     matches!(
         header_byte(rom, header_base(rom) + 0x147),
-        0x03 | 0x06 | 0x09 | 0x0D | 0x0F | 0x10 | 0x13 | 0x1B | 0x1E | 0xFF
+        0x03 | 0x06 | 0x09 | 0x0D | 0x0F | 0x10 | 0x13 | 0x1B | 0x1E | 0xFE | 0xFF
     )
 }
 
@@ -223,12 +224,14 @@ pub fn has_battery(rom: &[u8]) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockKind {
     Mbc3,
+    Huc3,
 }
 
 impl ClockKind {
     pub fn from_header(rom: &[u8]) -> Option<Self> {
         match header_byte(rom, 0x147) {
             0x0F | 0x10 => Some(Self::Mbc3),
+            0xFE => Some(Self::Huc3),
             _ => None,
         }
     }
@@ -238,6 +241,7 @@ impl ClockKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockState {
     Mbc3(RtcState),
+    Huc3(Huc3State),
 }
 
 pub struct Cartridge<Rom, Ram> {
@@ -274,7 +278,11 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
 
     /// 時計の今の状態。時計のないカートでは `None`。
     pub fn clock_state(&self) -> Option<ClockState> {
-        self.rtc.as_ref().map(|rtc| ClockState::Mbc3(rtc.state()))
+        match (&self.rtc, &self.huc3_rtc) {
+            (Some(rtc), _) => Some(ClockState::Mbc3(rtc.state())),
+            (_, Some(rtc)) => Some(ClockState::Huc3(rtc.state())),
+            _ => None,
+        }
     }
 
     /// 保存しておいた状態に戻し、電源を切っていた `elapsed_seconds` 秒だけ進める。種類が違えば何もしない。
@@ -285,12 +293,18 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
                     rtc.restore(state, elapsed_seconds);
                 }
             }
+            ClockState::Huc3(state) => {
+                if let Some(rtc) = &mut self.huc3_rtc {
+                    rtc.restore(state, elapsed_seconds);
+                }
+            }
         }
     }
 
     /// 前回呼んだ後に、ゲームが時計を書き換えたか。
     pub fn take_clock_modified(&mut self) -> bool {
         self.rtc.as_mut().is_some_and(Rtc::take_modified)
+            || self.huc3_rtc.as_mut().is_some_and(Huc3Rtc::take_modified)
     }
 
     /// 存在しないバンクは、実機ではアドレス線が足りずに折り返して見える。
@@ -678,6 +692,27 @@ mod tests {
         c.write(0x0000, 0x05);
         assert_eq!(c.read(0xA000), 0xFF);
         assert!(c.ram.iter().all(|&byte| byte == 0), "RAM には書かれない");
+    }
+
+    #[test]
+    fn huc3_clock_survives_power_off() {
+        let mut c = cart(0xFE, 4, 0x03);
+        assert!(has_battery(&c.rom));
+        // アラームの時刻の 1 桁目に 9 を書く
+        c.write(0x0000, 0x0B);
+        for command in [0x48, 0x55, 0x39] {
+            c.write(0xA000, command);
+            c.write(0x0000, 0x0D);
+            c.write(0xA000, 0xFE);
+            c.write(0x0000, 0x0B);
+        }
+        assert!(c.take_clock_modified());
+
+        let mut next = cart(0xFE, 4, 0x03);
+        next.restore_clock(c.clock_state().unwrap(), 25 * 3600);
+        let Some(ClockState::Huc3(state)) = next.clock_state() else { panic!("HuC3 の時計がない") };
+        assert_eq!(state.memory[0x58], 9);
+        assert_eq!(state.memory[0x10..0x16], [60 & 0x0F, 60 >> 4, 0, 1, 0, 0], "1 日と 60 分");
     }
 
     #[test]
