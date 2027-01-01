@@ -23,7 +23,8 @@ cd teensy
 make flash                            # SD カードの ROM を選んで動かす
 make FEATURES=real-cart flash         # 実カートリッジから読む
 make ROM=/path/to/game.gb flash       # ROM を埋め込む（SD カード版の実機確認が済んだら廃止する）
-make GBA_ROM=/path/to/game.gba gba-flash
+make gba-flash                        # GBA 版。SD カードの ROM を選んで動かす
+make GBA_ROM=/path/to/game.gba gba-flash  # カードか PSRAM がないときに動かす ROM を替える
 ```
 
 `Teensy Loader` の待ち受けになったら、本体のボタンを押す。
@@ -47,6 +48,18 @@ Teensy 4.1 本体のスロットに挿す。exFAT は読めないので、64GB �
 - ゲーム内でセーブすると、数秒以内に SD カードへ書く。**セーブの直後に電源を切らない**。ゲーム中はカードを抜かない
 - `SAVE FAILED` と出たら、それ以降のセーブは残らない
 - MBC3 の時計を電源を切っている間も進めるには、VBAT に 3V のコイン電池をつなぐ。なければ止まる
+
+### GBA 版
+
+ROM を読み込む PSRAM が Teensy の裏面に要る。8MB のチップを 1 枚か 2 枚付け、その合計までの ROM が動く（32MB の ROM は動かない）。
+カードの準備と操作は GB と同じで、次のところだけが違う。
+
+- `.gba` を置く。大きさは PSRAM の容量まで。読み込みは起動のたびにする
+- ルートに `.gba` が 1 つだけで、フォルダーもなければ、一覧を出さずに始める。ルートに何もなければ、埋め込んだ ROM を始める
+- 一覧の最初の画面か、カードがないときの画面で B を押すと、埋め込んだ ROM（最大約 7MB）を始める
+- 埋め込んだ ROM のセーブは、`1A2B3C4D.SAV` のように ROM の CRC32 を名前にしたファイルに入る
+- ゲームが書き終えてから 1 秒ほど後に SD カードへ書く。書き込みの失敗は画面に出ず、`make log` にだけ出る
+- 時計を使うゲームには Teensy の時計を渡す。`make gba-flash` をしたときの時刻に合う
 
 動いたら[実機で確かめる項目](hardware_verification.md)を見る。
 

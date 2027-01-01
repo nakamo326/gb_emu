@@ -1,8 +1,32 @@
 //! 本体の microSD スロット (uSDHC1、4bit、25MHz)。
 //!
-//! 手順と設定値は i.MX RT1060 リファレンスマニュアルの uSDHC の章と、Teensyduino の SdFat (`SdioTeensy.cpp`)
+//! 手順と設定値は i.MX RT1060 リファレンスマニュアルの uSDHC の章と、Teensyduino の SdFat (`TeensySdio.cpp`)
 //! に合わせた。DMA は使わない。1 ブロックの転送は約 50µs で、書いた後の長い待ち時間はカードの内部処理なので、
 //! DMA にしても短くならない。
+
+//
+// Copyright (c) 2011-2025 Bill Greiman
+// This file is part of the SdFat library for SD memory cards.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included
+// in all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
 
 use bsp::hal::iomuxc::{self, Config, DriveStrength, PullKeeper, Speed};
 use bsp::pins::t41::{P42, P43, P44, P45, P46, P47};
