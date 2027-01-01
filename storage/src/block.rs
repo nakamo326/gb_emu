@@ -139,6 +139,13 @@ impl<'d> Stream<'d> {
     }
 }
 
+/// FAT ライブラリは、閉じるときの最後の書き込みの後に `flush` を呼ばない。
+impl Drop for Stream<'_> {
+    fn drop(&mut self) {
+        let _ = self.write_back();
+    }
+}
+
 impl IoBase for Stream<'_> {
     type Error = StreamError;
 }
@@ -239,6 +246,7 @@ mod tests {
         for i in 0..20 {
             assert_eq!(read(&mut stream, i), i as u8);
         }
+        drop(stream);
         assert_eq!(card.reads, [(0, 1), (1, 16), (17, 1), (18, 1), (19, 1)]);
     }
 
@@ -249,6 +257,7 @@ mod tests {
         for i in [0, 9, 3, 30] {
             assert_eq!(read(&mut stream, i), i as u8);
         }
+        drop(stream);
         assert!(card.reads.iter().all(|&(_, n)| n == 1));
     }
 

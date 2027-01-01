@@ -58,6 +58,7 @@ impl RamDisk {
         let mut stream = Stream::new(&mut disk, first);
         lamfat::format_volume(&mut stream, options).unwrap();
         stream.flush().unwrap();
+        drop(stream);
         if first != 0 {
             let mbr = &mut disk.blocks[0];
             mbr[446 + 4] = 0x0C;
@@ -65,6 +66,14 @@ impl RamDisk {
             mbr[510..].copy_from_slice(&[0x55, 0xAA]);
         }
         disk
+    }
+
+    /// 使い終わった後に消えているはずの、「使用中」の印。
+    pub fn is_marked_in_use(&self) -> bool {
+        let first = if self.blocks[0][0x52..0x55] == *b"FAT" { 0 } else { FIRST_LBA };
+        let boot = &self.blocks[first as usize];
+        let flags = if boot[0x52..0x55] == *b"FAT" { boot[0x41] } else { boot[0x25] };
+        flags & 1 != 0
     }
 
     pub fn set_partition_type(&mut self, kind: u8) {

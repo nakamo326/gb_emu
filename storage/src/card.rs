@@ -540,4 +540,15 @@ mod tests {
         let card = Card::mount(&mut disk).unwrap();
         assert_eq!(card.open_save("g.gb", &mut [0; 0x2000], 0, false).err(), Some(CardError::Full));
     }
+
+    #[test]
+    fn unmounting_clears_the_in_use_mark() {
+        for kind in KINDS {
+            let mut disk = RamDisk::formatted(kind);
+            let card = Card::mount(&mut disk).unwrap();
+            card.open_save("g.gb", &mut [0; 0x2000], 0, false).unwrap();
+            card.unmount().unwrap();
+            assert!(!disk.is_marked_in_use(), "{kind:?}");
+        }
+    }
 }
