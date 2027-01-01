@@ -127,8 +127,8 @@ pub struct Ppu {
 macro_rules! render_view {
     ($ppu:ident) => {
         PpuRenderView {
-            vram: &$ppu.vram[..],
-            oam: &$ppu.oam[..],
+            vram: &$ppu.vram,
+            oam: &$ppu.oam,
             pal_u16: &$ppu.pal_u16,
             #[cfg(feature = "rgb565-output")]
             pal_painter: &$ppu.pal_out,
@@ -492,8 +492,9 @@ impl Ppu {
 
 /// `Ppu::framebuffer` と分離借用するための読み取り専用レンダリングビュー。
 struct PpuRenderView<'a> {
-    vram: &'a [u8],
-    oam: &'a [u8],
+    // 大きさを型に持たせ、番地がマスクで収まると分かる所の範囲の判定をなくす
+    vram: &'a [u8; VRAM_SIZE],
+    oam: &'a [u8; OAM_SIZE],
     pal_u16: &'a [u16; 512],
     pal_painter: &'a [u16; 512],
     dispcnt: u16,
@@ -537,9 +538,7 @@ impl PpuRenderView<'_> {
             semi: [false; WIDTH],
             window: [false; WIDTH],
             has_semi: false,
-            prio_mask: 0,
-            min_x: WIDTH,
-            max_x: 0,
+            blocks: [0; 4],
         };
         if self.dispcnt & 0x1000 != 0 {
             self.render_objs(ly, &mut objs);
@@ -584,32 +583,53 @@ impl PpuRenderView<'_> {
             spans[0] = Span { start: 0, end: WIDTH as u8, ctl: 0x3F };
             return 1;
         }
-        let mut ctl = [(self.winout & 0x3F) as u8; WIDTH];
-        if dispcnt & 0x8000 != 0 {
-            let inside = (self.winout >> 8 & 0x3F) as u8;
-            for (ctl, &hit) in ctl.iter_mut().zip(&objs.window) {
-                if hit {
-                    *ctl = inside;
-                }
-            }
-        }
-        if dispcnt & 0x4000 != 0 && self.win1_in_v {
-            fill_window_h(&mut ctl, self.win1h, (self.winin >> 8 & 0x3F) as u8);
-        }
-        if dispcnt & 0x2000 != 0 && self.win0_in_v {
-            fill_window_h(&mut ctl, self.win0h, (self.winin & 0x3F) as u8);
-        }
+        // WIN0、WIN1 の順に優先する
+        let outside = (self.winout & 0x3F) as u8;
+        let windows = [
+            (dispcnt & 0x2000 != 0 && self.win0_in_v, self.win0h, (self.winin & 0x3F) as u8),
+            (dispcnt & 0x4000 != 0 && self.win1_in_v, self.win1h, (self.winin >> 8 & 0x3F) as u8),
+        ];
 
         let mut count = 0;
+        let mut push = |start: usize, end: usize, ctl: u8| {
+            if count > 0 && spans[count - 1].ctl == ctl {
+                spans[count - 1].end = end as u8;
+            } else {
+                spans[count] = Span { start: start as u8, end: end as u8, ctl };
+                count += 1;
+            }
+        };
+        // 制御値が変わりうるのはウィンドウの端だけなので、端から端までをまとめて決める
         let mut start = 0;
         while start < WIDTH {
-            let value = ctl[start];
-            let mut end = start + 1;
-            while end < WIDTH && ctl[end] == value {
-                end += 1;
+            let mut end = WIDTH;
+            let mut ctl = None;
+            for (enabled, h, value) in windows {
+                if !enabled {
+                    continue;
+                }
+                let (x1, x2) = ((h >> 8) as usize, (h & 0xFF) as usize);
+                for edge in [x1, x2] {
+                    if edge > start {
+                        end = end.min(edge);
+                    }
+                }
+                let inside = if x1 <= x2 { (x1..x2).contains(&start) } else { start < x2 || start >= x1 };
+                if inside && ctl.is_none() {
+                    ctl = Some(value);
+                }
             }
-            spans[count] = Span { start: start as u8, end: end as u8, ctl: value };
-            count += 1;
+            match ctl {
+                Some(ctl) => push(start, end, ctl),
+                // OBJ ウィンドウは、WIN0 と WIN1 の外でだけ効く
+                None if dispcnt & 0x8000 != 0 => {
+                    let inside = (self.winout >> 8 & 0x3F) as u8;
+                    for x in start..end {
+                        push(x, x + 1, if objs.window[x] { inside } else { outside });
+                    }
+                }
+                None => push(start, end, outside),
+            }
             start = end;
         }
         count
@@ -645,13 +665,18 @@ impl PpuRenderView<'_> {
                 }
                 for_each_range(spans, 1 << n, 0..WIDTH, |range| self.paint_bg(n, ly, 0, pal, tag, range, line));
             }
-            if objs.prio_mask & (1 << prio) != 0 {
-                for_each_range(spans, 0x10, objs.min_x..objs.max_x, |range| {
-                    for x in range {
-                        if objs.prio[x] == prio {
-                            let c = objs.color[x];
-                            let semi = if objs.semi[x] { TAG_SEMI } else { 0 };
-                            line[x].put(if P::ENCODED { encode_color(c) } else { c }, obj_tag | semi);
+            let mut blocks = objs.blocks[prio as usize];
+            while blocks != 0 {
+                let first = blocks.trailing_zeros();
+                let count = (blocks >> first).trailing_ones();
+                blocks &= !(((1 << count) - 1) << first);
+                let within = first as usize * 8..(first + count) as usize * 8;
+                for_each_range(spans, 0x10, within, |range| {
+                    let pixels = objs.prio[range.clone()].iter().zip(&objs.color[range.clone()]).zip(&objs.semi[range.clone()]);
+                    for (dst, ((&p, &c), &semi)) in line[range].iter_mut().zip(pixels) {
+                        if p == prio {
+                            let semi = if semi { TAG_SEMI } else { 0 };
+                            dst.put(if P::ENCODED { encode_color(c) } else { c }, obj_tag | semi);
                         }
                     }
                 });
@@ -745,7 +770,7 @@ impl PpuRenderView<'_> {
     }
 
     fn render_objs(&self, ly: usize, line: &mut ObjLine) {
-        let ObjLine { color, prio, semi, window: obj_win, has_semi, prio_mask, min_x, max_x } = line;
+        let ObjLine { color, prio, semi, window: obj_win, has_semi, blocks } = line;
         let oam = self.oam;
         let vram = self.vram;
         let pal_u16 = self.pal_u16;
@@ -755,9 +780,8 @@ impl PpuRenderView<'_> {
 
         // OAM インデックス昇順に走査し、同一ピクセルは優先度値が小さい方
         // （同値なら先勝ち = 若いインデックス）を採用する
-        for i in 0..128usize {
-            let base = i * 8;
-            let attr0 = u16::from_le_bytes([oam[base], oam[base + 1]]);
+        for entry in oam.chunks_exact(8) {
+            let attr0 = u16::from_le_bytes([entry[0], entry[1]]);
             // 非表示 (!affine && bit9) を 1 比較で即スキップ
             if (attr0 & 0x0300) == 0x0200 {
                 continue;
@@ -767,7 +791,7 @@ impl PpuRenderView<'_> {
             if mode == 3 || shape == 3 {
                 continue; // 禁止値
             }
-            let attr1 = u16::from_le_bytes([oam[base + 2], oam[base + 3]]);
+            let attr1 = u16::from_le_bytes([entry[2], entry[3]]);
             let size = (attr1 >> 14) as usize;
             let (w, h) = OBJ_SIZES[shape][size];
             let affine = attr0 & 0x100 != 0;
@@ -801,7 +825,7 @@ impl PpuRenderView<'_> {
             let sx_start = (left + col_start) as usize;
             let sx_end = (left + col_end) as usize;
 
-            let attr2 = u16::from_le_bytes([oam[base + 4], oam[base + 5]]);
+            let attr2 = u16::from_le_bytes([entry[4], entry[5]]);
             let bpp8 = attr0 & 0x2000 != 0;
             let base_tile = (attr2 & 0x3FF) as usize;
             let obj_prio = ((attr2 >> 10) & 3) as u8;
@@ -818,37 +842,42 @@ impl PpuRenderView<'_> {
                 if !bpp8 {
                     let ty_off = (ty & 7) * 4;
                     let pal = &pal_u16[256 + pal_bank * 16..][..16];
-                    if mode == 2 {
-                        for col in col_start..col_end {
-                            let sx = (left + col) as usize;
-                            let tx = (if h_flip { w - 1 - col } else { col }) as usize;
-                            let tile = tile_row_base + (tx >> 3);
-                            if bitmap_mode && tile < 512 {
-                                continue;
-                            }
-                            let b = vram[obj_vram(tile, ty_off + ((tx & 7) >> 1))];
-                            let nib = (b >> ((tx & 1) * 4)) & 0xF;
-                            if nib != 0 {
-                                obj_win[sx] = true;
-                            }
+                    // 8 画素ずつ、1 行分のタイルをまとめて読む
+                    let mut col = col_start;
+                    while col < col_end {
+                        let end = ((col | 7) + 1).min(col_end);
+                        let cols = col..end;
+                        let sx = (left + col) as usize..(left + end) as usize;
+                        col = end;
+                        let tx = (if h_flip { w - 1 - cols.start } else { cols.start }) as usize;
+                        let tile = tile_row_base + (tx >> 3);
+                        if bitmap_mode && tile < 512 {
+                            continue;
                         }
-                    } else {
-                        for col in col_start..col_end {
-                            let sx = (left + col) as usize;
-                            if prio[sx] <= obj_prio {
-                                continue;
+                        let at = obj_vram(tile, ty_off) & !3;
+                        let row = u32::from_le_bytes(vram[at..at + 4].try_into().unwrap());
+                        if row == 0 {
+                            continue;
+                        }
+                        // 左端の画素が下位に来るように並べ、右へ 4bit ずつ送る
+                        let row = if h_flip { (row & 0x0F0F_0F0F) << 4 | row >> 4 & 0x0F0F_0F0F } else { row };
+                        let row = if h_flip { row.swap_bytes() } else { row };
+                        let mut row = row >> ((cols.start & 7) * 4);
+                        if mode == 2 {
+                            for win in &mut obj_win[sx] {
+                                *win |= row & 0xF != 0;
+                                row >>= 4;
                             }
-                            let tx = (if h_flip { w - 1 - col } else { col }) as usize;
-                            let tile = tile_row_base + (tx >> 3);
-                            if bitmap_mode && tile < 512 {
-                                continue;
-                            }
-                            let b = vram[obj_vram(tile, ty_off + ((tx & 7) >> 1))];
-                            let nib = ((b >> ((tx & 1) * 4)) & 0xF) as usize;
-                            if nib != 0 {
-                                color[sx] = pal[nib];
-                                prio[sx] = obj_prio;
-                                semi[sx] = is_semi;
+                            continue;
+                        }
+                        let dst = prio[sx.clone()].iter_mut().zip(&mut color[sx.clone()]).zip(&mut semi[sx]);
+                        for ((prio, color), semi) in dst {
+                            let nib = (row & 0xF) as usize;
+                            row >>= 4;
+                            if nib != 0 && *prio > obj_prio {
+                                *color = pal[nib];
+                                *prio = obj_prio;
+                                *semi = is_semi;
                                 drew_any = true;
                             }
                         }
@@ -944,10 +973,8 @@ impl PpuRenderView<'_> {
             }
 
             if drew_any {
-                *prio_mask |= 1 << obj_prio;
+                blocks[obj_prio as usize] |= (2 << ((sx_end - 1) / 8)) - (1 << (sx_start / 8));
                 *has_semi |= is_semi;
-                *min_x = sx_start.min(*min_x);
-                *max_x = sx_end.max(*max_x);
             }
         }
     }
@@ -962,11 +989,8 @@ struct ObjLine {
     /// OBJ ウィンドウの内側
     window: [bool; WIDTH],
     has_semi: bool,
-    /// 使われている優先度のビットマスク
-    prio_mask: u8,
-    /// 画素がある範囲
-    min_x: usize,
-    max_x: usize,
+    /// 画素がありうる 8 画素ごとの区画のビットマスク。優先度ごとに持つ
+    blocks: [u32; 4],
 }
 
 /// ウィンドウの制御値 (bit0-3: BG、bit4: OBJ、bit5: 色特殊効果) が同じ区間
@@ -1048,7 +1072,7 @@ const fn pack(sum: u32) -> u16 {
 
 #[allow(clippy::too_many_arguments)]
 fn render_text_bg<P: Pixel>(
-    vram: &[u8],
+    vram: &[u8; VRAM_SIZE],
     pal_u16: &[u16; 512],
     cnt: u16,
     hofs: u16,
@@ -1086,12 +1110,7 @@ fn render_text_bg<P: Pixel>(
             let ty = if entry & 0x800 != 0 { ty_flip } else { ty_norm };
             let row_off = char_base + tile * 32 + ty * 4;
             if row_off < 0x1_0000 {
-                let row_word = u32::from_le_bytes([
-                    vram[row_off],
-                    vram[row_off + 1],
-                    vram[row_off + 2],
-                    vram[row_off + 3],
-                ]);
+                let row_word = u32::from_le_bytes(vram[row_off..row_off + 4].try_into().unwrap());
                 if row_word != 0 {
                     let pal = &pal_u16[((entry >> 12) as usize) * 16..][..16];
                     let h_flip = entry & 0x400 != 0;
@@ -1199,7 +1218,7 @@ fn render_text_bg<P: Pixel>(
 
 #[allow(clippy::too_many_arguments)]
 fn render_affine_bg<P: Pixel>(
-    vram: &[u8],
+    vram: &[u8; VRAM_SIZE],
     pal_u16: &[u16; 512],
     cnt: u16,
     pa: i32,
@@ -1209,53 +1228,87 @@ fn render_affine_bg<P: Pixel>(
     tag: u32,
     buf: &mut [P],
 ) {
-    let char_base = ((cnt >> 2 & 3) as usize) * 0x4000;
-    let screen_base = ((cnt >> 8 & 0x1F) as usize) * 0x800;
-    let size_shift = 7 + (cnt >> 14) as usize;
-    let size = 1i32 << size_shift;
-    let size_mask = size - 1;
-    let map_stride_shift = size_shift - 3;
-    // char_base <= 0xC000, tile <= 255 なので char_base + tile*64 + 63 <= 0xFFFF < 0x10000 が常に保証される
-    let tile_map = &vram[screen_base..];
-    let char_mem = &vram[char_base..];
+    let size_shift = 7 + (cnt >> 14) as u32;
+    // 1 枚は 16KB 以下で、BG の VRAM の先頭 64KB から始まるので、どちらも VRAM に収まる
+    let window = |base: usize| -> &[u8; 0x4000] { vram[base..][..0x4000].try_into().unwrap() };
+    let tile_map = window((cnt >> 8 & 0x1F) as usize * 0x800);
+    let char_mem = window((cnt >> 2 & 3) as usize * 0x4000);
 
-    if cnt & 0x2000 != 0 {
-        for dst in buf.iter_mut() {
-            let px = ((fx >> 8) & size_mask) as usize;
-            let py = ((fy >> 8) & size_mask) as usize;
-            fx += pa;
-            fy += pc;
-            let tile = tile_map[((py >> 3) << map_stride_shift) + (px >> 3)] as usize;
-            let idx = char_mem[(tile << 6) + ((py & 7) << 3) + (px & 7)] as usize;
-            if idx != 0 {
-                dst.put(pal_u16[idx], tag);
-            }
+    // はみ出した所を透明にする BG は、画面に入る範囲を先に求め、画素ごとの判定をなくす
+    let mut buf = buf;
+    if cnt & 0x2000 == 0 {
+        let limit = 0x100 << size_shift;
+        let (xs, ys) = (steps_inside(fx, pa, limit, buf.len()), steps_inside(fy, pc, limit, buf.len()));
+        let (start, end) = (xs.start.max(ys.start), xs.end.min(ys.end));
+        if start >= end {
+            return;
         }
-    } else {
-        let size_u = size as u32;
-        for dst in buf.iter_mut() {
-            let px_i = fx >> 8;
-            let py_i = fy >> 8;
-            fx += pa;
+        buf = &mut buf[start..end];
+        fx += pa * start as i32;
+        fy += pc * start as i32;
+    }
+
+    let row = match (size_shift, pc == 0) {
+        (7, false) => affine_row::<P, 4, true>,
+        (8, false) => affine_row::<P, 5, true>,
+        (9, false) => affine_row::<P, 6, true>,
+        (_, false) => affine_row::<P, 7, true>,
+        (7, true) => affine_row::<P, 4, false>,
+        (8, true) => affine_row::<P, 5, false>,
+        (9, true) => affine_row::<P, 6, false>,
+        (_, true) => affine_row::<P, 7, false>,
+    };
+    row(tile_map, char_mem, pal_u16, [fx, fy], [pa, pc], tag, buf);
+}
+
+/// 1 辺が `1 << TILES` タイルの回転拡縮 BG を 1 行塗る。位置は 1/256 画素単位で、端は回り込む。
+/// `ROTATE` でなければ、縦の位置は行の中で変わらない。
+///
+/// 画素ごとの値がレジスタに収まるよう、大きさごとに分けて展開し、呼び出し元にも混ぜない。
+#[inline(never)]
+fn affine_row<P: Pixel, const TILES: u32, const ROTATE: bool>(
+    tile_map: &[u8; 0x4000],
+    char_mem: &[u8; 0x4000],
+    pal: &[u16; 512],
+    [mut fx, mut fy]: [i32; 2],
+    [pa, pc]: [i32; 2],
+    tag: u32,
+    buf: &mut [P],
+) {
+    let mask = (1usize << TILES) - 1;
+    // タイルマップの行の先頭と、タイルの中の行の先頭
+    let rows = |fy: i32| ((fy >> 11) as usize & mask) << TILES | ((fy >> 5) as usize & 0x38) << 16;
+    let mut row = rows(fy);
+    for dst in buf {
+        if ROTATE {
+            row = rows(fy);
             fy += pc;
-            if (px_i as u32) >= size_u || (py_i as u32) >= size_u {
-                continue;
-            }
-            let px = px_i as usize;
-            let py = py_i as usize;
-            let tile = tile_map[((py >> 3) << map_stride_shift) + (px >> 3)] as usize;
-            let idx = char_mem[(tile << 6) + ((py & 7) << 3) + (px & 7)] as usize;
-            if idx != 0 {
-                dst.put(pal_u16[idx], tag);
-            }
+        }
+        let tile = tile_map[row & 0x3FFF | (fx >> 11) as usize & mask] as usize;
+        let idx = char_mem[tile << 6 | row >> 16 | (fx >> 8) as usize & 7] as usize;
+        fx += pa;
+        if idx != 0 {
+            dst.put(pal[idx], tag);
         }
     }
+}
+
+/// `pos` から `step` ずつ `len` 回進むうち、`0..limit` に入っている回の範囲
+fn steps_inside(pos: i32, step: i32, limit: i32, len: usize) -> Range<usize> {
+    // 戻る向きは、端から測り直して進む向きにそろえる
+    let (pos, step) = if step < 0 { (limit - 1 - pos, -step) } else { (pos, step) };
+    if step == 0 {
+        return if (0..limit).contains(&pos) { 0..len } else { 0..0 };
+    }
+    // `to` 以上になる最初の回
+    let first = |to: i32| if pos >= to { 0 } else { (((to - pos - 1) / step) as usize + 1).min(len) };
+    first(0)..first(limit)
 }
 
 /// ビットマップ BG (モード 3-5) も BG2 として回転拡縮できる。画面外にはみ出した部分は透明になる。
 #[allow(clippy::too_many_arguments)]
 fn render_bitmap<P: Pixel>(
-    vram: &[u8],
+    vram: &[u8; VRAM_SIZE],
     pal_u16: &[u16; 512],
     dispcnt: u16,
     pa: i32,
@@ -1311,21 +1364,6 @@ const OBJ_SIZES: [[(i32, i32); 4]; 3] = [
     [(16, 8), (32, 8), (32, 16), (64, 32)],   // 横長
     [(8, 16), (8, 32), (16, 32), (32, 64)],   // 縦長
 ];
-
-/// WINxH の水平範囲に対して制御バイトを一括設定する
-#[inline]
-fn fill_window_h(buf: &mut [u8; WIDTH], h: u16, ctl: u8) {
-    let x1 = (h >> 8) as usize;
-    let x2 = (h & 0xFF) as usize;
-    if x1 <= x2 {
-        let s = x1.min(WIDTH);
-        let e = x2.min(WIDTH);
-        buf[s..e].fill(ctl);
-    } else {
-        buf[..x2.min(WIDTH)].fill(ctl);
-        buf[x1.min(WIDTH)..].fill(ctl);
-    }
-}
 
 /// BG リファレンスレジスタ（28bit 符号付き固定小数点）の半語書き込みマージ
 fn merge_ref(cur: i32, val: u16, mask: u16, hi: bool) -> i32 {
