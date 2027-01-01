@@ -4,7 +4,7 @@ pub mod panel;
 use core::marker::PhantomData;
 
 use gb_core::platform::Display;
-use gb_storage::menu::{TEXT_COLUMNS, TEXT_ROWS, TextScreen};
+use gb_storage::menu::TextScreen;
 
 use cortex_m::peripheral::DWT;
 use embedded_hal::blocking::spi::Write as SpiWrite;
@@ -37,6 +37,9 @@ const OVERLAY_BG: u16 = rgb565(0x00, 0x00, 0x00);
 const GLYPH_ROW_BYTES: usize = (font::WIDTH + 1) * 4 * 2;
 
 // --- 文字だけの画面 (ROM 選択) ---
+/// 240×240 の画面に、12×18 の文字を並べたときの桁数と行数
+const TEXT_COLUMNS: usize = 20;
+const TEXT_ROWS: usize = 13;
 const TEXT_SCALE: usize = 2;
 const TEXT_LINE_HEIGHT: usize = 18;
 const TEXT_TOP: usize = 3;
@@ -541,6 +544,10 @@ where
     SPI: SpiWrite<u8>,
     DC: OutputPin,
 {
+    fn size(&self) -> (usize, usize) {
+        (TEXT_COLUMNS, TEXT_ROWS)
+    }
+
     fn text_line(&mut self, row: usize, text: &str, inverted: bool) {
         assert!(row < TEXT_ROWS);
         self.wait_dma_complete();

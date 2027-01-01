@@ -7,7 +7,8 @@ use gb_core::cartridge::Cartridge;
 use gb_core::input::InputSource;
 use gb_storage::browser::Entry;
 use gb_storage::card::SavedClock;
-use gb_storage::menu::{Menu, Selected, TextScreen};
+use gb_storage::gb::{Gb, Selected};
+use gb_storage::menu::{Menu, TextScreen, Ui};
 use gb_storage::save_sync::SaveSync;
 use teensy4_bsp as bsp;
 
@@ -99,15 +100,18 @@ pub unsafe fn select(
         &mut *ptr
     };
     let mut flash = unsafe { InternalFlash::new() };
-    let mut menu = Menu {
-        screen,
-        input,
-        wait_frame: &mut || cortex_m::asm::delay(bsp::board::ARM_FREQUENCY / 60),
+    let mut gb = Gb { flash: &mut flash, ram: &mut buffers.ram, selected: None };
+    Menu {
+        ui: Ui {
+            screen,
+            input,
+            wait_frame: &mut || cortex_m::asm::delay(bsp::board::ARM_FREQUENCY / 60),
+            keys: Default::default(),
+        },
         entries: &mut buffers.entries,
-        ram: &mut buffers.ram,
-        keys: Default::default(),
-    };
-    let Selected { rom_len, save } = menu.run(&mut sd, &mut flash);
+    }
+    .run(&mut sd, &mut gb);
+    let Selected { rom_len, save } = gb.selected.expect("menu returned without a ROM");
 
     log::info!("sd: rom={rom_len} save={}", save.is_some());
 

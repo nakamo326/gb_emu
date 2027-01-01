@@ -1,6 +1,7 @@
 //! FAT でフォーマットした SD カード上の、ROM とセーブのファイル。
 
 use core::fmt::Write as _;
+use core::ops::Range;
 
 use gb_core::cartridge::RtcState;
 use heapless::String;
@@ -70,6 +71,21 @@ type Fs<'d> = FileSystem<Stream<'d>, NullTimeProvider, LossyOemCpConverter>;
 type FatDir<'a, 'd> = lamfat::Dir<'a, Stream<'d>, NullTimeProvider, LossyOemCpConverter>;
 type FatFile<'a, 'd> = lamfat::File<'a, Stream<'d>, NullTimeProvider, LossyOemCpConverter>;
 type FatEntry<'a, 'd> = lamfat::DirEntry<'a, Stream<'d>, NullTimeProvider, LossyOemCpConverter>;
+
+/// 一覧に出すファイルの種類。
+pub struct FileKind {
+    pub extensions: &'static [&'static str],
+    /// ヘッダの中の、タイトルがある場所
+    pub title: Range<u32>,
+    /// 1 つもないときに出す文
+    pub none_found: &'static str,
+}
+
+impl FileKind {
+    fn matches(&self, name: &str) -> bool {
+        name.rsplit_once('.').is_some_and(|(_, ext)| self.extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+    }
+}
 
 /// ファイルが前回と同じものかを見分ける値。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,9 +172,9 @@ impl<'d> Card<'d> {
         Ok(if path.is_empty() { root } else { root.open_dir(path)? })
     }
 
-    /// `dir` にあるフォルダーと ROM を、フォルダー、名前の順に並べて `out` へ入れ、その数を返す。
+    /// `dir` にあるフォルダーと `files` を、フォルダー、名前の順に並べて `out` へ入れ、その数を返す。
     /// 入りきらない分は捨てる。
-    pub fn list(&self, dir: &str, out: &mut [Entry]) -> Result<usize, CardError> {
+    pub fn list(&self, dir: &str, files: &FileKind, out: &mut [Entry]) -> Result<usize, CardError> {
         let mut n = 0;
         for (ordinal, entry) in self.dir(dir)?.iter().enumerate() {
             let entry = entry?;
@@ -175,8 +191,8 @@ impl<'d> Card<'d> {
             if push_name(&mut name, &entry).is_err() || name.starts_with('.') {
                 continue;
             }
-            if entry.is_dir() || is_rom_name(&name) {
-                out[n] = Entry::new(ordinal, entry.is_dir(), &label(&entry, &name)?);
+            if entry.is_dir() || files.matches(&name) {
+                out[n] = Entry::new(ordinal, entry.is_dir(), &label(&entry, &name, files)?);
                 n += 1;
             }
         }
@@ -317,11 +333,6 @@ fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
-fn is_rom_name(name: &str) -> bool {
-    name.rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gb") || ext.eq_ignore_ascii_case("gbc"))
-}
-
 /// 拡張子を `.sav` に替えたパス。
 fn save_path(rom_path: &str) -> Result<Path, CardError> {
     let stem = rom_path.rsplit_once('.').map_or(rom_path, |(stem, _)| stem);
@@ -351,6 +362,7 @@ fn push_name(path: &mut Path, entry: &FatEntry<'_, '_>) -> Result<(), CardError>
 fn label(
     entry: &FatEntry<'_, '_>,
     name: &str,
+    files: &FileKind,
 ) -> Result<String<{ Entry::MAX_LABEL }>, CardError> {
     let mut label = String::new();
     if name.is_ascii() {
@@ -363,10 +375,11 @@ fn label(
         return Ok(label);
     }
     let mut title = [0; 16];
-    if entry.is_file() && entry.len() >= 0x150 {
+    let title = &mut title[..files.title.len()];
+    if entry.is_file() && entry.len() >= files.title.end as u64 {
         let mut file = entry.to_file();
-        file.seek(SeekFrom::Start(0x134))?;
-        file.read_exact(&mut title)?;
+        file.seek(SeekFrom::Start(files.title.start as u64))?;
+        file.read_exact(title)?;
     }
     let title = title.iter().take_while(|b| (0x20..0x7F).contains(*b));
     for &b in title {
@@ -384,13 +397,14 @@ fn label(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gb::FILES;
     use crate::test_util::{FatKind, RamDisk, rom_with_title};
 
     const KINDS: [FatKind; 3] = [FatKind::Fat16, FatKind::Fat32, FatKind::WholeDisk];
 
     fn list(card: &Card, dir: &str) -> Vec<(bool, std::string::String)> {
         let mut entries = vec![Entry::EMPTY; 64];
-        let n = card.list(dir, &mut entries).unwrap();
+        let n = card.list(dir, &FILES, &mut entries).unwrap();
         entries[..n].iter().map(|e| (e.is_dir(), e.label().to_string())).collect()
     }
 
@@ -419,7 +433,7 @@ mod tests {
             disk.add(&format!("{i}.gb"), b"x");
         }
         let card = Card::mount(&mut disk).unwrap();
-        assert_eq!(card.list("", &mut [Entry::EMPTY; 3]).unwrap(), 3);
+        assert_eq!(card.list("", &FILES, &mut [Entry::EMPTY; 3]).unwrap(), 3);
     }
 
     #[test]
@@ -429,9 +443,9 @@ mod tests {
         disk.add("フォルダ/ゲーム 1.gb", &data);
         let card = Card::mount(&mut disk).unwrap();
         let mut entries = [Entry::EMPTY; 4];
-        assert_eq!(card.list("", &mut entries).unwrap(), 1);
+        assert_eq!(card.list("", &FILES, &mut entries).unwrap(), 1);
         let dir = card.path_of("", &entries[0]).unwrap();
-        assert_eq!(card.list(&dir, &mut entries).unwrap(), 1);
+        assert_eq!(card.list(&dir, &FILES, &mut entries).unwrap(), 1);
         let path = card.path_of(&dir, &entries[0]).unwrap();
         assert_eq!(path, "フォルダ/ゲーム 1.gb");
         assert_eq!(card.ordinal_of(&dir, "ゲーム 1.gb").unwrap(), Some(entries[0].ordinal()));
