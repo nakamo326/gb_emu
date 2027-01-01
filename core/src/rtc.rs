@@ -1,5 +1,5 @@
 /// 1 秒あたりの通常速度の M-cycle 数。
-const CYCLES_PER_SECOND: u32 = 1 << 20;
+pub(crate) const CYCLES_PER_SECOND: u32 = 1 << 20;
 
 const HALT: u8 = 0x40;
 const DAY_OVERFLOW: u8 = 0x80;

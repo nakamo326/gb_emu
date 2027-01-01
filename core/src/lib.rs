@@ -15,6 +15,7 @@ mod fuzz_tests;
 mod known_limitations_tests;
 pub mod gameboy;
 pub mod hram;
+mod huc3;
 pub mod input;
 pub mod joypad;
 pub mod mmu;
