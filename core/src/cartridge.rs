@@ -3,6 +3,7 @@
 //! PC では `Vec<u8>`、Teensy では Flash 上の ROM と OCRAM 上の RAM を渡して共用する。
 //! 実カートリッジは本物の MBC が動くので使わない。
 
+use crate::huc3::Huc3Rtc;
 use crate::platform::CartridgeBus;
 use crate::rtc::Rtc;
 
@@ -12,8 +13,9 @@ const RAM_BANK: usize = 0x2000;
 /// MBC の種類と、読み出し位置の計算に必要なレジスタ。
 ///
 /// 対応していないもの:
-/// - HuC1 の赤外線（常に受光なしと読める）
-/// - HuC3・MBC6・MBC7・TAMA5・ポケットカメラ（MBC なしとして扱う）
+/// - HuC1 と HuC3 の赤外線（常に受光なしと読める）
+/// - HuC3 のブザー（理由は `huc3.rs` にある）
+/// - MBC6・MBC7・TAMA5・ポケットカメラ（MBC なしとして扱う）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mbc {
     None,
@@ -27,6 +29,8 @@ enum Mbc {
     Mbc5 { rom_bank: u16, ram_bank: u8, rumble: bool },
     /// `ir` が true なら、RAM の代わりに赤外線の受光レジスタが見える。
     Huc1 { rom_bank: u8, ram_bank: u8, ir: bool },
+    /// `mode` は 0xA000–0xBFFF に見えるもの。RAM、時計、赤外線を切り替える。
+    Huc3 { rom_bank: u8, ram_bank: u8, mode: u8 },
     Mmm01(Mmm01),
 }
 
@@ -139,6 +143,7 @@ impl Mbc {
             0x0B..=0x0D => Mbc::Mmm01(Mmm01::default()),
             0x0F..=0x13 => Mbc::Mbc3 { rom_bank: 1, ram_bank: 0 },
             kind @ 0x19..=0x1E => Mbc::Mbc5 { rom_bank: 1, ram_bank: 0, rumble: kind >= 0x1C },
+            0xFE => Mbc::Huc3 { rom_bank: 1, ram_bank: 0, mode: 0 },
             0xFF => Mbc::Huc1 { rom_bank: 1, ram_bank: 0, ir: false },
             _ => Mbc::None,
         }
@@ -156,9 +161,10 @@ impl Mbc {
                 };
                 [if mode { high } else { 0 }, high | low]
             }
-            Mbc::Mbc2 { rom_bank } | Mbc::Mbc3 { rom_bank, .. } | Mbc::Huc1 { rom_bank, .. } => {
-                [0, rom_bank as usize]
-            }
+            Mbc::Mbc2 { rom_bank }
+            | Mbc::Mbc3 { rom_bank, .. }
+            | Mbc::Huc1 { rom_bank, .. }
+            | Mbc::Huc3 { rom_bank, .. } => [0, rom_bank as usize],
             Mbc::Mbc5 { rom_bank, .. } => [0, rom_bank as usize],
             Mbc::Mmm01(regs) => regs.rom_banks(),
         }
@@ -168,7 +174,9 @@ impl Mbc {
         match self {
             Mbc::None | Mbc::Mbc2 { .. } | Mbc::Mbc1 { mode: false, .. } => 0,
             Mbc::Mbc1 { high, .. } => high as usize,
-            Mbc::Mbc3 { ram_bank, .. } | Mbc::Huc1 { ram_bank, .. } => ram_bank as usize,
+            Mbc::Mbc3 { ram_bank, .. } | Mbc::Huc1 { ram_bank, .. } | Mbc::Huc3 { ram_bank, .. } => {
+                ram_bank as usize
+            }
             Mbc::Mmm01(regs) => regs.ram_bank(),
             // Rumble 付きでは bit3 がモーターにつながっている
             Mbc::Mbc5 { ram_bank, rumble, .. } => {
@@ -188,7 +196,7 @@ pub fn ram_size(rom: &[u8]) -> usize {
     match header_byte(rom, base + 0x147) {
         // MBC2 はチップに 512 × 4bit を内蔵し、ヘッダの RAM サイズは 0 になっている
         0x05 | 0x06 => 0x200,
-        0x02 | 0x03 | 0x08 | 0x09 | 0x0C | 0x0D | 0x10 | 0x12 | 0x13 | 0x1A | 0x1B | 0x1D | 0x1E | 0xFF => {
+        0x02 | 0x03 | 0x08 | 0x09 | 0x0C | 0x0D | 0x10 | 0x12 | 0x13 | 0x1A | 0x1B | 0x1D | 0x1E | 0xFE | 0xFF => {
             match header_byte(rom, base + 0x149) {
                 0x01 => 0x800,
                 0x02 => 0x2000,
@@ -212,6 +220,8 @@ pub struct Cartridge<Rom, Ram> {
     ram_offset: usize,
     /// MBC3 の時計。付いていないカートでは `None`
     rtc: Option<Rtc>,
+    /// HuC3 の時計。ほかのカートでは `None`
+    huc3_rtc: Option<Huc3Rtc>,
 }
 
 impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
@@ -220,7 +230,9 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
         // MBC なしと HuC1 には RAM を無効にする機能がない
         let rtc = matches!(header_byte(rom.as_ref(), 0x147), 0x0F | 0x10).then(Rtc::new);
         let ram_enabled = matches!(mbc, Mbc::None | Mbc::Huc1 { .. });
-        let mut cart = Self { rom, ram, mbc, ram_enabled, rom_offsets: [0; 2], ram_offset: 0, rtc };
+        let huc3_rtc = matches!(mbc, Mbc::Huc3 { .. }).then(Huc3Rtc::new);
+        let mut cart =
+            Self { rom, ram, mbc, ram_enabled, rom_offsets: [0; 2], ram_offset: 0, rtc, huc3_rtc };
         cart.update_offsets();
         cart
     }
@@ -290,6 +302,16 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
                 0x4000..=0x5FFF => *ram_bank = val & 0x03,
                 _ => {}
             },
+            (Mbc::Huc3 { rom_bank, ram_bank, mode }, _) => match addr {
+                0x0000..=0x1FFF => {
+                    *mode = val & 0x0F;
+                    self.ram_enabled = matches!(*mode, 0x00 | 0x0A);
+                }
+                // MBC5 と同じく、バンク 0 も選べる
+                0x2000..=0x3FFF => *rom_bank = val & 0x7F,
+                0x4000..=0x5FFF => *ram_bank = val & 0x03,
+                _ => {}
+            },
             (Mbc::Mmm01(regs), _) => {
                 if addr < 0x2000 {
                     self.ram_enabled = enables_ram;
@@ -308,7 +330,12 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
                     _ => 0xFF,
                 };
             }
-            Mbc::Huc1 { ir: true, .. } => return 0xC0, // 受光なし
+            Mbc::Huc1 { ir: true, .. } | Mbc::Huc3 { mode: 0x0E, .. } => return 0xC0, // 受光なし
+            Mbc::Huc3 { mode: 0x0C, .. } => {
+                return self.huc3_rtc.as_ref().map_or(0xFF, Huc3Rtc::read_response);
+            }
+            // コマンドはすぐに終わるので、時計のマイコンはいつも空いている
+            Mbc::Huc3 { mode: 0x0D, .. } => return 0xFF,
             _ => {}
         }
         let Some(index) = self.ram_index(addr) else { return 0xFF };
@@ -330,6 +357,16 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
                 return;
             }
             Mbc::Huc1 { ir: true, .. } => return,
+            Mbc::Huc3 { mode, .. } if mode != 0x0A => {
+                if let Some(rtc) = &mut self.huc3_rtc {
+                    match mode {
+                        0x0B => rtc.write_command(val),
+                        0x0D => rtc.write_semaphore(val),
+                        _ => {} // モード 0 の RAM は読み出し専用
+                    }
+                }
+                return;
+            }
             _ => {}
         }
         if let Some(index) = self.ram_index(addr) {
@@ -357,6 +394,8 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> CartridgeBus for Cartridg
     #[inline(always)]
     fn advance_clock(&mut self, m_cycles: u32) {
         if let Some(rtc) = &mut self.rtc {
+            rtc.advance(m_cycles);
+        } else if let Some(rtc) = &mut self.huc3_rtc {
             rtc.advance(m_cycles);
         }
     }
@@ -540,6 +579,66 @@ mod tests {
         assert_eq!(c.read(0xA000), 0xC0);
         c.write(0x0000, 0x00);
         assert_eq!(c.read(0xA000), 0x42);
+    }
+
+    #[test]
+    fn huc3_banks_rom_and_protects_ram_in_mode_0() {
+        let mut c = cart(0xFE, 128, 0x03);
+        assert_eq!(visible_banks(&c), (0, 1));
+        for (val, expected) in [(0x45, 0x45), (0xFF, 0x7F), (0x00, 0x00)] {
+            c.write(0x2000, val);
+            assert_eq!(visible_banks(&c), (0, expected));
+        }
+        c.write(0x0000, 0x0A);
+        for bank in 0..4 {
+            c.write(0x4000, bank);
+            c.write(0xA123, 0x10 + bank);
+        }
+        c.write(0x0000, 0x00);
+        for bank in 0..4 {
+            c.write(0x4000, bank);
+            c.write(0xA123, 0x77);
+            assert_eq!(c.read(0xA123), 0x10 + bank, "モード 0 では読み出しだけできる");
+        }
+    }
+
+    #[test]
+    fn huc3_maps_clock_and_infrared_instead_of_ram() {
+        let mut c = cart(0xFE, 4, 0x03);
+        // ゲームが起動時に行う状態の確認
+        c.write(0x0000, 0x0D);
+        assert_eq!(c.read(0xA000) & 1, 1);
+        c.write(0x0000, 0x0B);
+        c.write(0xA000, 0x62);
+        c.write(0x0000, 0x0D);
+        c.write(0xA000, 0xFE);
+        assert_eq!(c.read(0xA000) & 1, 1);
+        c.write(0x0000, 0x0C);
+        assert_eq!(c.read(0xBFFF) & 0x0F, 1, "窓の中の位置は関係ない");
+
+        c.write(0x0000, 0x0E);
+        c.write(0xA000, 0x01);
+        assert_eq!(c.read(0xA000), 0xC0);
+        c.write(0x0000, 0x05);
+        assert_eq!(c.read(0xA000), 0xFF);
+        assert!(c.ram.iter().all(|&byte| byte == 0), "RAM には書かれない");
+    }
+
+    #[test]
+    fn huc3_clock_follows_emulated_time() {
+        let mut c = cart(0xFE, 4, 0x03);
+        for _ in 0..60 {
+            c.advance_clock(1 << 20);
+        }
+        // 時刻を写し取り、0 番地から分の下位の桁を読む
+        for command in [0x60, 0x40, 0x50, 0x10] {
+            c.write(0x0000, 0x0B);
+            c.write(0xA000, command);
+            c.write(0x0000, 0x0D);
+            c.write(0xA000, 0xFE);
+        }
+        c.write(0x0000, 0x0C);
+        assert_eq!(c.read(0xA000), 0x91);
     }
 
     /// 32 バンクの MMM01。先頭はふつうの MBC1 のゲームで、末尾 32KB にメニューがある。
