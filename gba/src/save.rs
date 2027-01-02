@@ -7,6 +7,8 @@
 /// 最大の Flash 128KB に合わせたバッファの大きさ
 pub const SAVE_SIZE: usize = 0x2_0000;
 const BANK_SIZE: usize = 0x1_0000;
+/// ホストが変更分だけをファイルに書くときの単位。SD カードのブロックに合わせる
+pub const SAVE_BLOCK: usize = 512;
 
 #[cfg(feature = "alloc")]
 pub(crate) type SaveBuf = alloc::boxed::Box<[u8]>;
@@ -79,8 +81,10 @@ pub struct Backup {
     kind: SaveKind,
     flash: Flash,
     eeprom: Eeprom,
-    /// 書き込みがあった（ホストのセーブファイル永続化判定用）
+    /// 書き込みがあった。ホストは、書き込みが落ち着いたかを見るためにこれを消してよい
     pub dirty: bool,
+    /// ホストがまだファイルに書いていないブロック
+    changed: [u32; SAVE_SIZE / SAVE_BLOCK / 32],
 }
 
 impl Backup {
@@ -91,6 +95,7 @@ impl Backup {
             flash: Flash { state: FlashState::Idle, erase: false, id_mode: false, bank: 0 },
             eeprom: Eeprom { addr_bits: 14, received: 0, count: 0, read: None },
             dirty: false,
+            changed: [0; _],
         }
     }
 
@@ -111,10 +116,37 @@ impl Backup {
         &self.data[..self.len()]
     }
 
+    /// ホストがセーブファイルを直接読み込むための [`data`](Self::data)
+    pub fn data_mut(&mut self) -> &mut [u8] {
+        let len = self.data().len();
+        &mut self.data[..len]
+    }
+
     /// セーブファイルの中身を戻す。長い分は捨てる
     pub fn load(&mut self, save: &[u8]) {
         let n = save.len().min(self.len());
         self.data[..n].copy_from_slice(&save[..n]);
+    }
+
+    fn mark(&mut self, start: usize, len: usize) {
+        self.dirty = true;
+        for block in start / SAVE_BLOCK..(start + len).div_ceil(SAVE_BLOCK) {
+            self.mark_changed(block);
+        }
+    }
+
+    /// `block` をファイルに書けなかったときに、もう一度書く対象に戻す。
+    pub fn mark_changed(&mut self, block: usize) {
+        self.changed[block / 32] |= 1 << (block % 32);
+    }
+
+    /// ファイルにまだ書いていないブロックを 1 つ取り出す。`data()` の `block * SAVE_BLOCK` から
+    /// [`SAVE_BLOCK`] バイトを書く
+    pub fn take_changed(&mut self) -> Option<usize> {
+        let i = self.changed.iter().position(|&bits| bits != 0)?;
+        let block = i * 32 + self.changed[i].trailing_zeros() as usize;
+        self.changed[i] &= self.changed[i] - 1;
+        Some(block)
     }
 
     // ---- 0x0E000000 からの 8bit バス (SRAM / Flash) ----
@@ -135,9 +167,11 @@ impl Backup {
     pub(crate) fn write(&mut self, addr: u32, val: u8) {
         let a = addr as usize & (BANK_SIZE - 1);
         match self.kind {
+            // 同じ値を書き直し続けるゲームのために、変わったときだけ記録する
+            SaveKind::Sram if self.data[a] == val => {}
             SaveKind::Sram => {
                 self.data[a] = val;
-                self.dirty = true;
+                self.mark(a, 1);
             }
             SaveKind::Flash64 | SaveKind::Flash128 => self.write_flash(a, val),
             SaveKind::Eeprom => {}
@@ -150,7 +184,7 @@ impl Backup {
         match (state, a, val) {
             (FlashState::Program, ..) => {
                 self.data[base + a] = val;
-                self.dirty = true;
+                self.mark(base + a, 1);
             }
             (FlashState::SelectBank, 0, _) => self.flash.bank = val as usize & 1,
             (FlashState::Idle, 0x5555, 0xAA) => self.flash.state = FlashState::Unlock1,
@@ -168,12 +202,12 @@ impl Backup {
                     (0x5555, 0x10) if erase => {
                         let len = self.len();
                         self.data[..len].fill(0xFF);
-                        self.dirty = true;
+                        self.mark(0, len);
                     }
                     (_, 0x30) if erase => {
                         let sector = base + (a & 0xF000);
                         self.data[sector..sector + 0x1000].fill(0xFF);
-                        self.dirty = true;
+                        self.mark(sector, 0x1000);
                     }
                     _ => {}
                 }
@@ -237,7 +271,7 @@ impl Backup {
         } else {
             let data = (e.received >> 1) as u64;
             self.data[base..base + 8].copy_from_slice(&data.to_be_bytes());
-            self.dirty = true;
+            self.mark(base, 8);
         }
     }
 }
@@ -303,6 +337,35 @@ mod tests {
         ] {
             assert_eq!(Gba::new(rom_with(id, 0x200), None).bus.backup.kind(), kind);
         }
+    }
+
+    #[test]
+    fn changed_blocks_are_reported_once() {
+        let mut gba = Gba::new(rom_with(b"FLASH1M_V103", 0x200), None);
+        let command = |gba: &mut Gba, val| {
+            gba.bus.write8(0x0E00_5555, 0xAA);
+            gba.bus.write8(0x0E00_2AAA, 0x55);
+            gba.bus.write8(0x0E00_5555, val);
+        };
+        command(&mut gba, 0xB0);
+        gba.bus.write8(0x0E00_0000, 1); // 後半の 64KB
+        command(&mut gba, 0xA0);
+        gba.bus.write8(0x0E00_0201, 0x12);
+        command(&mut gba, 0x80);
+        gba.bus.write8(0x0E00_5555, 0xAA);
+        gba.bus.write8(0x0E00_2AAA, 0x55);
+        gba.bus.write8(0x0E00_F000, 0x30);
+        let backup = &mut gba.bus.backup;
+        let changed: Vec<_> = core::iter::from_fn(|| backup.take_changed()).collect();
+        assert_eq!(changed, [&[0x81][..], &(0xF8..0x100).collect::<Vec<_>>()].concat());
+        backup.mark_changed(3);
+        assert_eq!((backup.take_changed(), backup.take_changed()), (Some(3), None));
+
+        let mut gba = Gba::new(rom_with(b"SRAM_V113", 0x200), None);
+        gba.bus.write8(0x0E00_0000, 0xFF);
+        assert!(!gba.bus.backup.dirty);
+        gba.bus.write8(0x0E00_7FFF, 0);
+        assert_eq!(gba.bus.backup.take_changed(), Some(0x3F));
     }
 
     #[test]

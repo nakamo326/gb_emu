@@ -4,23 +4,59 @@
 //! ROM 側にあり、BIOS の音の関数では SoundBias と MidiKey2Freq だけを使う。IntrWait 系は BIOS 割り込みフラグ (0x03007FF8) の
 //! 規約に従う: ユーザーハンドラがフラグを立て、ここで照合・クリアする。
 
-use super::Cpu;
+use super::{Cpu, IntrWait};
 use crate::bus::Bus;
 use core::f64::consts::{PI, TAU};
 
 /// BIOS 割り込みフラグのミラーアドレス（IWRAM 終端 - 8）
 pub const BIOS_IRQ_FLAGS: u32 = 0x0300_7FF8;
 
+/// SWI の入口と出口にかかる時間 (mGBA の bios.c)
+const SWI_CYCLES: u32 = 45;
+
 pub(super) fn execute(cpu: &mut Cpu, bus: &mut Bus, num: u32) {
     match num {
-        0x00 => soft_reset(cpu, bus),
-        0x01 => register_ram_reset(cpu, bus),
-        0x02 | 0x03 => cpu.halted = true, // Halt / Stop
-        0x04 => intr_wait(cpu, bus, cpu.regs[0] != 0, cpu.regs[1] as u16),
-        0x05 => intr_wait(cpu, bus, true, 1), // VBlankIntrWait
-        0x06 => div(cpu, cpu.regs[0] as i32, cpu.regs[1] as i32),
-        0x07 => div(cpu, cpu.regs[1] as i32, cpu.regs[0] as i32), // DivArm
-        0x08 => cpu.regs[0] = isqrt(cpu.regs[0]),
+        // 待つだけの関数と、戻らない関数
+        0x00 => return soft_reset(cpu, bus),
+        0x02 | 0x03 => {
+            cpu.halted = true; // Halt / Stop
+            bus.batch.stop();
+            return;
+        }
+        0x04 => return intr_wait(cpu, bus, cpu.regs[0] != 0, cpu.regs[1] as u16),
+        0x05 => return intr_wait(cpu, bus, true, 1), // VBlankIntrWait
+        _ => {}
+    }
+    let cycles = run(cpu, bus, num);
+    cpu.spend(bus, SWI_CYCLES + cycles);
+}
+
+/// 関数を実行し、かかる時間を返す。
+///
+/// 時間は概算。Div と LZ77 は mGBA の bios.c、CpuSet と CpuFastSet は hle-bios.s のループに合わせ、
+/// ほかは同じ作りのループとして 1 単位あたりの命令数を見積もった。
+fn run(cpu: &mut Cpu, bus: &mut Bus, num: u32) -> u32 {
+    match num {
+        0x01 => return register_ram_reset(cpu, bus),
+        0x06 => return div(cpu, cpu.regs[0] as i32, cpu.regs[1] as i32),
+        0x07 => return div(cpu, cpu.regs[1] as i32, cpu.regs[0] as i32), // DivArm
+        0x0B => return cpu_set(cpu, bus),
+        0x0C => return cpu_fast_set(cpu, bus),
+        0x0E => return bg_affine_set(cpu, bus),
+        0x0F => return obj_affine_set(cpu, bus),
+        0x10 => return bit_unpack(cpu, bus),
+        0x11 => return lz77(cpu, bus, false),
+        0x12 => return lz77(cpu, bus, true),
+        0x13 => return huff_uncomp(cpu, bus),
+        0x14 => return rl_uncomp(cpu, bus, false),
+        0x15 => return rl_uncomp(cpu, bus, true),
+        0x16 => return diff8_unfilter(cpu, bus, false),
+        0x17 => return diff8_unfilter(cpu, bus, true),
+        0x18 => return diff16_unfilter(cpu, bus),
+        0x08 => {
+            cpu.regs[0] = isqrt(cpu.regs[0]);
+            return 200;
+        }
         0x09 => {
             // ArcTan: 入力 1.14 固定小数点、出力 ±0x4000 = ±π/2
             let t = cpu.regs[0] as i16 as f64 / 16384.0;
@@ -33,20 +69,7 @@ pub(super) fn execute(cpu: &mut Cpu, bus: &mut Bus, num: u32) {
             let theta = libm::atan2(y, x);
             cpu.regs[0] = ((theta / TAU * 65536.0) as i32 as u32) & 0xFFFF;
         }
-        0x0B => cpu_set(cpu, bus),
-        0x0C => cpu_fast_set(cpu, bus),
         0x0D => cpu.regs[0] = 0xBAAE_187F, // GetBiosChecksum (AGB の既知値)
-        0x0E => bg_affine_set(cpu, bus),
-        0x0F => obj_affine_set(cpu, bus),
-        0x10 => bit_unpack(cpu, bus),
-        0x11 => lz77(cpu, bus, false),
-        0x12 => lz77(cpu, bus, true),
-        0x13 => huff_uncomp(cpu, bus),
-        0x14 => rl_uncomp(cpu, bus, false),
-        0x15 => rl_uncomp(cpu, bus, true),
-        0x16 => diff8_unfilter(cpu, bus, false),
-        0x17 => diff8_unfilter(cpu, bus, true),
-        0x18 => diff16_unfilter(cpu, bus),
         0x19 => {
             // SoundBias: レベルだけを変え、上位ビット（分解能）は残す
             let level = if cpu.regs[0] != 0 { 0x200 } else { 0 };
@@ -54,8 +77,10 @@ pub(super) fn execute(cpu: &mut Cpu, bus: &mut Bus, num: u32) {
             bus.write16(0x0400_0088, val);
         }
         0x1F => midi_key_to_freq(cpu, bus),
-        _ => {}
+        _ => return 0,
     }
+    // 決まった手順の短い計算
+    50
 }
 
 fn soft_reset(cpu: &mut Cpu, bus: &mut Bus) {
@@ -70,27 +95,34 @@ fn soft_reset(cpu: &mut Cpu, bus: &mut Bus) {
     }
     cpu.regs[14] = 0;
     cpu.regs[15] = if flag == 0 { 0x0800_0000 } else { 0x0200_0000 };
-    cpu.branched = true;
+    cpu.extra_cycles |= super::BRANCHED;
+    bus.batch.stop();
 }
 
-fn register_ram_reset(cpu: &mut Cpu, bus: &mut Bus) {
+fn register_ram_reset(cpu: &mut Cpu, bus: &mut Bus) -> u32 {
     let flags = cpu.regs[0];
+    let mut cycles = 0;
     if flags & 0x01 != 0 {
+        cycles += 0x1_0000 * (1 + bus.timing.sequential(4, 0x0200_0000));
         bus.ewram_mut().fill(0);
     }
     if flags & 0x02 != 0 {
+        cycles += 0x1F80 * (1 + bus.timing.sequential(4, 0x0300_0000));
         // IWRAM はスタック等が使う終端 0x200 バイトを残してクリア
         let iwram = bus.iwram_mut();
         let end = iwram.len() - 0x200;
         iwram[..end].fill(0);
     }
     if flags & 0x04 != 0 {
+        cycles += 0x100 * (1 + bus.timing.sequential(4, 0x0500_0000));
         bus.ppu.clear_palette();
     }
     if flags & 0x08 != 0 {
+        cycles += 0x6000 * (1 + bus.timing.sequential(4, 0x0600_0000));
         bus.ppu.vram.fill(0);
     }
     if flags & 0x10 != 0 {
+        cycles += 0x100 * (1 + bus.timing.sequential(4, 0x0700_0000));
         bus.ppu.oam.fill(0);
     }
     // SIO のリセット (bit5) は、SIO がないので何もしない
@@ -114,12 +146,13 @@ fn register_ram_reset(cpu: &mut Cpu, bus: &mut Bus) {
         bus.write16(IO + 0x204, 0);
         bus.write16(IO + 0x208, 0);
     }
+    cycles
 }
 
 fn intr_wait(cpu: &mut Cpu, bus: &mut Bus, discard_old: bool, mask: u16) {
     // BIOS 実装と同じく IME を強制的に有効化する
     bus.ime = true;
-    bus.batch_break = true;
+    bus.batch.stop();
     let flags = bus.read16(BIOS_IRQ_FLAGS);
     if !discard_old && flags & mask != 0 {
         bus.write16(BIOS_IRQ_FLAGS, flags & !mask);
@@ -128,7 +161,9 @@ fn intr_wait(cpu: &mut Cpu, bus: &mut Bus, discard_old: bool, mask: u16) {
     if discard_old {
         bus.write16(BIOS_IRQ_FLAGS, flags & !mask);
     }
-    cpu.intr_wait_mask = Some(mask);
+    // ここではまだ、この命令の次の番地になっていない
+    let size = if cpu.thumb() { 2 } else { 4 };
+    cpu.intr_wait = Some(IntrWait { mask, resume: cpu.regs[15].wrapping_sub(size) });
     cpu.halted = true;
 }
 
@@ -140,18 +175,21 @@ fn midi_key_to_freq(cpu: &mut Cpu, bus: &mut Bus) {
     cpu.regs[0] = (base * libm::exp2((key - 180.0) / 12.0)) as u32;
 }
 
-fn div(cpu: &mut Cpu, num: i32, den: i32) {
+fn div(cpu: &mut Cpu, num: i32, den: i32) -> u32 {
     if den == 0 {
         // 実 BIOS はハング相当。ゼロ除算 panic を避けるだけの安全弁
         cpu.regs[0] = if num < 0 { u32::MAX } else { 1 };
         cpu.regs[1] = num as u32;
         cpu.regs[3] = 1;
-        return;
+        return 24;
     }
     let q = num.wrapping_div(den);
     cpu.regs[0] = q as u32;
     cpu.regs[1] = num.wrapping_rem(den) as u32;
     cpu.regs[3] = q.wrapping_abs() as u32;
+    // 商の桁数だけ回る
+    let loops = (den.unsigned_abs().leading_zeros() as i32 - num.unsigned_abs().leading_zeros() as i32).max(1);
+    11 + 13 * loops as u32
 }
 
 fn isqrt(x: u32) -> u32 {
@@ -165,13 +203,16 @@ fn isqrt(x: u32) -> u32 {
     r
 }
 
-fn cpu_set(cpu: &mut Cpu, bus: &mut Bus) {
+fn cpu_set(cpu: &mut Cpu, bus: &mut Bus) -> u32 {
     let mut src = cpu.regs[0];
     let mut dst = cpu.regs[1];
     let cnt = cpu.regs[2];
     let count = cnt & 0x1F_FFFF;
     let fill = cnt & 1 << 24 != 0;
-    if cnt & 1 << 26 != 0 {
+    let unit = if cnt & 1 << 26 != 0 { 4 } else { 2 };
+    let load = if fill { 0 } else { 2 + bus.timing.first(unit, src) };
+    let cycles = count * (5 + load + bus.timing.first(unit, dst));
+    if unit == 4 {
         let fill_val = bus.read32(src);
         for _ in 0..count {
             let v = if fill {
@@ -198,15 +239,18 @@ fn cpu_set(cpu: &mut Cpu, bus: &mut Bus) {
             dst = dst.wrapping_add(2);
         }
     }
+    cycles
 }
 
-fn cpu_fast_set(cpu: &mut Cpu, bus: &mut Bus) {
+fn cpu_fast_set(cpu: &mut Cpu, bus: &mut Bus) -> u32 {
     let mut src = cpu.regs[0];
     let mut dst = cpu.regs[1];
     let cnt = cpu.regs[2];
     // 常に 32bit、8 ワード単位に切り上げ
     let count = (cnt & 0x1F_FFFF).next_multiple_of(8);
     let fill = cnt & 1 << 24 != 0;
+    let load = if fill { 0 } else { 2 + bus.timing.sequential(4, src) * 8 };
+    let cycles = count / 8 * (5 + load + bus.timing.sequential(4, dst) * 8);
     let fill_val = bus.read32(src);
     for _ in 0..count {
         let v = if fill {
@@ -219,12 +263,13 @@ fn cpu_fast_set(cpu: &mut Cpu, bus: &mut Bus) {
         bus.write32(dst, v);
         dst = dst.wrapping_add(4);
     }
+    cycles
 }
 
 /// BgAffineSet: 回転拡縮パラメータを計算する。
 /// pa=sx·cosθ, pb=-sx·sinθ, pc=sy·sinθ, pd=sy·cosθ、
 /// 始点 = テクスチャ原点 - 行列×画面中心。
-fn bg_affine_set(cpu: &mut Cpu, bus: &mut Bus) {
+fn bg_affine_set(cpu: &mut Cpu, bus: &mut Bus) -> u32 {
     let mut src = cpu.regs[0];
     let mut dst = cpu.regs[1];
     for _ in 0..cpu.regs[2] {
@@ -250,9 +295,10 @@ fn bg_affine_set(cpu: &mut Cpu, bus: &mut Bus) {
         bus.write32(dst.wrapping_add(12), ((oy - pc * cx - pd * cy) * 256.0) as i32 as u32);
         dst = dst.wrapping_add(16);
     }
+    cpu.regs[2] * 120
 }
 
-fn obj_affine_set(cpu: &mut Cpu, bus: &mut Bus) {
+fn obj_affine_set(cpu: &mut Cpu, bus: &mut Bus) -> u32 {
     let mut src = cpu.regs[0];
     let mut dst = cpu.regs[1];
     let offset = cpu.regs[3];
@@ -268,6 +314,7 @@ fn obj_affine_set(cpu: &mut Cpu, bus: &mut Bus) {
         bus.write16(dst.wrapping_add(offset.wrapping_mul(3)), (sy * cos * 256.0) as i32 as u16);
         dst = dst.wrapping_add(offset.wrapping_mul(4));
     }
+    cpu.regs[2] * 80
 }
 
 /// 伸長したバイト列をバスへ書き出す。
@@ -307,15 +354,20 @@ impl ByteWriter {
 }
 
 /// LZ77UnComp。4KB リングバッファでヒープ割当なしに伸長する。
-fn lz77(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) {
+fn lz77(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) -> u32 {
     let src = cpu.regs[0];
     let dst = cpu.regs[1];
     let size = (bus.read32(src) >> 8) as usize;
     let mut window = [0u8; 4096];
     let mut writer = ByteWriter::new(dst, halfword);
     let mut written = 0usize;
+    let load = bus.timing.first(2, src);
+    let copy = 10 + bus.timing.first(2, dst) * 2 + if halfword { 4 } else { 0 };
+    let store = bus.timing.first(2, dst);
+    let mut cycles = 20;
     let mut sp = src.wrapping_add(4);
     while written < size {
+        cycles += 14 + load;
         let flags = bus.read8(sp);
         sp = sp.wrapping_add(1);
         for bit in (0..8).rev() {
@@ -327,6 +379,7 @@ fn lz77(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) {
                 let b1 = bus.read8(sp.wrapping_add(1)) as usize;
                 sp = sp.wrapping_add(2);
                 let len = (b0 >> 4) + 3;
+                cycles += 32 + load * 2 + len as u32 * copy;
                 let disp = ((b0 & 0xF) << 8 | b1) + 1;
                 for _ in 0..len {
                     if written >= size {
@@ -338,6 +391,7 @@ fn lz77(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) {
                     written += 1;
                 }
             } else {
+                cycles += 32 + load + store;
                 let v = bus.read8(sp);
                 sp = sp.wrapping_add(1);
                 window[written & 4095] = v;
@@ -347,21 +401,26 @@ fn lz77(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) {
         }
     }
     writer.finish(bus);
+    cycles
 }
 
 /// RLUnComp。ヒープ割当なしでストリーミング伸長する。
-fn rl_uncomp(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) {
+fn rl_uncomp(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) -> u32 {
     let src = cpu.regs[0];
     let dst = cpu.regs[1];
     let size = (bus.read32(src) >> 8) as usize;
     let mut writer = ByteWriter::new(dst, halfword);
     let mut written = 0usize;
+    let load = bus.timing.first(2, src);
+    let store = 10 + bus.timing.first(2, dst);
+    let mut cycles = 20;
     let mut sp = src.wrapping_add(4);
     while written < size {
         let f = bus.read8(sp);
         sp = sp.wrapping_add(1);
         if f & 0x80 != 0 {
             let len = ((f as usize & 0x7F) + 3).min(size - written);
+            cycles += 20 + load * 2 + len as u32 * store;
             let v = bus.read8(sp);
             sp = sp.wrapping_add(1);
             for _ in 0..len {
@@ -370,6 +429,7 @@ fn rl_uncomp(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) {
             written += len;
         } else {
             let len = ((f as usize & 0x7F) + 1).min(size - written);
+            cycles += 20 + load + len as u32 * (load + store);
             for _ in 0..len {
                 let v = bus.read8(sp);
                 writer.push(bus, v);
@@ -379,10 +439,11 @@ fn rl_uncomp(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) {
         }
     }
     writer.finish(bus);
+    cycles
 }
 
 /// BitUnPack。1/2/4/8bit の画素を、より広い画素に広げる（1bit のフォントを 4bpp タイルにするなど）。
-fn bit_unpack(cpu: &mut Cpu, bus: &mut Bus) {
+fn bit_unpack(cpu: &mut Cpu, bus: &mut Bus) -> u32 {
     let src = cpu.regs[0];
     let mut dst = cpu.regs[1];
     let info = cpu.regs[2];
@@ -390,7 +451,7 @@ fn bit_unpack(cpu: &mut Cpu, bus: &mut Bus) {
     let src_bits = bus.read8(info.wrapping_add(2)) as u32;
     let dst_bits = bus.read8(info.wrapping_add(3)) as u32;
     if !matches!(src_bits, 1 | 2 | 4 | 8) || !matches!(dst_bits, 1 | 2 | 4 | 8 | 16 | 32) {
-        return;
+        return 0;
     }
     let offset = bus.read32(info.wrapping_add(4));
     let offset_zero = offset >> 31 != 0;
@@ -415,17 +476,20 @@ fn bit_unpack(cpu: &mut Cpu, bus: &mut Bus) {
             }
         }
     }
+    len * (14 + bus.timing.first(2, src) + 8 / src_bits * 10)
 }
 
 /// HuffUnComp。4bit か 8bit の単位の Huffman 符号を、32bit ずつ書き出す。
-fn huff_uncomp(cpu: &mut Cpu, bus: &mut Bus) {
+fn huff_uncomp(cpu: &mut Cpu, bus: &mut Bus) -> u32 {
     let src = cpu.regs[0] & !3;
     let mut dst = cpu.regs[1];
     let header = bus.read32(src);
     let bits = header & 0xF;
     if !matches!(bits, 4 | 8) {
-        return;
+        return 0;
     }
+    let node_cycles = 14 + bus.timing.first(2, src);
+    let mut cycles = 20;
     let words = (header >> 8).div_ceil(4);
     let root = src.wrapping_add(5);
     let stream = src.wrapping_add(4 + (bus.read8(src.wrapping_add(4)) as u32 + 1) * 2);
@@ -442,6 +506,7 @@ fn huff_uncomp(cpu: &mut Cpu, bus: &mut Bus) {
                 sp = sp.wrapping_add(4);
                 stream_left = 32;
             }
+            cycles += node_cycles;
             let right = stream_word >> 31;
             stream_word <<= 1;
             stream_left -= 1;
@@ -449,7 +514,7 @@ fn huff_uncomp(cpu: &mut Cpu, bus: &mut Bus) {
             let node = bus.read8(node_addr) as u32;
             node_addr = (node_addr & !1).wrapping_add((node & 0x3F) * 2 + 2 + right);
             if node_addr >= stream {
-                return; // 木の外を指す壊れたデータ
+                return cycles; // 木の外を指す壊れたデータ
             }
             // bit7: 左の子がデータ、bit6: 右の子がデータ
             if node & (0x80 >> right) != 0 {
@@ -462,10 +527,11 @@ fn huff_uncomp(cpu: &mut Cpu, bus: &mut Bus) {
         bus.write32(dst, out);
         dst = dst.wrapping_add(4);
     }
+    cycles
 }
 
 /// Diff8bitUnFilter。隣との差で書かれたバイト列を元に戻す。
-fn diff8_unfilter(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) {
+fn diff8_unfilter(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) -> u32 {
     let src = cpu.regs[0] & !3;
     let size = bus.read32(src) >> 8;
     let mut writer = ByteWriter::new(cpu.regs[1], halfword);
@@ -475,9 +541,10 @@ fn diff8_unfilter(cpu: &mut Cpu, bus: &mut Bus, halfword: bool) {
         writer.push(bus, v);
     }
     writer.finish(bus);
+    size * (10 + bus.timing.first(2, src) + bus.timing.first(2, cpu.regs[1]))
 }
 
-fn diff16_unfilter(cpu: &mut Cpu, bus: &mut Bus) {
+fn diff16_unfilter(cpu: &mut Cpu, bus: &mut Bus) -> u32 {
     let src = cpu.regs[0] & !3;
     let dst = cpu.regs[1];
     let size = bus.read32(src) >> 8;
@@ -486,6 +553,7 @@ fn diff16_unfilter(cpu: &mut Cpu, bus: &mut Bus) {
         v = v.wrapping_add(bus.read16(src.wrapping_add(4 + i)));
         bus.write16(dst.wrapping_add(i), v);
     }
+    size / 2 * (10 + bus.timing.first(2, src) + bus.timing.first(2, dst))
 }
 
 #[cfg(all(test, feature = "alloc"))]

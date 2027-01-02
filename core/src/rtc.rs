@@ -16,11 +16,65 @@ pub struct Rtc {
     /// 次の秒に向けて経過した M-cycle 数
     sub_second: u32,
     latch_armed: bool,
+    /// 前回 [`Rtc::take_modified`] を呼んだ後に、ゲームが時刻を書き換えたか
+    modified: bool,
+}
+
+/// 電源を切っている間も残す、時計の状態。並びは MBC3 のレジスタ番号 0x08–0x0C と同じ。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RtcState {
+    pub regs: [u8; 5],
+    pub latched: [u8; 5],
 }
 
 impl Rtc {
     pub fn new() -> Self {
-        Self { regs: [0; 5], latched: [0; 5], sub_second: 0, latch_armed: false }
+        Self { regs: [0; 5], latched: [0; 5], sub_second: 0, latch_armed: false, modified: false }
+    }
+
+    pub fn state(&self) -> RtcState {
+        RtcState { regs: self.regs, latched: self.latched }
+    }
+
+    /// 保存しておいた状態に戻し、電源を切っていた `elapsed_seconds` 秒だけ進める。
+    pub fn restore(&mut self, state: RtcState, elapsed_seconds: u64) {
+        for (i, mask) in VALID_BITS.into_iter().enumerate() {
+            self.regs[i] = state.regs[i] & mask;
+            self.latched[i] = state.latched[i] & mask;
+        }
+        self.sub_second = 0;
+        self.advance_seconds(elapsed_seconds);
+    }
+
+    fn advance_seconds(&mut self, mut seconds: u64) {
+        if self.regs[4] & HALT != 0 {
+            return;
+        }
+        // 範囲外の値は桁上がりのしかたが違うので、範囲に入るまで 1 秒ずつ進める
+        while seconds > 0 && !(self.regs[0] < 60 && self.regs[1] < 60 && self.regs[2] < 24) {
+            self.tick();
+            seconds -= 1;
+        }
+        if seconds == 0 {
+            return;
+        }
+        let [s, m, h, day_low, control] = self.regs;
+        let day = u16::from_le_bytes([day_low, control & 1]) as u64;
+        let total = ((day * 24 + h as u64) * 60 + m as u64) * 60 + s as u64 + seconds;
+        let day = total / 86400;
+        self.regs[0] = (total % 60) as u8;
+        self.regs[1] = (total / 60 % 60) as u8;
+        self.regs[2] = (total / 3600 % 24) as u8;
+        self.regs[3] = day as u8;
+        self.regs[4] = control & !1 | (day >> 8) as u8 & 1;
+        if day > 0x1FF {
+            self.regs[4] |= DAY_OVERFLOW;
+        }
+    }
+
+    /// 前回呼んだ後に、ゲームが時刻を書き換えたか。
+    pub fn take_modified(&mut self) -> bool {
+        core::mem::take(&mut self.modified)
     }
 
     /// `index` は、レジスタ番号 0x08–0x0C から 0x08 を引いたもの。
@@ -30,6 +84,7 @@ impl Rtc {
 
     pub fn write(&mut self, index: u8, val: u8) {
         self.regs[index as usize] = val & VALID_BITS[index as usize];
+        self.modified = true;
         // 秒を書いたときだけ、1 秒未満の端数も 0 に戻る
         if index == 0 {
             self.sub_second = 0;
@@ -137,5 +192,33 @@ mod tests {
         rtc.write(0, 6);
         rtc.write_latch(1);
         assert_eq!(rtc.read(0), 5);
+    }
+
+    /// まとめて進めても、1 秒ずつ進めたときと同じになること。
+    #[test]
+    fn restore_matches_ticking() {
+        for regs in [[0; 5], [59, 59, 23, 0xFF, 1], [63, 61, 30, 5, 0], [10, 20, 5, 0xFE, 0x80], [1, 2, 3, 4, HALT]] {
+            for seconds in [0, 1, 59, 3_600, 90_061, 200_000] {
+                let state = RtcState { regs, latched: [1, 2, 3, 4, 0] };
+                let (mut a, mut b) = (Rtc::new(), Rtc::new());
+                a.restore(state, seconds);
+                b.restore(state, 0);
+                for _ in 0..seconds {
+                    b.advance(CYCLES_PER_SECOND);
+                }
+                assert_eq!(a.state(), b.state(), "{regs:?} + {seconds}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_game_writes_mark_it_modified() {
+        let mut rtc = Rtc::new();
+        rtc.restore(RtcState::default(), 100);
+        rtc.advance(CYCLES_PER_SECOND);
+        assert!(!rtc.take_modified());
+        rtc.write(2, 1);
+        assert!(rtc.take_modified());
+        assert!(!rtc.take_modified());
     }
 }

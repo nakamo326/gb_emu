@@ -1,10 +1,10 @@
 # Teensy 4.1 GPIO・周辺機能ピン割り当て
 
-更新日: 2026-12-12
+更新日: 2026-12-31
 
 Teensy 側の **P0〜P41** を、現在の [`teensy/src/main.rs`](../teensy/src/main.rs)、[`teensy/src/cartridge.rs`](../teensy/src/cartridge.rs)、[`teensy/src/input.rs`](../teensy/src/input.rs)、[`teensy/src/audio.rs`](../teensy/src/audio.rs) に合わせて示す（PCB 1 基板化に向けた最適化版）。表の `GPIOx[y]` は GPIO ポートとビット番号。LPSPI4 / SAI2 / FLEXPWM1 / ADC2 の行は GPIO モードではなく周辺機能に切り替える。
 
-- **通常ビルド**: ROM を Flash に埋め込む。カートリッジ用ピンはファームウェアから設定しない。
+- **通常ビルド**: ROM を本体の microSD カードから読む。カートリッジ用ピンはファームウェアから設定しない。
 - **`real-cart` ビルド**: `make FEATURES=real-cart build`。実 GB カートリッジ用のアドレス、データ、制御線を追加する。
 - 旧ピンアサイン（`aa3febe`）からの差分とブレッドボード差し替え手順は[ピンアサイン変更ガイド](teensy_pin_migration_guide.md)を参照。
 表の「同左」は通常ビルドと同じ用途、`—` はそのビルドで用途を割り当てていないことを示す。`real-cart` ビルドでは P0〜P41 の全 42 ピンを無駄なく割り当てている。
@@ -35,8 +35,8 @@ Teensy 側の **P0〜P41** を、現在の [`teensy/src/main.rs`](../teensy/src/
 | P21 | R6 | — | カート A9（出力） | GPIO1[27] |
 | P22 | R5 | — | カート D6（双方向） | GPIO1[24] |
 | P23 | R4 | — | カート D7（双方向） | GPIO1[25] |
-| P24 | L16 | — | カート A7（出力） | GPIO1[12] |
-| P25 | L17 | — | カート A8（出力） | GPIO1[13] |
+| P24 | L16 | GBA 版のボタン L（入力） | カート A7（出力） | GPIO1[12] |
+| P25 | L17 | GBA 版のボタン R（入力） | カート A8（出力） | GPIO1[13] |
 | P26 | L18 | バッテリー VBAT_ADC（入力） | 同左 | ADC2_IN3 (`GPIO_AD_B1_14`) |
 | P27 | L19 | ボタン SEL_DIR（出力） | 同左 | GPIO1[31] |
 | P28 | L20 | ボタン SEL_ACT（出力） | 同左 | GPIO3[18] |
@@ -61,4 +61,5 @@ Teensy 側の **P0〜P41** を、現在の [`teensy/src/main.rs`](../teensy/src/
 - バッテリー残量監視は **P26 (`ADC2_IN3`)** に抵抗分圧（例: 100kΩ + 100kΩ で 4.2V→2.1V）を接続する。
 - ボタンは Left 下端の **P27〜P32 の 6 本連続**に集約した。P29〜P32 は内部 22kΩ プルアップ + ヒステリシス付き入力。P27 を LOW にすると方向キー、P28 を LOW にすると A/B/Select/Start を読む。交点は[ボタン配線ガイド](teensy_button_wiring.md)を参照。
 - `real-cart` ではカート線を **SN74LVC16T245 ×2** 経由で接続する。制御 4 線は Right 下端 **P34〜P37** に連続配置し、**P34 の /RD は U2 のデータバンクの 1DIR にも直結**する。アドレス線 A0〜A8 は Left 上→下、A9〜A15 は Right 上→下の単調配置とし、ファームウェア側はコンパイル時 LUT で高速駆動する。IC とカート端子までの対応は[実カートリッジ配線ガイド](real_cart_wiring.md)を参照。
-- 内蔵 microSD スロット用の P42〜P47 は未使用のまま温存している。USB シリアルは USB_OTG1 を使用し、汎用ピンには割り当てない。
+- GBA 版だけが使う L は **P24**、R は **P25** と GND の間に直接つなぐ（ダイオード不要、内部プルアップ）。`real-cart` のカート A7/A8 と重なるので、`real-cart` 用の配線のままでは使えない。
+- P42〜P47 は内蔵 microSD スロット専用で、通常ビルドと GBA 版が uSDHC1 として使う。`real-cart` では使わない。GBA 版は裏面の PSRAM (FlexSPI2) も使う。USB シリアルは USB_OTG1 を使用し、汎用ピンには割り当てない。

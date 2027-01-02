@@ -567,7 +567,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "3. Thumb+Mode0 (100% busy CPU)",
             &mut gba,
-            Expected { max_insns: 8_560_000, video: 0xc59e_c433, cpu: 0xe5ac_cc0d, audio: SILENCE },
+            Expected { max_insns: 6_760_000, video: 0xf864_b9d2, cpu: 0x86e7_6233, audio: SILENCE },
         );
     }
 
@@ -592,7 +592,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "4. ARM+Mode2 Affine (100% busy CPU)",
             &mut gba,
-            Expected { max_insns: 9_140_000, video: 0x48e7_06e5, cpu: 0x326d_d25e, audio: SILENCE },
+            Expected { max_insns: 13_670_000, video: 0x48e7_06e5, cpu: 0xc254_ef73, audio: SILENCE },
         );
     }
 
@@ -672,7 +672,7 @@ fn main() -> ! {
         ok &= measure_scenario(
             "6. ARM+Mode0 (busy-wait for VBlank)",
             &mut gba,
-            Expected { max_insns: 3_560_000, video: 0xa32e_f73d, cpu: 0x2281_9ca5, audio: SILENCE },
+            Expected { max_insns: 3_560_000, video: 0xa32e_f73d, cpu: 0x3a81_c26d, audio: SILENCE },
         );
     }
 

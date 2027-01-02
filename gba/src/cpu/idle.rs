@@ -15,15 +15,14 @@ const MIN_BUDGET: u32 = 100;
 const MAX_LEN: u32 = 8;
 
 impl Cpu {
-    /// 待つだけのループにいれば、`budget` に届く直前まで飛ばす。進めたサイクル数を返す。
+    /// 待つだけのループにいれば、残り時間がなくなる直前まで飛ばす。
     #[inline(always)]
-    pub(super) fn skip_idle_loop(&mut self, bus: &mut Bus, budget: u32) -> u32 {
+    pub(super) fn skip_idle_loop(&mut self, bus: &mut Bus, budget: u32) {
         if budget < MIN_BUDGET {
-            return 0;
+            return;
         }
-        match self.find_idle_loop(bus) {
-            Some((head, tail)) => self.run_idle_loop(bus, budget, head, tail),
-            None => 0,
+        if let Some((head, tail)) = self.find_idle_loop(bus) {
+            self.run_idle_loop(bus, head, tail);
         }
     }
 
@@ -72,38 +71,28 @@ impl Cpu {
 
     #[cold]
     #[inline(never)]
-    fn run_idle_loop(&mut self, bus: &mut Bus, budget: u32, head: u32, tail: u32) -> u32 {
-        let timers_active = bus.timers.active_mask != 0;
-        let mut elapsed = 0;
+    fn run_idle_loop(&mut self, bus: &mut Bus, head: u32, tail: u32) {
         let mut start = None;
-        while elapsed < budget && (head..=tail).contains(&self.regs[15]) {
+        while bus.batch.left > 0 && (head..=tail).contains(&self.regs[15]) {
             if self.regs[15] == head {
                 match start {
                     None => {
-                        start = Some((self.regs, self.cpsr, elapsed));
+                        start = Some((self.regs, self.cpsr, bus.batch.left));
                         bus.volatile_read = false;
                     }
                     Some((regs, cpsr, since)) => {
                         if regs == self.regs && cpsr == self.cpsr && !bus.volatile_read {
                             // 残りが 0 になる周は飛ばさず、普通に実行して同じ命令で止める
-                            let lap = elapsed - since;
-                            let skip = (budget - elapsed - 1) / lap * lap;
-                            elapsed += skip;
-                            if timers_active {
-                                bus.pending_cycles += skip;
-                            }
+                            let lap = since - bus.batch.left;
+                            bus.batch.left -= (bus.batch.left - 1) / lap * lap;
                         }
                         break;
                     }
                 }
             }
             let cycles = self.step_outlined(bus);
-            elapsed += cycles;
-            if timers_active {
-                bus.pending_cycles += cycles;
-            }
+            bus.batch.left -= cycles as i32;
         }
-        elapsed
     }
 }
 

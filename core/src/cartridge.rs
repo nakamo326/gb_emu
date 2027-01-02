@@ -5,7 +5,7 @@
 
 use crate::huc3::Huc3Rtc;
 use crate::platform::CartridgeBus;
-use crate::rtc::Rtc;
+pub use crate::rtc::{Rtc, RtcState};
 
 const ROM_BANK: usize = 0x4000;
 const RAM_BANK: usize = 0x2000;
@@ -210,6 +210,19 @@ pub fn ram_size(rom: &[u8]) -> usize {
     }
 }
 
+/// 外部 RAM か時計を電池で保つカートか。
+pub fn has_battery(rom: &[u8]) -> bool {
+    matches!(
+        header_byte(rom, header_base(rom) + 0x147),
+        0x03 | 0x06 | 0x09 | 0x0D | 0x0F | 0x10 | 0x13 | 0x1B | 0x1E | 0xFF
+    )
+}
+
+/// MBC3 の時計が付いたカートか。
+pub fn has_rtc(rom: &[u8]) -> bool {
+    matches!(header_byte(rom, 0x147), 0x0F | 0x10)
+}
+
 pub struct Cartridge<Rom, Ram> {
     rom: Rom,
     ram: Ram,
@@ -228,13 +241,23 @@ impl<Rom: AsRef<[u8]>, Ram: AsRef<[u8]> + AsMut<[u8]>> Cartridge<Rom, Ram> {
     pub fn new(rom: Rom, ram: Ram) -> Self {
         let mbc = Mbc::from_header(rom.as_ref());
         // MBC なしと HuC1 には RAM を無効にする機能がない
-        let rtc = matches!(header_byte(rom.as_ref(), 0x147), 0x0F | 0x10).then(Rtc::new);
+        let rtc = has_rtc(rom.as_ref()).then(Rtc::new);
         let ram_enabled = matches!(mbc, Mbc::None | Mbc::Huc1 { .. });
         let huc3_rtc = matches!(mbc, Mbc::Huc3 { .. }).then(Huc3Rtc::new);
         let mut cart =
             Self { rom, ram, mbc, ram_enabled, rom_offsets: [0; 2], ram_offset: 0, rtc, huc3_rtc };
         cart.update_offsets();
         cart
+    }
+
+    /// 外部 RAM の中身。保存に使う。
+    pub fn ram(&self) -> &[u8] {
+        self.ram.as_ref()
+    }
+
+    /// MBC3 の時計。付いていないカートでは `None`。
+    pub fn rtc_mut(&mut self) -> Option<&mut Rtc> {
+        self.rtc.as_mut()
     }
 
     /// 存在しないバンクは、実機ではアドレス線が足りずに折り返して見える。

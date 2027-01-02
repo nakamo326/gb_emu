@@ -15,6 +15,8 @@ pub struct Channel {
     pub dst: u32,
     pub remaining: u32,
     pub pending: bool,
+    /// 最後に運んだ値。読めない番地から転送すると、これをもう一度書く
+    pub(crate) latch: u32,
 }
 
 impl Channel {
@@ -246,5 +248,20 @@ mod tests {
         start(&mut gba, 0, IWRAM + 0x100, IWRAM + 0x200, 1, 0xA000);
         while !step_gba(&mut gba) {}
         assert_eq!(gba.bus.read16(IWRAM + 0x300), 0xABCD);
+    }
+
+    #[test]
+    fn unreadable_source_repeats_last_value() {
+        let mut gba = setup(&[]);
+        gba.bus.write32(EWRAM, 0x1234_5678);
+        for (src, count, dst) in [(EWRAM, 1, EWRAM + 0x100), (0, 2, EWRAM + 0x200), (0x1000_0000, 1, EWRAM + 0x300)] {
+            gba.bus.write32(REG + 36, src);
+            gba.bus.write32(REG + 40, dst);
+            gba.bus.write32(REG + 44, 0x8400_0000 | count);
+            gba.bus.dma_service();
+        }
+        for addr in [0x100, 0x200, 0x204, 0x300] {
+            assert_eq!(gba.bus.read32(EWRAM + addr), 0x1234_5678);
+        }
     }
 }

@@ -27,10 +27,10 @@ use crate::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
 #[cfg(all(not(feature = "alloc"), not(feature = "scanline-only")))]
 use crate::ppu::{HEIGHT, WIDTH};
 use crate::ppu::Ppu;
-#[cfg(feature = "alloc")]
 use crate::rtc::Rtc;
 use crate::save::{Backup, SaveBuf, SaveKind};
 use crate::timer::Timers;
+use crate::timing::Timing;
 
 pub const BIOS_SIZE: usize = 0x4000;
 pub const EWRAM_SIZE: usize = 0x4_0000;
@@ -79,14 +79,44 @@ pub struct GbaMemory {
     pub framebuffer: &'static mut [u16; WIDTH * HEIGHT],
 }
 
+/// まとめて実行している命令の時間。
+///
+/// 1 命令ごとに見る値を `left` だけにする。打ち切るときは、進んだ時間を保ったまま `left` を 0 にする。
+/// 打ち切った命令自身の時間はその後に引かれるので、`left` は負にもなる。
+#[derive(Default)]
+pub(crate) struct Batch {
+    /// 残り時間。0 以下になったら終わる
+    pub(crate) left: i32,
+    budget: i32,
+    /// タイマーへ反映した時間
+    synced: u32,
+}
+
+impl Batch {
+    pub(crate) fn start(budget: u32) -> Self {
+        Self { left: budget as i32, budget: budget as i32, synced: 0 }
+    }
+
+    #[inline(always)]
+    pub(crate) fn elapsed(&self) -> u32 {
+        (self.budget - self.left) as u32
+    }
+
+    /// 今の命令で終わらせる。DMA・タイマー・割り込み・HALT の状態が変わり、すぐに反映が要るときに呼ぶ
+    #[inline(always)]
+    pub(crate) fn stop(&mut self) {
+        self.budget -= self.left;
+        self.left = 0;
+    }
+}
+
 pub struct Bus {
     pub bios: Option<BiosBuf>,
     ewram: RamBuf<EWRAM_SIZE>,
     iwram: RamBuf<IWRAM_SIZE>,
     pub rom: RomBuf,
     pub backup: Backup,
-    /// カートリッジの時計。確保なしの構成では ROM を書き換えられないので、対応しない
-    #[cfg(feature = "alloc")]
+    /// カートリッジの時計
     pub rtc: Option<Rtc>,
 
     pub ppu: Ppu,
@@ -101,13 +131,13 @@ pub struct Bus {
     pub if_: u16,
     pub ime: bool,
     waitcnt: u16,
+    pub(crate) timing: Timing,
+    /// DMA が CPU を止めている残り時間。転送は先に済ませ、時間だけを後から進める
+    pub(crate) dma_stall: u32,
     postflg: u8,
     /// HALTCNT 書き込みで立つ。CPU 側が halt へ移行して消費する
     pub halt_request: bool,
-    /// イベント駆動バッチ実行中にタイマーへ未反映の経過サイクル数
-    pub(crate) pending_cycles: u32,
-    /// バッチ実行中に即時同期が必要な I/O 書き込み（DMA/Timer/IRQ/HALT）が起きたフラグ
-    pub(crate) batch_break: bool,
+    pub(crate) batch: Batch,
     /// 読むたびに値が変わりうるもの（タイマーと EEPROM）を読んだ
     pub(crate) volatile_read: bool,
 }
@@ -184,7 +214,6 @@ impl Bus {
             }
         }
         Self {
-            #[cfg(feature = "alloc")]
             rtc: Rtc::detect(&rom),
             bios,
             ewram,
@@ -201,21 +230,23 @@ impl Bus {
             if_: 0,
             ime: false,
             waitcnt: 0,
+            timing: Timing::new(0),
+            dma_stall: 0,
             postflg: 0,
             halt_request: false,
-            pending_cycles: 0,
-            batch_break: false,
+            batch: Batch::default(),
             volatile_read: false,
         }
     }
 
-    /// バッチ実行中に溜まった未同期サイクルをタイマーへ反映する。
+    /// バッチの初めから今の命令の前までの、まだ反映していない時間をタイマーへ反映する。
     #[inline(always)]
     pub(crate) fn flush_timers(&mut self) {
-        let cyc = self.pending_cycles;
-        if cyc != 0 {
-            self.pending_cycles = 0;
-            self.step_timers(cyc);
+        let elapsed = self.batch.elapsed();
+        let cycles = elapsed - self.batch.synced;
+        if cycles != 0 {
+            self.batch.synced = elapsed;
+            self.step_timers(cycles);
         }
     }
 
@@ -321,6 +352,12 @@ impl Bus {
 
     #[inline]
     pub fn read8(&mut self, addr: u32) -> u8 {
+        self.read8_or(addr, Self::read8_slow)
+    }
+
+    /// RAM と ROM のほかは `slow` で読む
+    #[inline(always)]
+    pub(crate) fn read8_or(&mut self, addr: u32, slow: impl FnOnce(&mut Self, u32) -> u8) -> u8 {
         match addr >> 24 {
             0x8..=0xD => {
                 let a = addr as usize & 0x1FF_FFFF;
@@ -332,7 +369,7 @@ impl Bus {
             }
             0x3 => self.iwram[addr as usize & (IWRAM_SIZE - 1)],
             0x2 => self.ewram[addr as usize & (EWRAM_SIZE - 1)],
-            _ => self.read8_slow(addr),
+            _ => slow(self, addr),
         }
     }
 
@@ -350,7 +387,7 @@ impl Bus {
     }
 
     #[cold]
-    fn read8_slow(&mut self, addr: u32) -> u8 {
+    pub(crate) fn read8_slow(&mut self, addr: u32) -> u8 {
         match addr >> 24 {
             0x0 => {
                 let a = addr as usize;
@@ -373,9 +410,19 @@ impl Bus {
 
     #[inline]
     pub fn read16(&mut self, addr: u32) -> u16 {
+        self.read16_or(addr, Self::read16_slow)
+    }
+
+    /// RAM と ROM のほかは `slow` で読む
+    #[inline(always)]
+    pub(crate) fn read16_or(&mut self, addr: u32, slow: impl FnOnce(&mut Self, u32) -> u16) -> u16 {
         match addr >> 24 {
             0x8..=0xD => {
                 let a = addr as usize & 0x1FF_FFFE;
+                // 時計のライブラリは半語で読むので、ほかの幅では判定しない
+                if (0xC4..0xCA).contains(&a) {
+                    return self.read_gpio(a);
+                }
                 if let Some(c) = self.rom.get(a..a + 2) {
                     u16::from_le_bytes([c[0], c[1]])
                 } else {
@@ -390,7 +437,15 @@ impl Bus {
                 let a = addr as usize & (EWRAM_SIZE - 2);
                 u16::from_le_bytes([self.ewram[a], self.ewram[a + 1]])
             }
-            _ => self.read16_slow(addr),
+            _ => slow(self, addr),
+        }
+    }
+
+    #[cold]
+    fn read_gpio(&self, a: usize) -> u16 {
+        match &self.rtc {
+            Some(rtc) if rtc.is_readable() => rtc.read(a),
+            _ => self.rom.get(a..a + 2).map_or(0, |c| u16::from_le_bytes([c[0], c[1]])),
         }
     }
 
@@ -404,7 +459,7 @@ impl Bus {
     }
 
     #[cold]
-    fn read16_slow(&mut self, raw_addr: u32) -> u16 {
+    pub(crate) fn read16_slow(&mut self, raw_addr: u32) -> u16 {
         let addr = raw_addr & !1;
         match raw_addr >> 24 {
             0x0 => {
@@ -430,6 +485,12 @@ impl Bus {
 
     #[inline]
     pub fn read32(&mut self, addr: u32) -> u32 {
+        self.read32_or(addr, Self::read32_slow)
+    }
+
+    /// RAM と ROM のほかは `slow` で読む
+    #[inline(always)]
+    pub(crate) fn read32_or(&mut self, addr: u32, slow: impl FnOnce(&mut Self, u32) -> u32) -> u32 {
         match addr >> 24 {
             0x8..=0xD => {
                 let a = addr as usize & 0x1FF_FFFC;
@@ -457,7 +518,7 @@ impl Bus {
                     self.ewram[a + 3],
                 ])
             }
-            _ => self.read32_slow(addr),
+            _ => slow(self, addr),
         }
     }
 
@@ -467,7 +528,7 @@ impl Bus {
     }
 
     #[cold]
-    fn read32_slow(&mut self, raw_addr: u32) -> u32 {
+    pub(crate) fn read32_slow(&mut self, raw_addr: u32) -> u32 {
         let addr = raw_addr & !3;
         match raw_addr >> 24 {
             0x0 => {
@@ -553,12 +614,9 @@ impl Bus {
             0x6 => write_le16(&mut *self.ppu.vram, vram_index(addr), val),
             0x7 => write_le16(&mut *self.ppu.oam, addr as usize & 0x3FE, val),
             0x8..=0xD if self.is_eeprom(addr) => self.backup.eeprom_write(val),
-            // 読み出し側に判定を足すと ROM の読み出しがすべて遅くなるので、ROM の中身を書き換える
-            #[cfg(feature = "alloc")]
             0x8 => {
                 if let Some(rtc) = &mut self.rtc {
                     rtc.write(addr as usize & 0xFF_FFFF, val);
-                    self.rom[0xC4..0xCA].copy_from_slice(&rtc.rom_bytes());
                 }
             }
             // SRAM は 8bit バス: raw_addr の下位 1bit で選択した 1 バイトだけを非アラインアドレスへ書く
@@ -643,29 +701,33 @@ impl Bus {
             0x0B0..=0x0DE => {
                 self.dma.write_io(off, val, mask);
                 if self.dma.pending_mask != 0 {
-                    self.batch_break = true;
+                    self.batch.stop();
                 }
             }
             0x100..=0x10E => {
                 self.flush_timers();
                 self.timers.write_io(off, val, mask);
-                self.batch_break = true;
+                self.batch.stop();
             }
             0x132 => self.keycnt = self.keycnt & !mask | val & mask,
             0x200 => {
                 self.ie = (self.ie & !mask | val & mask) & 0x3FFF;
-                self.batch_break = true;
+                self.batch.stop();
             }
             // IF は書いたビットをクリア（acknowledge）
             0x202 => {
                 self.if_ &= !(val & mask);
-                self.batch_break = true;
+                self.batch.stop();
             }
-            0x204 => self.waitcnt = self.waitcnt & !mask | val & mask,
+            0x204 => {
+                self.waitcnt = self.waitcnt & !mask | val & mask;
+                self.timing = Timing::new(self.waitcnt);
+                self.batch.stop();
+            }
             0x208 => {
                 if mask & 0x00FF != 0 {
                     self.ime = val & 1 != 0;
-                    self.batch_break = true;
+                    self.batch.stop();
                 }
             }
             0x300 => {
@@ -675,7 +737,7 @@ impl Bus {
                 // HALTCNT (0x301): bit7=0 Halt / 1 Stop。Stop も Halt として扱う
                 if mask & 0xFF00 != 0 {
                     self.halt_request = true;
-                    self.batch_break = true;
+                    self.batch.stop();
                 }
             }
             _ => {}
@@ -713,6 +775,7 @@ impl Bus {
             let src_step = step_of((ctrl >> 7) & 3, unit);
             let mut src = ch.src & !(unit - 1);
             let mut dst = ch.dst & !(unit - 1);
+            self.dma_stall += self.timing.dma(unit, src, dst, ch.remaining);
             let bytes = ch.remaining as usize * unit as usize;
             if self.is_eeprom(dst) {
                 self.backup.eeprom_begin(ch.remaining);
@@ -725,17 +788,22 @@ impl Bus {
             {
                 src = src.wrapping_add(bytes as u32);
                 dst = dst.wrapping_add(bytes as u32);
+                ch.latch = if unit == 4 { self.read32(src - 4) } else { self.read16(src - 2) as u32 * 0x1_0001 };
             } else if unit == 4 {
                 for _ in 0..ch.remaining {
-                    let v = self.read32(src);
-                    self.write32(dst, v);
+                    if is_dma_readable(src) {
+                        ch.latch = self.read32(src);
+                    }
+                    self.write32(dst, ch.latch);
                     src = src.wrapping_add_signed(src_step);
                     dst = dst.wrapping_add_signed(dst_step);
                 }
             } else {
                 for _ in 0..ch.remaining {
-                    let v = self.read16(src);
-                    self.write16(dst, v);
+                    if is_dma_readable(src) {
+                        ch.latch = self.read16(src) as u32 * 0x1_0001;
+                    }
+                    self.write16(dst, (ch.latch >> (8 * (dst & 2))) as u16);
                     src = src.wrapping_add_signed(src_step);
                     dst = dst.wrapping_add_signed(dst_step);
                 }
@@ -864,6 +932,11 @@ impl Bus {
         }
         ok
     }
+}
+
+/// DMA は、BIOS と何もつながっていない番地を読めない
+fn is_dma_readable(addr: u32) -> bool {
+    (0x0200_0000..0x1000_0000).contains(&addr)
 }
 
 /// DMA のアドレス増分 (0:inc 1:dec 2:fixed 3:inc-reload)

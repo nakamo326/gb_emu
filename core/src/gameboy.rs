@@ -108,6 +108,11 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
         &self.mmu
     }
 
+    /// カートリッジと display への可変参照（フレームの合間に、電池で保つ内容を保存するために使う）。
+    pub fn cart_and_display_mut(&mut self) -> (&mut C, &mut D) {
+        (&mut self.mmu.cart, &mut self.display)
+    }
+
     /// display への可変参照（プラットフォーム側の統計表示・計測に使用）。
     pub fn display_mut(&mut self) -> &mut D {
         &mut self.display

@@ -11,7 +11,7 @@ use cortex_m::asm;
 const SETTLE_DELAY: u32 = 3000;
 
 /// 入力ピン共通の pad 設定: 内部 22k プルアップ + ヒステリシス有効 (チャタリング耐性)。
-const IN_CFG: Config = Config::zero()
+pub(crate) const IN_CFG: Config = Config::zero()
     .set_pull_keeper(Some(PullKeeper::Pullup22k))
     .set_hysteresis(Hysteresis::Enabled);
 

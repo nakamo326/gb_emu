@@ -1,8 +1,7 @@
 //! ARM7TDMI。ARM / Thumb 両命令セット、モード別バンクレジスタ、例外を実装する。
 //!
 //! パイプラインは実体を持たず、「実行中命令のアドレス + 8（Thumb は +4）を
-//! r15 が指す」規約で近似する。サイクル数は命令クラス単位の概算
-//! （S/N サイクルやウェイトステートは区別しない）。
+//! r15 が指す」規約で近似する。命令の時間は [`crate::timing`] の表から求める。
 
 mod arm;
 mod idle;
@@ -30,6 +29,47 @@ pub const FLAG_T: u32 = 1 << 5;
 /// マジック値として使い、フェッチされたら復帰処理を行う
 const HLE_IRQ_RETURN: u32 = 0x0000_0138;
 
+/// 割り込み 1 回で、BIOS がハンドラを呼ぶまでと戻るまでにかかる時間。
+/// mGBA の hle-bios.s の irqBase を数えた: 例外 3、分岐 3、STM 7、MOV/ADD 2、LDR PC 5、LDM 8、SUBS PC 3
+const HLE_IRQ_CYCLES: u32 = 31;
+
+/// [`Cpu::extra_cycles`] に混ぜる、分岐した印。命令ごとに読み書きする値を 1 つで済ませる
+const BRANCHED: u32 = 1 << 31;
+
+/// 乗数の上位バイトがすべて 0 かすべて 1 なら早く終わる (GBATEK の `m`)
+#[inline(always)]
+fn multiply_cycles(rs: u32) -> u32 {
+    let significant = 32 - (rs ^ (rs as i32 >> 31) as u32).leading_zeros();
+    significant.div_ceil(8).max(1)
+}
+
+/// BIOS を抜けるときに、先読みされて残る命令。jsmolka の `bios.gba` が実機の値として調べる
+mod bios_bus {
+    pub const BOOT: u32 = 0xE129_F000;
+    pub const SWI: u32 = 0xE3A0_2004;
+    pub const IRQ: u32 = 0xE25E_F004;
+    pub const IRQ_RETURN: u32 = 0xE55E_C002;
+}
+
+/// HLE の BIOS 関数の残り時間。結果は先に書いてあり、時間だけを後から進める。
+/// その間も割り込みは受け、ハンドラから `resume` へ戻ったら残りを続ける。
+#[derive(Default)]
+pub(crate) struct Busy {
+    pub(crate) cycles: u32,
+    resume: u32,
+    /// `resume` にいるか調べる必要がある。SWI の直後と、割り込みから戻ったときに立てる
+    check: bool,
+}
+
+/// HLE の IntrWait で待っている状態
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IntrWait {
+    /// 待つ割り込み。ユーザーのハンドラが BIOS フラグに立てる
+    mask: u16,
+    /// 待ち終えたときに進む番地
+    resume: u32,
+}
+
 pub struct Cpu {
     pub regs: [u32; 16],
     pub cpsr: u32,
@@ -40,14 +80,17 @@ pub struct Cpu {
     bank_r13_14: [[u32; 2]; 6],
     spsr: [u32; 6],
     pub halted: bool,
-    /// HLE IntrWait 待機中の割り込みマスク（BIOS フラグ 0x03007FF8 と照合）
-    pub intr_wait_mask: Option<u16>,
+    /// HLE の IntrWait で待っている割り込み
+    pub(crate) intr_wait: Option<IntrWait>,
     /// 実 BIOS 非搭載時に SWI と IRQ ディスパッチを HLE する
     pub hle_bios: bool,
-    /// この命令で r15 が書き換えられた（次命令アドレスの自動加算を抑止）
-    branched: bool,
-    /// ロード/ストア等が加算する追加サイクル
+    /// 命令の取り込み (1S) 以外の時間。r15 を書き換えた命令は [`BRANCHED`] も立てる
     extra_cycles: u32,
+    /// 実行している場所の [`crate::timing::Code::class`]
+    class: u8,
+    busy: Busy,
+    /// BIOS が最後に取り込んだ命令。HLE では [`bios_bus`] の値で代える
+    bios_bus: u32,
 }
 
 /// モード → バンク添字 (0:usr/sys 1:fiq 2:irq 3:svc 4:abt 5:und)
@@ -72,10 +115,12 @@ impl Cpu {
             bank_r13_14: [[0; 2]; 6],
             spsr: [0; 6],
             halted: false,
-            intr_wait_mask: None,
+            intr_wait: None,
             hle_bios: false,
-            branched: false,
             extra_cycles: 0,
+            class: 0,
+            busy: Busy::default(),
+            bios_bus: bios_bus::BOOT,
         }
     }
 
@@ -154,7 +199,9 @@ impl Cpu {
     }
 
     /// SPSR を CPSR へ復帰する（例外からの復帰）。モードバンクも切り替わる。
-    fn restore_cpsr(&mut self) {
+    /// 割り込みの禁止が解けたかもしれないので、バッチを止めて保留中の割り込みを見させる。
+    fn restore_cpsr(&mut self, bus: &mut Bus) {
+        bus.batch.stop();
         let spsr = self.spsr();
         self.set_mode(spsr & 0x1F);
         self.cpsr = spsr;
@@ -167,7 +214,7 @@ impl Cpu {
         self.regs[14] = lr;
         self.cpsr = self.cpsr & !FLAG_T | FLAG_I;
         self.regs[15] = vector;
-        self.branched = true;
+        self.extra_cycles |= BRANCHED;
     }
 
     /// IRQ 例外へ遷移する。呼び出し時点で regs[15] は次に実行する命令を指すこと。
@@ -196,10 +243,11 @@ impl Cpu {
         self.regs[0] = 0x0400_0000;
         self.regs[14] = HLE_IRQ_RETURN;
         self.regs[15] = bus.read32(0x0300_7FFC) & !3;
+        self.bios_bus = bios_bus::IRQ;
     }
 
     /// HLE IRQ ハンドラからの復帰（レジスタ復元 + SUBS PC, LR, #4 相当）。
-    fn hle_irq_return(&mut self, bus: &mut Bus) {
+    fn hle_irq_return(&mut self, bus: &mut Bus) -> u32 {
         let mut sp = self.regs[13];
         for r in [0usize, 1, 2, 3, 12, 14] {
             self.regs[r] = bus.read32(sp);
@@ -207,28 +255,115 @@ impl Cpu {
         }
         self.regs[13] = sp;
         self.regs[15] = self.regs[14].wrapping_sub(4);
-        self.restore_cpsr();
-        // IntrWait 待機が未解決のまま戻ってきたら再度 halt する
-        // （待機対象でない割り込みで起こされたケース）
-        if self.intr_wait_mask.is_some() {
-            self.halted = true;
+        self.restore_cpsr(bus);
+        // BIOS の IntrWait は、ハンドラから戻るたびにフラグを見て、待っていた割り込みでなければ
+        // また HALT する。多重割り込みの内側から戻ったときは、まだハンドラの途中なので見ない
+        if let Some(wait) = self.intr_wait.as_ref().filter(|w| w.resume == self.regs[15]) {
+            let flags = bus.read16(swi::BIOS_IRQ_FLAGS);
+            if flags & wait.mask != 0 {
+                bus.write16(swi::BIOS_IRQ_FLAGS, flags & !wait.mask);
+                self.intr_wait = None;
+            } else {
+                self.halted = true;
+            }
         }
+        self.busy.check = true;
+        self.bios_bus = bios_bus::IRQ_RETURN;
+        HLE_IRQ_CYCLES + bus.timing.code(self.regs[15], self.thumb()).refill as u32
+    }
+
+    /// BIOS の関数の途中なら、残り時間を返す。
+    #[inline(always)]
+    pub(crate) fn busy(&mut self) -> Option<&mut Busy> {
+        if !self.busy.check {
+            return None;
+        }
+        self.busy.check = self.busy.cycles != 0 && self.busy.resume == self.regs[15];
+        self.busy.check.then_some(&mut self.busy)
+    }
+
+    /// BIOS の関数の時間を足す。
+    fn spend(&mut self, bus: &mut Bus, cycles: u32) {
+        // PPU の次のイベントを飛び越えない長さなら、命令の時間として済ませる
+        if cycles <= 100 {
+            self.extra_cycles += cycles;
+            return;
+        }
+        // 割り込みのハンドラから呼ばれ、割り込まれた側にも残りがあれば、長いほうだけを数える
+        if cycles > self.busy.cycles {
+            let size = if self.thumb() { 2 } else { 4 };
+            self.busy = Busy { cycles, resume: self.regs[15].wrapping_sub(size), check: true };
+            bus.batch.stop();
+        }
+    }
+
+    // ---- ロード命令の読み出し ----
+
+    /// 何もつながっていない番地と、外からは読めない BIOS で、バスに残っている値を返す
+    /// (GBATEK "GBA Unpredictable Things")。ほかの番地なら `None`。
+    ///
+    /// ポインタが 0 のまま読むゲームがあり、値によってその後の動作が変わる。
+    #[cold]
+    fn open_bus(&self, bus: &mut Bus, addr: u32) -> Option<u32> {
+        match addr {
+            0..0x4000 if self.hle_bios => return Some(self.bios_bus),
+            0x4000..0x0200_0000 | 0x1000_0000.. => {}
+            _ => return None,
+        }
+        // 実行中の r15 は、先読みしている命令を指す
+        let pc = self.regs[15];
+        if !self.thumb() {
+            return Some(bus.fetch32_fast(pc));
+        }
+        // 16bit のバスでは同じ半語が両側に見え、32bit のバスでは隣の半語が残る
+        let mut half = |addr| bus.fetch16_fast(addr) as u32;
+        let (lo, hi) = match (pc >> 24, pc & 2) {
+            (0x7, 0) => (half(pc), half(pc + 2)),
+            (0x3, 0) => (half(pc), half(pc - 2)),
+            (0x3 | 0x7, _) => (half(pc - 2), half(pc)),
+            _ => (half(pc), half(pc)),
+        };
+        Some(hi << 16 | lo)
+    }
+
+    #[inline(always)]
+    fn load8(&self, bus: &mut Bus, addr: u32) -> u8 {
+        bus.read8_or(addr, |bus, addr| match self.open_bus(bus, addr) {
+            Some(word) => (word >> (8 * (addr & 3))) as u8,
+            None => bus.read8_slow(addr),
+        })
+    }
+
+    #[inline(always)]
+    fn load16(&self, bus: &mut Bus, addr: u32) -> u16 {
+        bus.read16_or(addr, |bus, addr| match self.open_bus(bus, addr) {
+            Some(word) => (word >> (8 * (addr & 2))) as u16,
+            None => bus.read16_slow(addr),
+        })
+    }
+
+    #[inline(always)]
+    fn load32(&self, bus: &mut Bus, addr: u32) -> u32 {
+        bus.read32_or(addr, |bus, addr| match self.open_bus(bus, addr) {
+            Some(word) => word,
+            None => bus.read32_slow(addr),
+        })
     }
 
     /// 1 命令実行し、消費サイクル（概算）を返す。
     pub fn step(&mut self, bus: &mut Bus) -> u32 {
         if self.hle_bios && self.regs[15] == HLE_IRQ_RETURN {
-            self.hle_irq_return(bus);
-            return 4;
+            return self.hle_irq_return(bus);
         }
-        self.branched = false;
         self.extra_cycles = 0;
+        let code = bus.timing.code(self.regs[15], self.thumb());
+        self.class = code.class;
         if self.thumb() {
             let addr = self.regs[15] & !1;
             let op = bus.fetch16_fast(addr);
             self.regs[15] = addr.wrapping_add(4);
             self.exec_thumb(bus, op);
-            if !self.branched {
+            if self.extra_cycles & BRANCHED == 0 {
                 self.regs[15] = addr.wrapping_add(2);
             } else if !self.thumb() {
                 self.regs[15] &= !3;
@@ -243,7 +378,7 @@ impl Cpu {
             if cond == 0xE || self.check_cond(cond) {
                 self.exec_arm(bus, op);
             }
-            if !self.branched {
+            if self.extra_cycles & BRANCHED == 0 {
                 self.regs[15] = addr.wrapping_add(4);
             } else if self.thumb() {
                 self.regs[15] &= !1;
@@ -251,126 +386,98 @@ impl Cpu {
                 self.regs[15] &= !3;
             }
         }
-        // 基本 3 サイクル + メモリアクセス分。実機の S/N/ウェイトの平均を狙った概算
-        3 + self.extra_cycles
+        let refill = if self.extra_cycles & BRANCHED != 0 {
+            bus.timing.code(self.regs[15], self.thumb()).refill
+        } else {
+            0
+        };
+        code.fetch as u32 + (self.extra_cycles & !BRANCHED) + refill as u32
     }
 
-    /// イベント境界 (`budget` サイクル) または `bus.batch_break` / `self.halted` まで
-    /// Thumb/ARM モード分離＋ローカル `pc` 保持のタイトなループで命令を連続実行する。
-    /// 挙動は [`Cpu::step`] の繰り返しと完全一致する。
-    pub fn run_batch(&mut self, bus: &mut Bus, budget: u32) -> u32 {
-        let mut elapsed = self.skip_idle_loop(bus, budget);
-        while elapsed < budget && !bus.batch_break && !self.halted {
+    /// 残り時間 (`bus.batch`) がなくなるまで命令を続けて実行する。
+    /// Thumb と ARM を分け、`pc` と取り込み元をローカルに持つ。挙動は [`Cpu::step`] の繰り返しと一致する。
+    pub(crate) fn run_batch(&mut self, bus: &mut Bus, budget: u32) {
+        self.skip_idle_loop(bus, budget);
+        while bus.batch.left > 0 {
             if self.hle_bios && self.regs[15] == HLE_IRQ_RETURN {
-                self.hle_irq_return(bus);
-                let c = 4;
-                elapsed += c;
-                if bus.timers.active_mask != 0 {
-                    bus.pending_cycles += c;
-                }
-                continue;
-            }
-            if self.thumb() {
-                elapsed = self.run_thumb_batch(bus, budget, elapsed);
+                let c = self.hle_irq_return(bus);
+                bus.batch.left -= c as i32;
+            } else if self.thumb() {
+                self.run_thumb_batch(bus);
             } else {
-                elapsed = self.run_arm_batch(bus, budget, elapsed);
+                self.run_arm_batch(bus);
             }
         }
-        elapsed
     }
 
-    fn run_thumb_batch(&mut self, bus: &mut Bus, budget: u32, mut elapsed: u32) -> u32 {
-        let timers_active = bus.timers.active_mask != 0;
+    fn run_thumb_batch(&mut self, bus: &mut Bus) {
         let mut pc = self.regs[15] & !1;
+        let mut code = bus.timing.code(pc, true);
+        self.class = code.class;
         loop {
             let op = bus.fetch16_fast(pc);
             self.regs[15] = pc.wrapping_add(4);
-            self.branched = false;
             self.extra_cycles = 0;
             self.exec_thumb(bus, op);
-            let c = 3 + self.extra_cycles;
-            elapsed += c;
-            if timers_active {
-                bus.pending_cycles += c;
-            }
-            if !self.branched {
+            let extra = self.extra_cycles;
+            if extra & BRANCHED == 0 {
                 pc = pc.wrapping_add(2);
-                if elapsed >= budget || bus.batch_break || self.halted {
+                bus.batch.left -= (code.fetch as u32 + extra) as i32;
+                if bus.batch.left <= 0 {
                     self.regs[15] = pc;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
             } else {
+                let next = bus.timing.code(self.regs[15], self.thumb());
+                bus.batch.left -= (code.fetch as u32 + (extra & !BRANCHED) + next.refill as u32) as i32;
                 if !self.thumb() {
                     self.regs[15] &= !3;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
                 pc = self.regs[15] & !1;
-                if elapsed >= budget
-                    || bus.batch_break
-                    || self.halted
-                    || (self.hle_bios && pc == HLE_IRQ_RETURN)
-                {
+                code = next;
+                self.class = code.class;
+                if bus.batch.left <= 0 || (self.hle_bios && pc == HLE_IRQ_RETURN) {
                     self.regs[15] = pc;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
             }
         }
     }
 
-    fn run_arm_batch(&mut self, bus: &mut Bus, budget: u32, mut elapsed: u32) -> u32 {
-        let timers_active = bus.timers.active_mask != 0;
+    fn run_arm_batch(&mut self, bus: &mut Bus) {
         let mut pc = self.regs[15] & !3;
+        let mut code = bus.timing.code(pc, false);
+        self.class = code.class;
         loop {
             let op = bus.fetch32_fast(pc);
             self.regs[15] = pc.wrapping_add(8);
-            self.branched = false;
             self.extra_cycles = 0;
             let cond = op >> 28;
             if cond == 0xE || self.check_cond(cond) {
                 self.exec_arm(bus, op);
             }
-            let c = 3 + self.extra_cycles;
-            elapsed += c;
-            if timers_active {
-                bus.pending_cycles += c;
-            }
-            if !self.branched {
+            let extra = self.extra_cycles;
+            if extra & BRANCHED == 0 {
                 pc = pc.wrapping_add(4);
-                if elapsed >= budget || bus.batch_break || self.halted {
+                bus.batch.left -= (code.fetch as u32 + extra) as i32;
+                if bus.batch.left <= 0 {
                     self.regs[15] = pc;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
             } else {
+                let next = bus.timing.code(self.regs[15], self.thumb());
+                bus.batch.left -= (code.fetch as u32 + (extra & !BRANCHED) + next.refill as u32) as i32;
                 if self.thumb() {
                     self.regs[15] &= !1;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
                 pc = self.regs[15] & !3;
-                if elapsed >= budget
-                    || bus.batch_break
-                    || self.halted
-                    || (self.hle_bios && pc == HLE_IRQ_RETURN)
-                {
+                code = next;
+                self.class = code.class;
+                if bus.batch.left <= 0 || (self.hle_bios && pc == HLE_IRQ_RETURN) {
                     self.regs[15] = pc;
-                    if !timers_active && bus.timers.active_mask != 0 {
-                        bus.pending_cycles += c;
-                    }
-                    return elapsed;
+                    return;
                 }
             }
         }
@@ -587,7 +694,7 @@ pub(crate) fn shift_by_register(val: u32, ty: u32, amount: u32, carry: &mut bool
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use crate::cpu::{MODE_IRQ, MODE_SYS};
-    use crate::test_util::{IWRAM, setup, step_gba};
+    use crate::test_util::{IWRAM, setup, step, step_gba};
 
     #[test]
     fn hle_irq_dispatch_and_return() {
@@ -608,5 +715,38 @@ mod tests {
         step_gba(&mut gba);
         assert_eq!(gba.cpu.cpsr & 0x1F, MODE_SYS);
         assert_eq!(gba.cpu.regs[15], IWRAM); // 中断された NOP へ復帰
+    }
+
+    /// 先読みした命令が見える。GBATEK "Reading from Unused Memory"
+    #[test]
+    fn unmapped_address_reads_prefetched_opcode() {
+        const UNMAPPED: u32 = 0x1000_0000;
+        let run = |code: u32, thumb: bool, ops: &[u32]| {
+            let mut gba = setup(&[]);
+            for (i, &op) in ops.iter().enumerate() {
+                gba.bus.write32(code + i as u32 * 4, op);
+            }
+            gba.cpu.regs[1] = UNMAPPED;
+            gba.cpu.regs[15] = code;
+            if thumb {
+                gba.cpu.cpsr |= crate::cpu::FLAG_T;
+            }
+            step(&mut gba, 1);
+            gba
+        };
+        // LDR r0, [r1] の 2 つ先
+        let arm = run(IWRAM, false, &[0xE591_0000, 0x1111_1111, 0x2222_2222]);
+        assert_eq!(arm.cpu.regs[0], 0x2222_2222);
+        // LDRB r0, [r1, #1]
+        assert_eq!(run(IWRAM, false, &[0xE5D1_0001, 0, 0x1234_5678]).cpu.regs[0], 0x56);
+
+        // LDR r0, [r1]; 0x46C0; 0x1234; 0x5678
+        let thumb = [0x46C0_6808, 0x5678_1234];
+        assert_eq!(run(0x0200_0000, true, &thumb).cpu.regs[0], 0x1234_1234);
+        assert_eq!(run(IWRAM, true, &thumb).cpu.regs[0], 0x46C0_1234);
+        // 4 の倍数でない番地の命令
+        let mut gba = run(IWRAM, true, &[0x6808_46C0, 0x5678_1234]);
+        step(&mut gba, 1);
+        assert_eq!(gba.cpu.regs[0], 0x5678_1234);
     }
 }
