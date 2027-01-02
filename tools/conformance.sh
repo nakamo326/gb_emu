@@ -4,7 +4,9 @@
 #   tools/conformance.sh            # 一致しなければ、良くなった場合も差分を出して失敗する
 #   tools/conformance.sh --update   # 今の結果で記録を書き換える
 #
-# ROM は初回だけ GitHub から取得し、target/ に置く。不合格の ROM も含むためリポジトリには入れない。
+# CPU の 1 命令ごとの検証データも実行する。こちらは記録を持たず、1 件でも違えば失敗する。
+#
+# ROM とデータは初回だけ GitHub から取得し、target/ に置く。不合格の ROM も含むためリポジトリには入れない。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -24,6 +26,10 @@ GBA_REPOS=(
 GBA_DIR=target/gba-test-roms
 GBA_RESULTS=gba_test_rom_results.md
 
+# CPU の 1 命令ごとの検証データ
+SM83_REPO="SingleStepTests/sm83 f9c30210245dd691661db39f5ace022c465ecc2f"
+SM83_DIR=target/sm83-tests
+
 FILES=("$RESULTS" "$GAMBATTE_FAILURES" "$GBA_RESULTS")
 
 # 失敗時に取得途中の ROM を、終了時に今回の結果を消す
@@ -42,23 +48,32 @@ if [ ! -d "$DIR" ]; then
     mv "$tmp/roms" "$DIR"
 fi
 
-for entry in "${GBA_REPOS[@]}"; do
-    read -r repo commit <<<"$entry"
-    dir=$GBA_DIR/$repo
-    [ "$(cat "$dir/COMMIT" 2>/dev/null)" = "$commit" ] && continue
+# 配布元のリポジトリのうち、<pattern> に合うファイルだけを <dir> に置く
+fetch_repo() { # <owner/repo> <commit> <dir> <pattern>
+    local repo=$1 commit=$2 dir=$3 pattern=$4
+    [ "$(cat "$dir/COMMIT" 2>/dev/null)" = "$commit" ] && return
     mkdir -p "$(dirname "$dir")"
     tmp=$(mktemp -d target/conformance.XXXXXX)
-    # 画像などが大きいリポジトリもあるので、ROM だけを取る
+    # 画像などが大きいリポジトリもあるので、必要なファイルだけを取る
     git init -q "$tmp/repo"
     git -C "$tmp/repo" config gc.auto 0 # 裏で動くと、消すディレクトリに書き込む
     git -C "$tmp/repo" remote add origin "https://github.com/$repo"
     git -C "$tmp/repo" fetch -q --depth 1 --filter=blob:none origin "$commit"
-    git -C "$tmp/repo" checkout -q "$commit" -- '*.gba'
+    git -C "$tmp/repo" checkout -q "$commit" -- "$pattern"
     rm -rf "$tmp/repo/.git" "$dir"
     echo "$commit" >"$tmp/repo/COMMIT"
     mv "$tmp/repo" "$dir"
     rm -rf "$tmp"
+}
+
+for entry in "${GBA_REPOS[@]}"; do
+    read -r repo commit <<<"$entry"
+    fetch_repo "$repo" "$commit" "$GBA_DIR/$repo" '*.gba'
 done
+
+read -r repo commit <<<"$SM83_REPO"
+fetch_repo "$repo" "$commit" "$SM83_DIR" 'v1/*.json'
+SM83_TESTS=$PWD/$SM83_DIR/v1 cargo test -q -p gb-core --release --lib single_step_tests -- --ignored
 
 results() {
     cat <<EOF

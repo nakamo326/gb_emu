@@ -30,7 +30,8 @@ between hardware events so that it is fast enough for the Teensy. Tests run thou
 require the CPU state, memory, video, and audio to match.
 
 Test ROM results for [GB / GBC](docs/test_rom_results.md) and [GBA](docs/gba_test_rom_results.md) list what passes and
-what fails. CI reruns the ROMs and fails if the lists are out of date.
+what fails. CI reruns the ROMs and fails if the lists are out of date. It also checks every CPU instruction against the
+[SingleStepTests](https://github.com/SingleStepTests/sm83) data, 1,000 cases each, on both ways to run.
 
 ## Building
 

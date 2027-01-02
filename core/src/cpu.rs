@@ -4,6 +4,8 @@ mod fast;
 mod instr;
 mod operand;
 mod registers;
+#[cfg(test)]
+mod single_step_tests;
 
 use crate::mmu::MemoryBus;
 use instr::Instr;
