@@ -1,0 +1,14 @@
+# crates.io の teensy4-fcb 0.4.0 を Teensy 4.1 に合わせて直したもの。
+# `teensy4-bsp` が依存しているので、`teensy/Cargo.toml` の [patch.crates-io] で差し替える。
+[package]
+name = "teensy4-fcb"
+version = "0.4.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+imxrt-boot-gen = { version = "0.3.0", features = ["imxrt1060"] }

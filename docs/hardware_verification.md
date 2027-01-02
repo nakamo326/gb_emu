@@ -25,6 +25,15 @@
 - [ ] `SUPERDONKEYKONG`（DMG）を続けて動かしても画面が消えない（[経緯](blackscreen_investigation.md)）
 - [ ] GB 専用カセットの画面に色が付き、液晶で見て不自然な色がない
 
+### Flash の容量とクロック（どの構成でも）
+
+起動 ROM に伝える Flash の設定を、2MB・60MHz から 8MB・100MHz に直した（`teensy/teensy4-fcb/`）。実機では未確認。
+
+- [ ] 書き込んだ後と、電源を入れ直した後に起動する
+- [ ] 2MB を超える ROM を `make ROM=... flash` か `make GBA_ROM=... gba-flash` で埋め込んでも、最後まで正しく動く
+
+起動しなくなっても、本体のボタンを押せば書き込みの待ち受けになるので、前のファームウェアに戻せる。
+
 ### GBA 版（`make gba-flash`）
 
 音の出力とセーブの種類の判定を足してからは、実機で動かしていない。

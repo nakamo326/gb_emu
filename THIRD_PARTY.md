@@ -8,3 +8,4 @@ Everything in this repository is licensed under MIT OR Apache-2.0, at your optio
 | `Opcodes.json` | [gb-opcodes](https://github.com/gbdev/gb-opcodes), unchanged | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Tables in `core/src/compat_colors.rs` | Title checksums and color palettes from [SameBoy](https://github.com/LIJI32/SameBoy) `BootROMs/cgb_boot.asm` by Lior Halphon. Changed: transcribed to Rust, SameBoy's own extra palettes left out | [Expat (MIT)](core/LICENSE-SameBoy) |
 | `core/testdata/`, `gba/testdata/` | Test ROMs. Each directory has a README with the source | See the `LICENSE` in each directory |
+| `teensy/teensy4-fcb/` | [teensy4-fcb](https://github.com/mciantyre/teensy4-rs) 0.4.0 by Ian McIntyre. Changed: flash size and clock set for the Teensy 4.1 | MIT OR Apache-2.0 |
