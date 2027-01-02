@@ -279,6 +279,7 @@ fn main() -> ! {
 
     let mut gb_slot = core::mem::MaybeUninit::uninit();
     let gb = GameBoy::init_in_place(&mut gb_slot, bootrom, cart, display, audio, input);
+    gb.colorize_gb_cart();
 
     // ------- メインループ (フレームペーシング + WFI 省電力) -------
     // 一次ペーシングはオーディオが担う: `SaiAudio::push()` がリングバッファ満杯時に

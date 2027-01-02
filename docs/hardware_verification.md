@@ -23,6 +23,7 @@
 - [ ] 4 チャンネル同時の発音、無音からの復帰、効果音に音飛びやノイズがない
 - [ ] BG・Window・スプライトの重なりと、HBlank DMA を使うタイトルの表示が乱れない
 - [ ] `SUPERDONKEYKONG`（DMG）を続けて動かしても画面が消えない（[経緯](blackscreen_investigation.md)）
+- [ ] GB 専用カセットの画面に色が付き、液晶で見て不自然な色がない
 
 ### GBA 版（`make gba-flash`）
 

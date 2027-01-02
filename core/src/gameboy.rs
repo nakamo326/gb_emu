@@ -1,3 +1,4 @@
+use crate::compat_colors::CompatColors;
 use crate::cpu::Cpu;
 use crate::input::InputSource;
 use crate::mmu::Mmu;
@@ -84,6 +85,16 @@ impl<C: CartridgeBus, D: Display, A: AudioSink, I: InputSource> GameBoy<C, D, A,
                 self.cpu.apply_dmg_init();
                 self.mmu.apply_dmg_init();
             }
+        }
+    }
+
+    /// GB 専用カセットの画面に、GBC と同じ規則で選んだ色を付ける。起動直後に 1 度呼ぶ。
+    /// 変わるのは画面の色だけで、ゲームは GB で動くまま。GBC 対応のカセットでは何もしない。
+    pub fn colorize_gb_cart(&mut self) {
+        if !self.mmu.cgb_mode {
+            let colors = CompatColors::for_cart(&self.mmu.cart);
+            self.mmu.cancel_cart_prefetch();
+            self.mmu.ppu.set_compat_colors(&colors);
         }
     }
 
@@ -542,6 +553,39 @@ mod tests {
         fn push(&mut self, left: f32, right: f32) {
             self.samples.push((left, right));
         }
+    }
+
+    fn acid2_after_20_frames(rom: &[u8], colorize: bool) -> (Vec<u16>, (u8, u16, u16)) {
+        let mut gb = GameBoy::new(
+            Mmu::new(Bootrom::disabled(), VecCart(rom.to_vec())),
+            CaptureDisplay { frames: Vec::new() },
+            CaptureAudio { samples: Vec::new() },
+            NullInput,
+        );
+        if colorize {
+            gb.colorize_gb_cart();
+        }
+        while gb.display.frames.len() < 20 {
+            gb.run_frame();
+        }
+        (gb.display.frames.pop().unwrap(), gb.debug_regs())
+    }
+
+    #[test]
+    fn colorizing_changes_only_the_colors_of_gb_carts() {
+        let rom = include_bytes!("../testdata/acid2/dmg-acid2.gb");
+        let (green, green_regs) = acid2_after_20_frames(rom, false);
+        let (color, color_regs) = acid2_after_20_frames(rom, true);
+        assert_eq!(green_regs, color_regs);
+        // 標準の配色では、緑の 1 色が BG とスプライトで 2 色までに分かれ、色からは元の緑が 1 つに決まる
+        let pairs: std::collections::BTreeSet<_> = green.into_iter().zip(color).collect();
+        let colors = |shade| pairs.iter().filter(|p| p.0 == shade).count();
+        assert!(pairs.iter().all(|p| (1..=2).contains(&colors(p.0))), "{pairs:x?}");
+        let seen: std::collections::BTreeSet<_> = pairs.iter().map(|p| p.1).collect();
+        assert_eq!(seen.len(), pairs.len(), "{pairs:x?}");
+
+        let rom = include_bytes!("../testdata/acid2/cgb-acid2.gbc");
+        assert_eq!(acid2_after_20_frames(rom, false), acid2_after_20_frames(rom, true));
     }
 
     /// 合成 ROM で `step()`（1 M-cycle 厳密実行）と `run_frame()`（高速実行）を

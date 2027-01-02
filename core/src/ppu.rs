@@ -1,3 +1,5 @@
+use crate::compat_colors::CompatColors;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Mode {
     HBlank,
@@ -104,6 +106,15 @@ struct DmgColors {
 
 impl DmgColors {
     const GREEN: Self = Self { bg: DMG_PALETTE, obj: [DMG_PALETTE; 2], blank: DMG_PALETTE[0] };
+
+    /// GBC で動かしたときの色。LCD を止めている間は、GBC のゲームと同じく白にする
+    fn compat(colors: &CompatColors) -> Self {
+        Self {
+            bg: colors.bg.map(encode_color),
+            obj: colors.obj.map(|pal| pal.map(encode_color)),
+            blank: encode_color(0x7FFF),
+        }
+    }
 }
 
 /// 2 ピクセル分の u16 色値をネイティブバイト順の 1 個の `u32` へパックする。
@@ -555,6 +566,14 @@ impl Ppu {
             core::ptr::addr_of_mut!((*dst).obj_pal_cache).write([white; 8]);
             core::ptr::addr_of_mut!((*dst).oam_y_dirty).write(true);
         }
+    }
+
+    /// GB モードの色を、GBC が GB 専用カセットに付ける色に替える。
+    pub(crate) fn set_compat_colors(&mut self, colors: &CompatColors) {
+        self.dmg_colors = DmgColors::compat(colors);
+        self.update_dmg_bgp();
+        self.dmg_obp0_cache = Self::dmg_obp_colors(&self.dmg_colors.obj[0], self.obp0);
+        self.dmg_obp1_cache = Self::dmg_obp_colors(&self.dmg_colors.obj[1], self.obp1);
     }
 
     #[inline(always)]
@@ -1732,6 +1751,13 @@ mod tests {
         for scene in 0..300 {
             let mut ppu = Ppu::new();
             ppu.cgb_mode = scene % 3 != 0;
+            if scene % 6 == 0 {
+                // 3 つのパレットの 12 色をすべて違う色にし、取り違えを検出する
+                ppu.set_compat_colors(&CompatColors {
+                    bg: [0x0101, 0x0102, 0x0103, 0x0104],
+                    obj: [[0x0201, 0x0202, 0x0203, 0x0204], [0x0301, 0x0302, 0x0303, 0x0304]],
+                });
+            }
             for bank in 0..2 {
                 for a in (0..0x1800).step_by(2) {
                     // 透明・単色・柄を混在させる
