@@ -6,9 +6,9 @@
 //! ## メモリ配置 (Teensy 4.1 FlexRAM / OCRAM2 / Flash)
 //! - **ITCM (128 KB)**: `.text`（`gba-core` + HAL/DMA ドライバ）
 //! - **DTCM (384 KB, ゼロウェイト)**:
-//!   `IWRAM` (32 KB) + `VRAM` (96 KB) + `PALETTE` (1 KB) + `OAM` (1 KB) + `LINE_BUF` (960 B) + `Gba` (7 KB) + 音のリングバッファ (4 KB) + スタック (160 KB)
+//!   `IWRAM` (32 KB) + `VRAM` (96 KB) + `PALETTE` (1 KB) + `OAM` (1 KB) + `Gba` (7 KB) + 音のリングバッファ (4 KB) + スタック (160 KB)
 //! - **OCRAM2 (512 KB, `.uninit`)**:
-//!   `EWRAM` (256 KB) + セーブメモリ (128 KB)
+//!   `EWRAM` (256 KB) + セーブメモリ (128 KB) + 画面の送信待ち (75 KB)
 //! - **Flash XIP (7.9 MB)**:
 //!   埋め込み ROM (`include_bytes!`, 最大 ~7 MB; 8〜16 MB 級 ROM は将来の PSRAM + SD ロードで拡張予定)
 #![no_std]
@@ -21,6 +21,7 @@ mod display {
     #[allow(dead_code)]
     pub mod panel;
 }
+mod embedded_rom;
 mod gba_display;
 mod input;
 
@@ -41,7 +42,7 @@ use gba_core::ppu::{OAM_SIZE, PALETTE_SIZE, VRAM_SIZE};
 
 use audio::{GbaResampler, SaiAudio};
 use display::panel::St7789;
-use gba_display::GbaDmaDisplay;
+use gba_display::{GbaDmaDisplay, Sender, SenderCell};
 use input::GpioInput;
 
 // --- USB シリアルログ ---
@@ -63,6 +64,15 @@ fn SAI2() {
     audio::on_sai2_interrupt();
 }
 
+type LcdSpi = bsp::hal::lpspi::Lpspi<(), 4>;
+type LcdDc = bsp::hal::gpio::Output<bsp::pins::t41::P9>;
+static LCD: SenderCell<St7789, LcdSpi, LcdDc> = SenderCell::new();
+
+#[bsp::rt::interrupt]
+fn DMA0_DMA16() {
+    gba_display::on_interrupt(&LCD);
+}
+
 // --- GBA 静的メモリ領域 ---
 // DTCM (ゼロウェイト, 計 130 KB): 最頻出の IWRAM・VRAM・Palette・OAM
 static mut GBA_IWRAM: [u8; IWRAM_SIZE] = [0; IWRAM_SIZE];
@@ -77,7 +87,7 @@ static mut GBA_EWRAM: MaybeUninit<[u8; EWRAM_SIZE]> = MaybeUninit::uninit();
 static mut GBA_SAVE: MaybeUninit<[u8; SAVE_SIZE]> = MaybeUninit::uninit();
 
 // 埋め込み GBA ROM (Flash XIP, 最大 ~7 MB)
-static ROM: &[u8] = include_bytes!(env!("GBA_ROM_PATH"));
+embedded_rom::embed_rom!("GBA_ROM_PATH");
 
 #[bsp::rt::entry]
 fn main() -> ! {
@@ -100,7 +110,7 @@ fn main() -> ! {
     let mut cp = cortex_m::Peripherals::take().unwrap();
 
     // L1 I/D キャッシュ有効化（Flash XIP の ROM フェッチおよび OCRAM2 EWRAM アクセスを高速化）。
-    // DMA ソース (LINE_BUF) は非キャッシュの DTCM にあるためコヒーレンシ問題は起きない。
+    // DMA が読む画面の行は、`gba_display` が書くたびに書き戻す。
     cp.SCB.enable_icache();
     cp.SCB.enable_dcache(&mut cp.CPUID);
     cp.DCB.enable_trace();
@@ -167,7 +177,7 @@ fn main() -> ! {
 
     let dc = gpio2.output(pins.p9);
     let dma_channel = dma[0].take().unwrap();
-    let mut display = GbaDmaDisplay::<St7789, _, _>::new(spi, dc, dma_channel);
+    let mut display = GbaDmaDisplay::start(&LCD, Sender::new(spi, dc, dma_channel));
 
     // SAI2 オーディオ (MAX98357A)
     let mut audio = SaiAudio::new(&mut ccm, sai2, pins.p2, pins.p33, pins.p4, pins.p3);
@@ -212,6 +222,10 @@ fn main() -> ! {
     const FRAME_US_CAP: u32 = FRAME_US * 100 / 105;
     let mut next_deadline = gpt1.count().wrapping_add(FRAME_US_CAP);
 
+    // 処理が遅れたら描画だけを省いて追いつく。速さと音を保つため、映像は最悪で 20fps まで落とす
+    const MAX_SKIPS: u32 = 2;
+    let mut skips = 0;
+
     loop {
         let frame_start = gpt1.count();
 
@@ -234,8 +248,12 @@ fn main() -> ! {
         let work_us = gpt1
             .count()
             .wrapping_sub(frame_start)
-            .saturating_sub(SaiAudio::take_blocked_us());
+            .saturating_sub(SaiAudio::take_blocked_us())
+            .saturating_sub(display.take_blocked_us());
         display.finish_frame(work_us, FRAME_US);
+
+        skips = if GbaResampler::is_behind() && skips < MAX_SKIPS { skips + 1 } else { 0 };
+        display.set_skip(skips > 0);
 
         let now = gpt1.count();
         if (now.wrapping_sub(next_deadline) as i32) >= 0 {

@@ -5,9 +5,11 @@
 //! 最頻出のデータ処理・ロード/ストア・ブロック転送・分岐を特化ディスパッチする。
 
 use super::{
-    Cpu, FLAG_C, FLAG_T, MODE_SVC, MODE_USR, shift_by_immediate, shift_by_register,
+    BRANCHED, Cpu, FLAG_C, FLAG_T, MODE_SVC, MODE_USR, multiply_cycles, shift_by_immediate,
+    shift_by_register,
 };
 use crate::bus::Bus;
+use crate::timing::Access;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,7 +175,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn].wrapping_add(op2);
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::AddImmS => {
@@ -183,8 +185,8 @@ impl Cpu {
                 let r = self.add_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.branched = true;
-                    self.restore_cpsr();
+                    self.extra_cycles |= BRANCHED;
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::SubImm => {
@@ -193,7 +195,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn].wrapping_sub(op2);
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::SubImmS => {
@@ -203,8 +205,8 @@ impl Cpu {
                 let r = self.sub_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.branched = true;
-                    self.restore_cpsr();
+                    self.extra_cycles |= BRANCHED;
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::MovImm => {
@@ -212,7 +214,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::MovImmS => {
@@ -226,8 +228,8 @@ impl Cpu {
                 }
                 self.regs[rd] = op2;
                 if rd == 15 {
-                    self.branched = true;
-                    self.restore_cpsr();
+                    self.extra_cycles |= BRANCHED;
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::AndImm => {
@@ -236,7 +238,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn] & op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::EorImm => {
@@ -245,7 +247,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn] ^ op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::OrrImm => {
@@ -254,7 +256,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn] | op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::TstImm => {
@@ -268,7 +270,7 @@ impl Cpu {
                     self.set_nz(r);
                 }
                 if (op >> 12 & 0xF) == 15 {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::CmpImm => {
@@ -276,7 +278,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.sub_flags(self.regs[rn], op2, true);
                 if (op >> 12 & 0xF) == 15 {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::AddReg => {
@@ -285,7 +287,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn].wrapping_add(op2);
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::AddRegS => {
@@ -295,8 +297,8 @@ impl Cpu {
                 let r = self.add_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.branched = true;
-                    self.restore_cpsr();
+                    self.extra_cycles |= BRANCHED;
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::SubReg => {
@@ -305,7 +307,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn].wrapping_sub(op2);
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::SubRegS => {
@@ -315,8 +317,8 @@ impl Cpu {
                 let r = self.sub_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.branched = true;
-                    self.restore_cpsr();
+                    self.extra_cycles |= BRANCHED;
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::EorReg => {
@@ -325,7 +327,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn] ^ op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::AndReg => {
@@ -334,7 +336,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn] & op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::OrrReg => {
@@ -343,7 +345,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn] | op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::MovReg => {
@@ -351,7 +353,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = op2;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
             }
             ArmOp::TstReg => {
@@ -365,7 +367,7 @@ impl Cpu {
                 );
                 self.set_nzc(self.regs[rn] & op2, carry);
                 if (op >> 12 & 0xF) == 15 {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
             ArmOp::CmpReg => {
@@ -373,10 +375,10 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.sub_flags(self.regs[rn], op2, true);
                 if (op >> 12 & 0xF) == 15 {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
-            ArmOp::DpGeneric => self.arm_data_processing(op),
+            ArmOp::DpGeneric => self.arm_data_processing(bus, op),
             ArmOp::LdrImm => {
                 let pre = op & (1 << 24) != 0;
                 let up = op & (1 << 23) != 0;
@@ -387,15 +389,15 @@ impl Cpu {
                 let base = self.regs[rn];
                 let target = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
                 let addr = if pre { target } else { base };
-                let v = bus.read32(addr).rotate_right(8 * (addr & 3));
+                let v = self.load32(bus, addr).rotate_right(8 * (addr & 3));
                 if (!pre || wb) && rn != rd {
                     self.regs[rn] = target;
                 }
                 self.regs[rd] = v;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
-                self.extra_cycles += 1;
+                self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
             }
             ArmOp::StrImm => {
                 let pre = op & (1 << 24) != 0;
@@ -412,7 +414,7 @@ impl Cpu {
                 if !pre || wb {
                     self.regs[rn] = target;
                 }
-                self.extra_cycles += 1;
+                self.extra_cycles += bus.timing.data(self.class, Access::Store32, addr);
             }
             ArmOp::LdrbImm => {
                 let pre = op & (1 << 24) != 0;
@@ -424,15 +426,15 @@ impl Cpu {
                 let base = self.regs[rn];
                 let target = if up { base.wrapping_add(off) } else { base.wrapping_sub(off) };
                 let addr = if pre { target } else { base };
-                let v = bus.read8(addr) as u32;
+                let v = self.load8(bus, addr) as u32;
                 if (!pre || wb) && rn != rd {
                     self.regs[rn] = target;
                 }
                 self.regs[rd] = v;
                 if rd == 15 {
-                    self.branched = true;
+                    self.extra_cycles |= BRANCHED;
                 }
-                self.extra_cycles += 1;
+                self.extra_cycles += bus.timing.data(self.class, Access::Load16, addr);
             }
             ArmOp::StrbImm => {
                 let pre = op & (1 << 24) != 0;
@@ -449,7 +451,7 @@ impl Cpu {
                 if !pre || wb {
                     self.regs[rn] = target;
                 }
-                self.extra_cycles += 1;
+                self.extra_cycles += bus.timing.data(self.class, Access::Store16, addr);
             }
             ArmOp::SingleTransferReg => self.arm_single_transfer(bus, op),
             ArmOp::Ldm => self.arm_ldm(bus, op),
@@ -457,13 +459,13 @@ impl Cpu {
             ArmOp::B => {
                 let off = ((op as i32) << 8 >> 6) as u32;
                 self.regs[15] = self.regs[15].wrapping_add(off);
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
             }
             ArmOp::Bl => {
                 let off = ((op as i32) << 8 >> 6) as u32;
                 self.regs[14] = self.regs[15].wrapping_sub(4);
                 self.regs[15] = self.regs[15].wrapping_add(off);
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
             }
             ArmOp::Multiply => self.arm_multiply(op),
             ArmOp::MultiplyLong => self.arm_multiply_long(op),
@@ -472,7 +474,7 @@ impl Cpu {
                 if op & 0x0FFF_FFF0 == 0x012F_FF10 {
                     self.arm_bx(op);
                 } else {
-                    self.arm_data_processing(op);
+                    self.arm_data_processing(bus, op);
                 }
             }
             ArmOp::SwapOrHalfword => {
@@ -486,21 +488,21 @@ impl Cpu {
                 if op & 0x0FBF_0FFF == 0x010F_0000 {
                     self.arm_mrs(op);
                 } else {
-                    self.arm_data_processing(op);
+                    self.arm_data_processing(bus, op);
                 }
             }
             ArmOp::MsrRegOrDp => {
                 if op & 0x0FB0_FFF0 == 0x0120_F000 {
-                    self.arm_msr(op, false);
+                    self.arm_msr(bus, op, false);
                 } else {
-                    self.arm_data_processing(op);
+                    self.arm_data_processing(bus, op);
                 }
             }
             ArmOp::MsrImmOrDp => {
                 if op & 0x0FB0_F000 == 0x0320_F000 {
-                    self.arm_msr(op, true);
+                    self.arm_msr(bus, op, true);
                 } else {
-                    self.arm_data_processing(op);
+                    self.arm_data_processing(bus, op);
                 }
             }
             ArmOp::Swi => self.do_swi(bus, op >> 16 & 0xFF),
@@ -517,7 +519,7 @@ impl Cpu {
             self.cpsr &= !FLAG_T;
             self.regs[15] = v & !3;
         }
-        self.branched = true;
+        self.extra_cycles |= BRANCHED;
     }
 
     /// オペランド 2 のレジスタシフト形。シフト量レジスタ指定時は r15 が +12 で読める。
@@ -537,7 +539,7 @@ impl Cpu {
         }
     }
 
-    fn arm_data_processing(&mut self, op: u32) {
+    fn arm_data_processing(&mut self, bus: &mut Bus, op: u32) {
         let opcode = op >> 21 & 0xF;
         let s = op & 1 << 20 != 0;
         let rn = (op >> 16 & 0xF) as usize;
@@ -580,13 +582,13 @@ impl Cpu {
         if !(0x8..=0xB).contains(&opcode) {
             self.regs[rd] = result;
             if rd == 15 {
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
                 if s {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
         } else if rd == 15 && s {
-            self.restore_cpsr();
+            self.restore_cpsr(bus);
         }
     }
 
@@ -596,7 +598,8 @@ impl Cpu {
         let rn = (op >> 12 & 0xF) as usize;
         let rs = (op >> 8 & 0xF) as usize;
         let rm = (op & 0xF) as usize;
-        let mut r = self.regs[rm].wrapping_mul(self.regs[rs]);
+        let rs_val = self.regs[rs];
+        let mut r = self.regs[rm].wrapping_mul(rs_val);
         if op & 1 << 21 != 0 {
             r = r.wrapping_add(self.regs[rn]);
         }
@@ -604,7 +607,7 @@ impl Cpu {
         if op & 1 << 20 != 0 {
             self.set_nz(r);
         }
-        self.extra_cycles += 2;
+        self.extra_cycles += multiply_cycles(rs_val) + (op >> 21 & 1);
     }
 
     fn arm_multiply_long(&mut self, op: u32) {
@@ -612,6 +615,7 @@ impl Cpu {
         let rdlo = (op >> 12 & 0xF) as usize;
         let rs = (op >> 8 & 0xF) as usize;
         let rm = (op & 0xF) as usize;
+        let rs_val = self.regs[rs];
         let mut r = if op & 1 << 22 != 0 {
             (self.regs[rm] as i32 as i64).wrapping_mul(self.regs[rs] as i32 as i64) as u64
         } else {
@@ -627,7 +631,7 @@ impl Cpu {
                 | if r == 0 { super::FLAG_Z } else { 0 }
                 | ((r >> 32) as u32 & super::FLAG_N);
         }
-        self.extra_cycles += 3;
+        self.extra_cycles += multiply_cycles(rs_val) + 1 + (op >> 21 & 1);
     }
 
     fn arm_swap(&mut self, bus: &mut Bus, op: u32) {
@@ -636,15 +640,16 @@ impl Cpu {
         let rm = (op & 0xF) as usize;
         let addr = self.regs[rn];
         if op & 1 << 22 != 0 {
-            let v = bus.read8(addr);
+            let v = self.load8(bus, addr);
             bus.write8(addr, self.regs[rm] as u8);
             self.regs[rd] = v as u32;
         } else {
-            let v = bus.read32(addr).rotate_right(8 * (addr & 3));
+            let v = self.load32(bus, addr).rotate_right(8 * (addr & 3));
             bus.write32(addr, self.regs[rm]);
             self.regs[rd] = v;
         }
-        self.extra_cycles += 2;
+        self.extra_cycles +=
+            bus.timing.data(self.class, Access::Load32, addr) + bus.timing.data(self.class, Access::Store32, addr);
     }
 
     fn arm_mrs(&mut self, op: u32) {
@@ -652,7 +657,7 @@ impl Cpu {
         self.regs[rd] = if op & 1 << 22 != 0 { self.spsr() } else { self.cpsr };
     }
 
-    fn arm_msr(&mut self, op: u32, imm: bool) {
+    fn arm_msr(&mut self, bus: &mut Bus, op: u32, imm: bool) {
         let val = if imm {
             (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2)
         } else {
@@ -676,6 +681,7 @@ impl Cpu {
             // T ビットは MSR で変更できない
             let mask = mask & !FLAG_T;
             self.cpsr = self.cpsr & !mask | val & mask;
+            bus.batch.stop();
         }
     }
 
@@ -698,14 +704,14 @@ impl Cpu {
         if load {
             let v = match op >> 5 & 3 {
                 // LDRH: 奇数アドレスはローテートして読める (ARM7 の挙動)
-                1 => (bus.read16(addr) as u32).rotate_right(8 * (addr & 1)),
-                2 => bus.read8(addr) as i8 as u32,
+                1 => (self.load16(bus, addr) as u32).rotate_right(8 * (addr & 1)),
+                2 => self.load8(bus, addr) as i8 as u32,
                 // LDRSH: 奇数アドレスは LDRSB 相当
                 _ => {
                     if addr & 1 != 0 {
-                        bus.read8(addr) as i8 as u32
+                        self.load8(bus, addr) as i8 as u32
                     } else {
-                        bus.read16(addr) as i16 as u32
+                        self.load16(bus, addr) as i16 as u32
                     }
                 }
             };
@@ -714,7 +720,7 @@ impl Cpu {
             }
             self.regs[rd] = v;
             if rd == 15 {
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
             }
         } else {
             // STRH のみ（SH=2,3 のストアは ARMv4 では未定義）
@@ -724,7 +730,8 @@ impl Cpu {
                 self.regs[rn] = target;
             }
         }
-        self.extra_cycles += 1;
+        let access = if load { Access::Load16 } else { Access::Store16 };
+        self.extra_cycles += bus.timing.data(self.class, access, addr);
     }
 
     fn arm_single_transfer(&mut self, bus: &mut Bus, op: u32) {
@@ -747,17 +754,17 @@ impl Cpu {
 
         if load {
             let v = if byte {
-                bus.read8(addr) as u32
+                self.load8(bus, addr) as u32
             } else {
                 // 非アラインロードはローテートして読める
-                bus.read32(addr).rotate_right(8 * (addr & 3))
+                self.load32(bus, addr).rotate_right(8 * (addr & 3))
             };
             if (!pre || wb) && rn != rd {
                 self.regs[rn] = target;
             }
             self.regs[rd] = v;
             if rd == 15 {
-                self.branched = true;
+                self.extra_cycles |= BRANCHED;
             }
         } else {
             // STR r15 は PC+12 を格納する
@@ -771,7 +778,13 @@ impl Cpu {
                 self.regs[rn] = target;
             }
         }
-        self.extra_cycles += 1;
+        let access = match (load, byte) {
+            (true, true) => Access::Load16,
+            (true, false) => Access::Load32,
+            (false, true) => Access::Store16,
+            (false, false) => Access::Store32,
+        };
+        self.extra_cycles += bus.timing.data(self.class, access, addr);
     }
 
     #[inline]
@@ -791,15 +804,15 @@ impl Cpu {
                 let low = base.wrapping_sub(0x40);
                 (if pre { low } else { low.wrapping_add(4) }, low)
             };
-            self.regs[15] = bus.read32(addr);
-            self.branched = true;
+            self.regs[15] = self.load32(bus, addr);
+            self.extra_cycles |= BRANCHED;
             if s {
-                self.restore_cpsr();
+                self.restore_cpsr(bus);
             }
             if wb {
                 self.regs[rn] = new_base;
             }
-            self.extra_cycles += 2;
+            self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
             return;
         }
         let n = list.count_ones();
@@ -818,14 +831,14 @@ impl Cpu {
             while m != 0 {
                 let r = m.trailing_zeros() as usize;
                 m &= m - 1;
-                self.regs[r] = bus.read32(addr);
+                self.regs[r] = self.load32(bus, addr);
                 addr = addr.wrapping_add(4);
             }
             if list & 0x8000 != 0 {
-                self.regs[15] = bus.read32(addr);
-                self.branched = true;
+                self.regs[15] = self.load32(bus, addr);
+                self.extra_cycles |= BRANCHED;
                 if s {
-                    self.restore_cpsr();
+                    self.restore_cpsr(bus);
                 }
             }
         } else {
@@ -833,12 +846,12 @@ impl Cpu {
             while m != 0 {
                 let r = m.trailing_zeros() as usize;
                 m &= m - 1;
-                let v = bus.read32(addr);
+                let v = self.load32(bus, addr);
                 addr = addr.wrapping_add(4);
                 self.set_user_reg(r, v);
             }
         }
-        self.extra_cycles += n + 1;
+        self.extra_cycles += bus.timing.multiple(self.class, Access::Load32, base, n);
     }
 
     #[inline]
@@ -862,7 +875,7 @@ impl Cpu {
             if wb {
                 self.regs[rn] = new_base;
             }
-            self.extra_cycles += 2;
+            self.extra_cycles += bus.timing.data(self.class, Access::Store32, addr);
             return;
         }
         let n = list.count_ones();
@@ -903,12 +916,13 @@ impl Cpu {
         if wb {
             self.regs[rn] = new_base;
         }
-        self.extra_cycles += n + 1;
+        self.extra_cycles += bus.timing.multiple(self.class, Access::Store32, base, n);
     }
 
     pub(super) fn do_swi(&mut self, bus: &mut Bus, num: u32) {
         if self.hle_bios {
             super::swi::execute(self, bus, num);
+            self.bios_bus = super::bios_bus::SWI;
         } else {
             let lr = self.regs[15].wrapping_sub(if self.thumb() { 2 } else { 4 });
             self.exception(MODE_SVC, 0x08, lr);

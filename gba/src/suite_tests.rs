@@ -4,6 +4,7 @@
 //! - `arm.gba`: ARM7TDMI ARM 命令全般（条件・分岐・フラグ・シフト・ALU・PSR・乗算・転送・SWP・LDM/STM）
 //! - `thumb.gba`: ARM7TDMI Thumb 命令全般（論理・シフト・算術・分岐・メモリ・LDM/STM）
 //! - `memory.gba`: メモリミラー・VRAM/Palette/OAM バイト書込仕様
+//! - `bios.gba`: 外から BIOS を読んだときの値（起動後・SWI 後・割り込み中・割り込み後）
 //! - `sram.gba`: SRAM 8bit バス（未初期化 0xFF・ミラー・16/32bit 読出複製・回転単一バイト書込）
 //! - `flash64.gba` / `flash128.gba`: Flash セーブ（ID・書き込み・消去・バンク切り替え）
 //! - `ppu_hello.gba`: Mode 4 テキスト描画 ("Hello world!")
@@ -16,7 +17,7 @@
 use crate::gba::Gba;
 use crate::ppu::{HEIGHT, WIDTH, encode_color};
 
-const MAX_FRAMES: usize = 30;
+const MAX_FRAMES: usize = 200;
 
 /// テスト ROM を `exact` (`step()`) または `run_frame()` で実行し、
 /// 自己ループ (`B .` = `0xEAFF_FFFE`) 到達後に 1 フレーム完了させた `(result_reg, pc, framebuffer)` を返す。
@@ -110,6 +111,11 @@ fn jsmolka_thumb() {
 #[test]
 fn jsmolka_memory() {
     assert_jsmolka_pass("memory", include_bytes!("../testdata/jsmolka/memory.gba"), 12);
+}
+
+#[test]
+fn jsmolka_bios() {
+    assert_jsmolka_pass("bios", include_bytes!("../testdata/jsmolka/bios.gba"), 12);
 }
 
 #[test]
@@ -249,8 +255,8 @@ fn destoer_cond_invalid() {
     let rom = include_bytes!("../testdata/destoer/cond_invalid.gba");
     let mut g_fast = Gba::new(rom.to_vec(), None);
     let mut g_step = Gba::new(rom.to_vec(), None);
-    let fb_fast = run_frames(&mut g_fast, 5, false);
-    let fb_step = run_frames(&mut g_step, 5, true);
+    let fb_fast = run_frames(&mut g_fast, 20, false);
+    let fb_step = run_frames(&mut g_step, 20, true);
     assert_eq!(fb_fast, fb_step);
 
     // 条件コード 0xF (NV) は全 16 通りの NZCV フラグ組合せで実行されず r2 = 00000000 が 16 行並ぶ
@@ -266,8 +272,8 @@ fn destoer_if_ack() {
     let rom = include_bytes!("../testdata/destoer/if_ack.gba");
     let mut g_fast = Gba::new(rom.to_vec(), None);
     let mut g_step = Gba::new(rom.to_vec(), None);
-    let fb_fast = run_frames(&mut g_fast, 5, false);
-    let fb_step = run_frames(&mut g_step, 5, true);
+    let fb_fast = run_frames(&mut g_fast, 20, false);
+    let fb_step = run_frames(&mut g_step, 20, true);
     assert_eq!(fb_fast, fb_step);
 
     // VBlank IF が 00000001 で検出され、1 書込クリア後に 00000000 となること
@@ -319,8 +325,8 @@ fn destoer_window_midframe() {
     let mut g_fast = Gba::new(rom.to_vec(), None);
     let mut g_step = Gba::new(rom.to_vec(), None);
     // window_loop はフレーム境界またぎの VBlank ラッチも検証するため数フレーム回して定常画面を比較
-    let fb_fast = run_frames(&mut g_fast, 10, false);
-    let fb_step = run_frames(&mut g_step, 10, true);
+    let fb_fast = run_frames(&mut g_fast, 30, false);
+    let fb_step = run_frames(&mut g_step, 30, true);
     assert_eq!(fb_fast, fb_step, "window_midframe: run_frame vs step mismatch");
 
     let mut mismatches = 0usize;

@@ -55,6 +55,11 @@ pub const fn encode_color(rgb555: u16) -> u16 {
 /// 組込み環境（Teensy 4.1 等）では 76.8KB フレームバッファを省略し、ライン単位で直接 LCD/DMA へ送出できる。
 pub trait ScanlineSink {
     fn on_scanline(&mut self, y: usize, line: &[u16; WIDTH]);
+
+    /// true の間は描画を省き、`on_scanline` も呼ばない。ゲームから見える状態は変わらない。
+    fn skips_rendering(&self) -> bool {
+        false
+    }
 }
 
 /// [`Ppu::step`] の結果。呼び出し側（Gba）が IF・DMA へ配線する。
@@ -317,6 +322,9 @@ impl Ppu {
     /// 内部フレームバッファを使わず、可視スキャンラインごとに `sink.on_scanline(y, line)` へ直接出力する。
     pub fn step_with_sink<S: ScanlineSink>(&mut self, cycles: u32, sink: &mut S) -> PpuEvents {
         self.step_inner(cycles, |ppu, ly| {
+            if sink.skips_rendering() {
+                return;
+            }
             let mut line = [0u16; WIDTH];
             ppu.render_scanline_into(ly, &mut line);
             sink.on_scanline(ly, &line);
