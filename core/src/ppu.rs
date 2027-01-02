@@ -2248,7 +2248,7 @@ mod tests {
         assert_eq!(color_edges(0, &[(20, 0xFF47, 0xFF)]), [69]);
         assert_eq!(color_edges(0, &[(10, 0xFF47, 0xFF), (20, 0xFF47, 0xE4)]), [29, 69]);
         // 左端の画素が出る前なら行全体、右端より後なら次の行から変わる
-        assert_eq!(color_edges(0, &[(2, 0xFF47, 0xFF)]), []);
+        assert_eq!(color_edges(0, &[(2, 0xFF47, 0xFF)]), [0usize; 0]);
         assert_eq!(color_edges(0, &[(41, 0xFF47, 0xFF)]), [153]);
         // タイルマップは、読み終えたタイルの次から変わる
         assert_eq!(color_edges(0, &[(20, 0xFF40, 0x99)]), [80]);
@@ -2398,7 +2398,7 @@ mod tests {
         let window = WINDOW_ENABLE | WINDOW_TILE_MAP;
         assert_eq!(color_edges(window, &[(10, 0xFF4B, 107)]), [100], "始まる前なら動く");
         assert_eq!(color_edges(window, &[(35, 0xFF4B, 47)]), [80], "始まった後は動かない");
-        assert_eq!(color_edges(window, &[(15, 0xFF4B, 17)]), [], "通り過ぎた位置からは始まらない");
+        assert_eq!(color_edges(window, &[(15, 0xFF4B, 17)]), [0usize; 0], "通り過ぎた位置からは始まらない");
         assert_eq!(color_edges(window, &[(35, 0xFF40, 0xD1)]), [80, 136], "無効にすると、タイルの境目から BG に戻る");
     }
 

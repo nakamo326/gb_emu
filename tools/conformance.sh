@@ -42,22 +42,27 @@ if [ ! -d "$DIR" ]; then
     mv "$tmp/roms" "$DIR"
 fi
 
-for entry in "${GBA_REPOS[@]}"; do
-    read -r repo commit <<<"$entry"
-    dir=$GBA_DIR/$repo
-    [ "$(cat "$dir/COMMIT" 2>/dev/null)" = "$commit" ] && continue
+# 配布元のリポジトリのうち、<pattern> に合うファイルだけを <dir> に置く
+fetch_repo() { # <owner/repo> <commit> <dir> <pattern>
+    local repo=$1 commit=$2 dir=$3 pattern=$4
+    [ "$(cat "$dir/COMMIT" 2>/dev/null)" = "$commit" ] && return
     mkdir -p "$(dirname "$dir")"
     tmp=$(mktemp -d target/conformance.XXXXXX)
-    # 画像などが大きいリポジトリもあるので、ROM だけを取る
+    # 画像などが大きいリポジトリもあるので、必要なファイルだけを取る
     git init -q "$tmp/repo"
     git -C "$tmp/repo" config gc.auto 0 # 裏で動くと、消すディレクトリに書き込む
     git -C "$tmp/repo" remote add origin "https://github.com/$repo"
     git -C "$tmp/repo" fetch -q --depth 1 --filter=blob:none origin "$commit"
-    git -C "$tmp/repo" checkout -q "$commit" -- '*.gba'
+    git -C "$tmp/repo" checkout -q "$commit" -- "$pattern"
     rm -rf "$tmp/repo/.git" "$dir"
     echo "$commit" >"$tmp/repo/COMMIT"
     mv "$tmp/repo" "$dir"
     rm -rf "$tmp"
+}
+
+for entry in "${GBA_REPOS[@]}"; do
+    read -r repo commit <<<"$entry"
+    fetch_repo "$repo" "$commit" "$GBA_DIR/$repo" '*.gba'
 done
 
 results() {
