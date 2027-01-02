@@ -31,6 +31,8 @@ check_commits() {
 }
 
 check_test() {
+    # 桁あふれは、最適化なしのビルドでだけ検査される
+    cargo test --workspace &&
     cargo test --workspace --release &&
     cargo test -p gb-core --release --features rgb565-output &&
     # Teensy が使う構成。確保なしのテストは、既定の feature では丸ごと消える

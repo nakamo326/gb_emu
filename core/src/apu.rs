@@ -1932,7 +1932,7 @@ mod tests {
             apu.cgb_mode = cgb_mode;
             apu.write(0xFF26, 0x80);
             for i in 0u16..16 {
-                apu.write(0xFF30 + i, (i as u8) * 0x11 + 0x10);
+                apu.write(0xFF30 + i, (i as u8 * 0x11).wrapping_add(0x10));
             }
             // freq = 0x7FD -> period = 3 (6 T-cycles):
             // trigger 後 M=0..2 で timer 6->4->2->(1->0: pos=1)、M=4 で pos=2 (byte 1)

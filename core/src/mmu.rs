@@ -778,7 +778,7 @@ mod tests {
         let mut mmu = Mmu::new(Bootrom::disabled(), NullCartridge);
         mmu.set_cgb_mode(true);
         for i in 0..0x100u16 {
-            mmu.write(0xC000 + i, i as u8 + 1);
+            mmu.write(0xC000 + i, (i as u8).wrapping_add(1));
         }
         for (reg, val) in [(0x51, 0xC0), (0x52, 0x00), (0x53, 0x80), (0x54, 0x00)] {
             mmu.write(0xFF00 | reg, val);
