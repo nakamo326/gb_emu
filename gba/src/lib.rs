@@ -25,9 +25,11 @@ pub mod cpu;
 pub mod dma;
 pub mod gba;
 pub mod ppu;
+mod render;
 pub mod resample;
 pub mod rtc;
 pub mod save;
+mod simd;
 pub mod timer;
 mod timing;
 
@@ -40,6 +42,8 @@ mod no_alloc_tests;
 mod ppu_model_tests;
 #[cfg(all(test, feature = "alloc"))]
 mod reference_tests;
+#[cfg(all(test, feature = "alloc", feature = "rgb565-output"))]
+mod render_tests;
 #[cfg(all(test, feature = "alloc"))]
 mod suite_tests;
 #[cfg(all(test, feature = "alloc"))]
