@@ -19,7 +19,7 @@
 //! | DMG の OAM 破壊バグがない | blargg `oam_bug` |
 //! | モード 3 の間に OAM DMA が転送中でも、スプライトのタイル番号と属性が化けない | strikethrough |
 //! | HDMA と OAM DMA が重なっても競合しない | gambatte `dma` の `hdma_transition_oamdma`、`oamdma` の `hdmasrc0000` |
-//! | CGB での DMG 互換モード、SGB がない | mooneye の `-C` / `-S` 系 |
+//! | CGB での DMG 互換モードは画面の色だけで、CPU からは DMG に見える。SGB はない | mooneye の `-C` / `-S` 系 |
 //!
 //! 次の動作は、原因が分かっていて再現もできるが、ゲームに影響する経路を説明できないので取り入れない。
 //!

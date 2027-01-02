@@ -53,6 +53,9 @@ make FEATURES=real-cart flash      # read a physical cartridge
 The [setup guide](docs/teensy_setup_guide.md) covers parts and wiring. The cartridge runs at 5 V and the Teensy is not
 5 V tolerant, so a physical cartridge needs the [level shifters](docs/real_cart_wiring.md). Both guides are in Japanese.
 
+Original Game Boy games are shown in the colors a Game Boy Color picks for them. Choosing the colors with the buttons at
+startup is not supported.
+
 No game ROMs or boot ROM are included, and none are needed to build: the core starts from the state the boot ROM
 leaves behind.
 

@@ -8,6 +8,7 @@ pub mod bootrom;
 #[cfg(test)]
 mod conformance_tests;
 pub mod cartridge;
+mod compat_colors;
 pub mod cpu;
 #[cfg(test)]
 mod fuzz_tests;

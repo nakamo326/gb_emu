@@ -1,3 +1,5 @@
+use crate::compat_colors::CompatColors;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Mode {
     HBlank,
@@ -92,6 +94,28 @@ const DMG_PALETTE: [u16; 4] = [
     encode_color(rgb555(0x34, 0x68, 0x56)),
     encode_color(rgb555(0x0E, 0x18, 0x20)),
 ];
+
+/// GB モードで使う色。BGP / OBP0 / OBP1 は、この中の番号を選ぶ。
+#[derive(Clone, Copy)]
+struct DmgColors {
+    bg: [u16; 4],
+    obj: [[u16; 4]; 2],
+    /// LCD を止めている間の画面の色
+    blank: u16,
+}
+
+impl DmgColors {
+    const GREEN: Self = Self { bg: DMG_PALETTE, obj: [DMG_PALETTE; 2], blank: DMG_PALETTE[0] };
+
+    /// GBC で動かしたときの色。LCD を止めている間は、GBC のゲームと同じく白にする
+    fn compat(colors: &CompatColors) -> Self {
+        Self {
+            bg: colors.bg.map(encode_color),
+            obj: colors.obj.map(|pal| pal.map(encode_color)),
+            blank: encode_color(0x7FFF),
+        }
+    }
+}
 
 /// 2 ピクセル分の u16 色値をネイティブバイト順の 1 個の `u32` へパックする。
 #[inline(always)]
@@ -394,6 +418,7 @@ pub struct Ppu {
     first_line: bool,
     /// HBlank 突入フラグ（HBlank DMA のトリガーに使用）
     pub hblank_trigger: bool,
+    dmg_colors: DmgColors,
     /// DMG パレットキャッシュ (`0xFF47`/`0xFF48`/`0xFF49` 書込時にのみ更新)
     dmg_bgp_cache: [u16; 4],
     dmg_obp0_cache: [u16; 4],
@@ -495,6 +520,7 @@ impl Ppu {
             off_lines: 0,
             first_line: false,
             hblank_trigger: false,
+            dmg_colors: DmgColors::GREEN,
             dmg_bgp_cache: dmg0,
             dmg_obp0_cache: obp0,
             dmg_obp1_cache: obp0,
@@ -528,6 +554,7 @@ impl Ppu {
             core::ptr::addr_of_mut!((*dst).line_wx).write(None);
             core::ptr::addr_of_mut!((*dst).cycle).write(114);
             core::ptr::addr_of_mut!((*dst).sprite_buffer).write(heapless::Vec::new());
+            core::ptr::addr_of_mut!((*dst).dmg_colors).write(DmgColors::GREEN);
             core::ptr::addr_of_mut!((*dst).dmg_bgp_cache).write(dmg0);
             core::ptr::addr_of_mut!((*dst).dmg_obp0_cache).write(obp0);
             core::ptr::addr_of_mut!((*dst).dmg_obp1_cache).write(obp0);
@@ -541,25 +568,34 @@ impl Ppu {
         }
     }
 
+    /// GB モードの色を、GBC が GB 専用カセットに付ける色に替える。
+    pub(crate) fn set_compat_colors(&mut self, colors: &CompatColors) {
+        self.dmg_colors = DmgColors::compat(colors);
+        self.update_dmg_bgp();
+        self.dmg_obp0_cache = Self::dmg_obp_colors(&self.dmg_colors.obj[0], self.obp0);
+        self.dmg_obp1_cache = Self::dmg_obp_colors(&self.dmg_colors.obj[1], self.obp1);
+    }
+
     #[inline(always)]
     fn update_dmg_bgp(&mut self) {
         let p = self.bgp;
+        let colors = &self.dmg_colors.bg;
         self.dmg_bgp_cache = [
-            DMG_PALETTE[(p & 0b11) as usize],
-            DMG_PALETTE[((p >> 2) & 0b11) as usize],
-            DMG_PALETTE[((p >> 4) & 0b11) as usize],
-            DMG_PALETTE[((p >> 6) & 0b11) as usize],
+            colors[(p & 0b11) as usize],
+            colors[((p >> 2) & 0b11) as usize],
+            colors[((p >> 4) & 0b11) as usize],
+            colors[((p >> 6) & 0b11) as usize],
         ];
         self.dmg_bgp_pairs = build_pal_pairs(&self.dmg_bgp_cache);
     }
 
     #[inline(always)]
-    fn update_dmg_obp(p: u8) -> [u16; 4] {
+    fn dmg_obp_colors(colors: &[u16; 4], p: u8) -> [u16; 4] {
         [
             0,
-            DMG_PALETTE[((p >> 2) & 0b11) as usize],
-            DMG_PALETTE[((p >> 4) & 0b11) as usize],
-            DMG_PALETTE[((p >> 6) & 0b11) as usize],
+            colors[((p >> 2) & 0b11) as usize],
+            colors[((p >> 4) & 0b11) as usize],
+            colors[((p >> 6) & 0b11) as usize],
         ]
     }
 
@@ -668,11 +704,11 @@ impl Ppu {
             }
             0xFF48 => {
                 self.obp0 = val;
-                self.dmg_obp0_cache = Self::update_dmg_obp(val);
+                self.dmg_obp0_cache = Self::dmg_obp_colors(&self.dmg_colors.obj[0], val);
             }
             0xFF49 => {
                 self.obp1 = val;
-                self.dmg_obp1_cache = Self::update_dmg_obp(val);
+                self.dmg_obp1_cache = Self::dmg_obp_colors(&self.dmg_colors.obj[1], val);
             }
             0xFF4A => self.wy = val,
             0xFF4B => self.wx = val,
@@ -1546,7 +1582,7 @@ impl Ppu {
             return false;
         }
         self.off_lines = 0;
-        self.buffer.fill(if self.cgb_mode { encode_color(0x7FFF) } else { DMG_PALETTE[0] });
+        self.buffer.fill(if self.cgb_mode { encode_color(0x7FFF) } else { self.dmg_colors.blank });
         true
     }
 
@@ -1661,7 +1697,7 @@ mod tests {
             }
             if !cgb {
                 // BG 無効時は bg_px = 0 のまま、全面が色番号 0 になる
-                line[x] = DMG_PALETTE[((ppu.bgp >> (bg_px * 2)) & 3) as usize];
+                line[x] = ppu.dmg_colors.bg[((ppu.bgp >> (bg_px * 2)) & 3) as usize];
             }
             if !bit(SPRITE_ENABLE) {
                 continue;
@@ -1691,8 +1727,9 @@ mod tests {
                     line[x] = if cgb {
                         ppu.obj_pal_cache[(s[3] & 7) as usize][px as usize]
                     } else {
-                        let obp = if s[3] & 0x10 != 0 { ppu.obp1 } else { ppu.obp0 };
-                        DMG_PALETTE[((obp >> (px * 2)) & 3) as usize]
+                        let n = (s[3] >> 4 & 1) as usize;
+                        let obp = [ppu.obp0, ppu.obp1][n];
+                        ppu.dmg_colors.obj[n][((obp >> (px * 2)) & 3) as usize]
                     };
                 }
                 break;
@@ -1714,6 +1751,13 @@ mod tests {
         for scene in 0..300 {
             let mut ppu = Ppu::new();
             ppu.cgb_mode = scene % 3 != 0;
+            if scene % 6 == 0 {
+                // 3 つのパレットの 12 色をすべて違う色にし、取り違えを検出する
+                ppu.set_compat_colors(&CompatColors {
+                    bg: [0x0101, 0x0102, 0x0103, 0x0104],
+                    obj: [[0x0201, 0x0202, 0x0203, 0x0204], [0x0301, 0x0302, 0x0303, 0x0304]],
+                });
+            }
             for bank in 0..2 {
                 for a in (0..0x1800).step_by(2) {
                     // 透明・単色・柄を混在させる
