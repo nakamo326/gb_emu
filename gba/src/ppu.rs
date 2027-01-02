@@ -306,13 +306,6 @@ impl Ppu {
         target.saturating_sub(self.line_cycles).max(1)
     }
 
-    /// 次イベントに到達しないことが保証されたサイクル数だけ内部カウンタを進める。
-    #[inline(always)]
-    pub(crate) fn advance_no_event(&mut self, cycles: u32) {
-        debug_assert!(cycles < self.cycles_to_next_event());
-        self.line_cycles += cycles;
-    }
-
     /// 内部フレームバッファへスキャンライン描画しつつ PPU を進める（デフォルト API）。
     #[cfg(not(feature = "scanline-only"))]
     pub fn step(&mut self, cycles: u32) -> PpuEvents {

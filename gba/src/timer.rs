@@ -33,20 +33,16 @@ impl Timers {
             return u32::MAX;
         }
         let mut min_cyc = u32::MAX;
-        for i in 0..4 {
-            if self.active_mask & (1 << i) == 0 {
-                continue;
-            }
+        let mut rest = self.active_mask;
+        while rest != 0 {
+            let i = rest.trailing_zeros() as usize & 3;
+            rest &= rest - 1;
             let t = &self.t[i];
             if i > 0 && t.ctrl & 0x04 != 0 {
                 continue; // カスケードは前段オーバーフローで駆動
             }
             let shift = PRESCALE_SHIFT[(t.ctrl & 3) as usize];
-            let space = 0x1_0000u32 - t.counter as u32;
-            let cyc = (space << shift) - t.acc;
-            if cyc < min_cyc {
-                min_cyc = cyc;
-            }
+            min_cyc = min_cyc.min(((0x1_0000 - t.counter as u32) << shift) - t.acc);
         }
         min_cyc
     }
@@ -62,15 +58,15 @@ impl Timers {
 
     fn step_active(&mut self, cycles: u32) -> u16 {
         let mut irq = 0u16;
-        let mut prev_overflows = 0u32;
-        for i in 0..4 {
+        // 直前のタイマーがあふれた回数と、その番号
+        let (mut carry, mut carry_from) = (0, 4);
+        let mut rest = self.active_mask;
+        while rest != 0 {
+            let i = rest.trailing_zeros() as usize & 3;
+            rest &= rest - 1;
             let t = &mut self.t[i];
-            if t.ctrl & 0x80 == 0 {
-                prev_overflows = 0;
-                continue;
-            }
             let ticks = if t.ctrl & 0x04 != 0 && i > 0 {
-                prev_overflows
+                if carry_from + 1 == i { carry } else { 0 }
             } else {
                 let shift = PRESCALE_SHIFT[(t.ctrl & 3) as usize];
                 t.acc += cycles;
@@ -78,23 +74,20 @@ impl Timers {
                 t.acc -= n << shift;
                 n
             };
-            let mut overflows = 0u32;
-            if ticks > 0 {
-                let space = 0x1_0000 - t.counter as u32;
-                if ticks >= space {
-                    let period = 0x1_0000 - t.reload as u32;
-                    overflows = 1 + (ticks - space) / period;
-                    t.counter = (t.reload as u32 + (ticks - space) % period) as u16;
-                    if t.ctrl & 0x40 != 0 {
-                        irq |= 0x08 << i;
-                    }
-                } else {
-                    t.counter += ticks as u16;
-                }
+            let counter = t.counter as u32 + ticks;
+            if counter < 0x1_0000 {
+                t.counter = counter as u16;
+                continue;
             }
-            prev_overflows = overflows;
+            let period = 0x1_0000 - t.reload as u32;
+            let over = counter - 0x1_0000;
+            t.counter = (t.reload as u32 + over % period) as u16;
+            (carry, carry_from) = (1 + over / period, i);
+            if t.ctrl & 0x40 != 0 {
+                irq |= 0x08 << i;
+            }
             if let Some(n) = self.overflows.get_mut(i) {
-                *n += overflows;
+                *n += carry;
             }
         }
         irq

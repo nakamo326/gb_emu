@@ -812,6 +812,14 @@ impl Bus {
                 src = src.wrapping_add(bytes as u32);
                 dst = dst.wrapping_add(bytes as u32);
                 ch.latch = if unit == 4 { self.read32(src - 4) } else { self.read16(src - 2) as u32 * 0x1_0001 };
+            } else if fifo && matches!(dst, 0x0400_00A0 | 0x0400_00A4) {
+                for _ in 0..ch.remaining {
+                    if is_dma_readable(src) {
+                        ch.latch = self.read32(src);
+                    }
+                    self.apu.push_fifo((dst >> 2 & 1) as usize, ch.latch);
+                    src = src.wrapping_add_signed(src_step);
+                }
             } else if unit == 4 {
                 for _ in 0..ch.remaining {
                     if is_dma_readable(src) {

@@ -72,27 +72,36 @@ impl Cpu {
     #[cold]
     #[inline(never)]
     fn run_idle_loop(&mut self, bus: &mut Bus, head: u32, tail: u32) {
-        let mut start = None;
-        while bus.batch.left > 0 && (head..=tail).contains(&self.regs[15]) {
-            if self.regs[15] == head {
-                match start {
-                    None => {
-                        start = Some((self.regs, self.cpsr, bus.batch.left));
-                        bus.volatile_read = false;
-                    }
-                    Some((regs, cpsr, since)) => {
-                        if regs == self.regs && cpsr == self.cpsr && !bus.volatile_read {
-                            // 残りが 0 になる周は飛ばさず、普通に実行して同じ命令で止める
-                            let lap = since - bus.batch.left;
-                            bus.batch.left -= (bus.batch.left - 1) / lap * lap;
-                        }
-                        break;
-                    }
-                }
-            }
+        // 前のバッチから待ち続けていれば 1 周目で、今のバッチで待ち始めたなら 2 周目で、元に戻る
+        if !self.run_lap(bus, head, tail) {
+            self.run_lap(bus, head, tail);
+        }
+    }
+
+    /// ループを 1 周する。元の状態に戻れば、残りの周を飛ばす。もう 1 周して調べる価値があれば `false`
+    #[inline(never)]
+    fn run_lap(&mut self, bus: &mut Bus, head: u32, tail: u32) -> bool {
+        let (regs, cpsr, since) = (self.regs, self.cpsr, bus.batch.left);
+        bus.volatile_read = false;
+        loop {
             let cycles = self.step_outlined(bus);
             bus.batch.left -= cycles as i32;
+            if bus.batch.left <= 0 || !(head..=tail).contains(&self.regs[15]) {
+                return true;
+            }
+            if self.regs[15] == regs[15] {
+                break;
+            }
         }
+        // 汎用の比較は 1 バイトずつ調べるので、ここでは遅い
+        let changed = self.regs.iter().zip(&regs).fold(self.cpsr ^ cpsr, |diff, (a, b)| diff | (a ^ b));
+        if changed != 0 || bus.volatile_read {
+            return false;
+        }
+        // 残りが 0 になる周は飛ばさず、普通に実行して同じ命令で止める
+        let lap = since - bus.batch.left;
+        bus.batch.left -= (bus.batch.left - 1) / lap * lap;
+        true
     }
 }
 
