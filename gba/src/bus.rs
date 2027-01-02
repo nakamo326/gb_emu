@@ -280,12 +280,18 @@ impl Bus {
         &mut *self.iwram
     }
 
+    /// EWRAM と IWRAM
+    #[cfg(target_arch = "arm")]
+    pub(crate) fn work_ram_mut(&mut self) -> (&mut [u8; EWRAM_SIZE], &mut [u8; IWRAM_SIZE]) {
+        (&mut *self.ewram, &mut *self.iwram)
+    }
+
     /// アライン済み PC からの高速命令フェッチ（Thumb 用 16bit）。ROM → IWRAM → EWRAM の順で直読。
     #[inline(always)]
     pub(crate) fn fetch16_fast(&mut self, addr: u32) -> u16 {
         let region = addr >> 24;
         if (0x08..=0x0D).contains(&region) {
-            let a = addr as usize & 0x1FF_FFFE;
+            let a = addr as usize & 0x1FF_FFFF;
             if let Some(c) = self.rom.get(a..a + 2) {
                 return u16::from_le_bytes([c[0], c[1]]);
             }
@@ -549,6 +555,29 @@ impl Bus {
         }
     }
 
+    /// `addr` からの `n` 語が RAM か ROM の中で続いていれば、そのまま返す。端で折り返すときは `None`
+    #[inline(always)]
+    pub(crate) fn read_words(&self, addr: u32, n: u32) -> Option<&[u8]> {
+        let (mem, at): (&[u8], usize) = match addr >> 24 {
+            0x3 => (&self.iwram[..], addr as usize & (IWRAM_SIZE - 4)),
+            0x2 => (&self.ewram[..], addr as usize & (EWRAM_SIZE - 4)),
+            0x8..=0xD => (&self.rom[..], addr as usize & 0x1FF_FFFC),
+            _ => return None,
+        };
+        mem.get(at..at + n as usize * 4)
+    }
+
+    /// 書き込む先の RAM の [`Bus::read_words`]
+    #[inline(always)]
+    pub(crate) fn ram_words_mut(&mut self, addr: u32, n: u32) -> Option<&mut [u8]> {
+        let (mem, at): (&mut [u8], usize) = match addr >> 24 {
+            0x3 => (&mut self.iwram[..], addr as usize & (IWRAM_SIZE - 4)),
+            0x2 => (&mut self.ewram[..], addr as usize & (EWRAM_SIZE - 4)),
+            _ => return None,
+        };
+        mem.get_mut(at..at + n as usize * 4)
+    }
+
     #[inline]
     pub fn write8(&mut self, addr: u32, val: u8) {
         match addr >> 24 {
@@ -789,6 +818,14 @@ impl Bus {
                 src = src.wrapping_add(bytes as u32);
                 dst = dst.wrapping_add(bytes as u32);
                 ch.latch = if unit == 4 { self.read32(src - 4) } else { self.read16(src - 2) as u32 * 0x1_0001 };
+            } else if fifo && matches!(dst, 0x0400_00A0 | 0x0400_00A4) {
+                for _ in 0..ch.remaining {
+                    if is_dma_readable(src) {
+                        ch.latch = self.read32(src);
+                    }
+                    self.apu.push_fifo((dst >> 2 & 1) as usize, ch.latch);
+                    src = src.wrapping_add_signed(src_step);
+                }
             } else if unit == 4 {
                 for _ in 0..ch.remaining {
                     if is_dma_readable(src) {

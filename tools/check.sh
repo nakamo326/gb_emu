@@ -51,11 +51,11 @@ check_teensy() {
     make -C teensy gba-build
 }
 
-# 命令数と、映像・音声が変わっていないこと
+# 命令数と、映像・音声が変わっていないこと。GBA は、アセンブリと Rust の実装の一致も確かめる
 check_bench() {
     command -v qemu-system-arm >/dev/null || { echo "qemu-system-arm がない (apt install qemu-system-arm)"; return 1; }
     (cd tools/m7_bench && cargo run --release) &&
-    (cd tools/gba_m7_bench && cargo run --release)
+    (cd tools/gba_m7_bench && cargo run --release && cargo run --release --bin compare)
 }
 
 names=("$@")

@@ -160,7 +160,7 @@ fn assert_same(a: &mut Gba, b: &mut Gba, seed: u64, frame: u32) {
     assert!(a.framebuffer() == b.framebuffer(), "{at}: 画面");
     assert!(a.bus.ppu.vram == b.bus.ppu.vram, "{at}: VRAM");
     assert!(a.bus.ppu.palette == b.bus.ppu.palette, "{at}: パレット");
-    assert!(a.bus.ppu.oam == b.bus.ppu.oam, "{at}: OAM");
+    assert!(*a.bus.ppu.oam == *b.bus.ppu.oam, "{at}: OAM");
     for (base, len) in [(0x0200_0000, 0x4_0000), (0x0300_0000, 0x8000), (0x0400_00B0, 0x60), (0x0E00_0000, 0x1000)] {
         for addr in (base..base + len).step_by(4) {
             assert_eq!(a.bus.read32(addr), b.bus.read32(addr), "{at}: {addr:08X}");

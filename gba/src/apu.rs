@@ -414,22 +414,19 @@ impl Apu {
             let full = self.dma_mix & 4 << i != 0;
             self.fifo[i].current as i32 * PSG_SCALE * if full { 4 } else { 2 }
         });
+        let (psg_mix, dma_mix) = (self.psg_mix as i32, self.dma_mix as i32);
         // SOUNDCNT_L と SOUNDCNT_H は、どちらも下位が右、上位が左
         let side = |volume_shift: u32, enable_shift: u32, direct_shift: u32| {
-            let mut sum = 0;
-            for (n, &v) in psg.iter().enumerate() {
-                if self.psg_mix >> (enable_shift + n as u32) & 1 != 0 {
-                    sum += v;
-                }
-            }
+            let on = |mix: i32, bit: u32, v: i32| (mix >> bit & 1) * v;
+            let sum = on(psg_mix, enable_shift, psg[0])
+                + on(psg_mix, enable_shift + 1, psg[1])
+                + on(psg_mix, enable_shift + 2, psg[2])
+                + on(psg_mix, enable_shift + 3, psg[3]);
             // PSG は 1 音で最大 ±0x80、Direct Sound は ±0x200
-            let volume = (self.psg_mix >> volume_shift & 7) as i32 + 1;
-            sum = sum * volume >> psg_shift;
-            for (n, &v) in direct.iter().enumerate() {
-                if self.dma_mix >> (direct_shift + n as u32 * 4) & 1 != 0 {
-                    sum += v;
-                }
-            }
+            let volume = (psg_mix >> volume_shift & 7) + 1;
+            let sum = (sum * volume >> psg_shift)
+                + on(dma_mix, direct_shift, direct[0])
+                + on(dma_mix, direct_shift + 4, direct[1]);
             // DAC は 10bit で、はみ出すと頭打ちになる
             (sum.clamp(-0x200 * PSG_SCALE, 0x200 * PSG_SCALE - 1) * (64 / PSG_SCALE)) as i16
         };
@@ -530,6 +527,14 @@ impl Apu {
         }
         if mask & 0xFF00 != 0 {
             self.write_byte(off + 1, hi);
+        }
+    }
+
+    /// DMA から `fifo` (0: A、1: B) へ 1 語を積む。
+    #[inline]
+    pub(crate) fn push_fifo(&mut self, fifo: usize, word: u32) {
+        for val in word.to_le_bytes() {
+            self.fifo[fifo].push(val);
         }
     }
 

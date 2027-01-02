@@ -172,16 +172,9 @@ impl Gba {
 
             // 2. HALT 中: 16 サイクル刻みのイベント前区間を O(1) 一括ワープ
             if self.cpu.halted {
-                let dist = self.cycles_to_next_event();
-                if dist > 16 && self.bus.dma.pending_mask == 0 {
-                    // step() の 16 サイクル刻みと同じ余りになるよう 16 の倍数で境界直前までワープ
-                    let warp = ((dist - 1) >> 4) << 4;
-                    self.bus.apu.step(warp);
-                    self.bus.step_timers(warp);
-                    self.bus.ppu.advance_no_event(warp);
-                }
-                // 境界を踏む 1 ステップ（16 サイクル）
-                if self.advance(16, &mut step_ppu) {
+                // step() の 16 サイクル刻みで境界を踏む時刻まで、まとめて進める
+                let dist = if self.bus.dma.pending_mask == 0 { self.cycles_to_next_event() } else { 1 };
+                if self.advance(dist.next_multiple_of(16), &mut step_ppu) {
                     return;
                 }
                 continue;

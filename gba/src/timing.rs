@@ -115,6 +115,12 @@ impl Timing {
         self.data[(class | access as u8 | (addr >> 24) as u8 & 0xF) as usize] as u32
     }
 
+    /// [`Timing::data`] の `class` の行と、続きの 32bit のアクセス時間の表。`cpu::fast` が直接引く
+    #[cfg(target_arch = "arm")]
+    pub fn tables(&self, class: u8) -> (*const u8, *const u8) {
+        (self.data[class as usize..].as_ptr(), self.seq[1].as_ptr())
+    }
+
     /// 32bit を `n` 個まとめて転送する LDM/STM の、[`Timing::data`] に当たる時間
     #[inline(always)]
     pub fn multiple(&self, class: u8, access: Access, addr: u32, n: u32) -> u32 {

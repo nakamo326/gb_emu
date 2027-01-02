@@ -95,7 +95,7 @@ fn soft_reset(cpu: &mut Cpu, bus: &mut Bus) {
     }
     cpu.regs[14] = 0;
     cpu.regs[15] = if flag == 0 { 0x0800_0000 } else { 0x0200_0000 };
-    cpu.extra_cycles |= super::BRANCHED;
+    cpu.swi_extra |= super::BRANCHED;
     bus.batch.stop();
 }
 

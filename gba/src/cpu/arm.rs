@@ -151,11 +151,11 @@ const ARM_LUT: [ArmOp; 4096] = {
 /// `S=0` / 算術命令用の即値シフト（キャリー出力不要）。
 #[inline(always)]
 fn shift_imm_no_carry(val: u32, op: u32, old_c: u32) -> u32 {
+    let ty = (op >> 5) & 3;
+    let amount = (op >> 7) & 0x1F;
     if (op & 0xFF0) == 0 {
         return val;
     }
-    let ty = (op >> 5) & 3;
-    let amount = (op >> 7) & 0x1F;
     match ty {
         0 => val << amount,
         1 => if amount == 0 { 0 } else { val >> amount },
@@ -166,7 +166,8 @@ fn shift_imm_no_carry(val: u32, op: u32, old_c: u32) -> u32 {
 
 impl Cpu {
     #[inline(always)]
-    pub(super) fn exec_arm(&mut self, bus: &mut Bus, op: u32) {
+    pub(super) fn exec_arm(&mut self, bus: &mut Bus, op: u32) -> u32 {
+        let mut extra = 0;
         let lut_idx = (((op >> 16) & 0xFF0) | ((op >> 4) & 0x0F)) as usize;
         match ARM_LUT[lut_idx] {
             ArmOp::AddImm => {
@@ -175,7 +176,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn].wrapping_add(op2);
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::AddImmS => {
@@ -185,7 +186,7 @@ impl Cpu {
                 let r = self.add_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                     self.restore_cpsr(bus);
                 }
             }
@@ -195,7 +196,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn].wrapping_sub(op2);
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::SubImmS => {
@@ -205,7 +206,7 @@ impl Cpu {
                 let r = self.sub_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                     self.restore_cpsr(bus);
                 }
             }
@@ -214,7 +215,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = op2;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::MovImmS => {
@@ -228,7 +229,7 @@ impl Cpu {
                 }
                 self.regs[rd] = op2;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                     self.restore_cpsr(bus);
                 }
             }
@@ -238,7 +239,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn] & op2;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::EorImm => {
@@ -247,7 +248,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn] ^ op2;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::OrrImm => {
@@ -256,7 +257,7 @@ impl Cpu {
                 let op2 = (op & 0xFF).rotate_right((op >> 8 & 0xF) * 2);
                 self.regs[rd] = self.regs[rn] | op2;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::TstImm => {
@@ -287,7 +288,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn].wrapping_add(op2);
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::AddRegS => {
@@ -297,7 +298,7 @@ impl Cpu {
                 let r = self.add_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                     self.restore_cpsr(bus);
                 }
             }
@@ -307,7 +308,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn].wrapping_sub(op2);
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::SubRegS => {
@@ -317,7 +318,7 @@ impl Cpu {
                 let r = self.sub_flags(self.regs[rn], op2, true);
                 self.regs[rd] = r;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                     self.restore_cpsr(bus);
                 }
             }
@@ -327,7 +328,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn] ^ op2;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::AndReg => {
@@ -336,7 +337,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn] & op2;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::OrrReg => {
@@ -345,7 +346,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = self.regs[rn] | op2;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::MovReg => {
@@ -353,7 +354,7 @@ impl Cpu {
                 let op2 = shift_imm_no_carry(self.regs[(op & 0xF) as usize], op, (self.cpsr >> 29) & 1);
                 self.regs[rd] = op2;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
             }
             ArmOp::TstReg => {
@@ -378,7 +379,7 @@ impl Cpu {
                     self.restore_cpsr(bus);
                 }
             }
-            ArmOp::DpGeneric => self.arm_data_processing(bus, op),
+            ArmOp::DpGeneric => extra = self.arm_data_processing(bus, op),
             ArmOp::LdrImm => {
                 let pre = op & (1 << 24) != 0;
                 let up = op & (1 << 23) != 0;
@@ -395,9 +396,9 @@ impl Cpu {
                 }
                 self.regs[rd] = v;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
-                self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
+                extra += bus.timing.data(self.class, Access::Load32, addr);
             }
             ArmOp::StrImm => {
                 let pre = op & (1 << 24) != 0;
@@ -414,7 +415,7 @@ impl Cpu {
                 if !pre || wb {
                     self.regs[rn] = target;
                 }
-                self.extra_cycles += bus.timing.data(self.class, Access::Store32, addr);
+                extra += bus.timing.data(self.class, Access::Store32, addr);
             }
             ArmOp::LdrbImm => {
                 let pre = op & (1 << 24) != 0;
@@ -432,9 +433,9 @@ impl Cpu {
                 }
                 self.regs[rd] = v;
                 if rd == 15 {
-                    self.extra_cycles |= BRANCHED;
+                    extra |= BRANCHED;
                 }
-                self.extra_cycles += bus.timing.data(self.class, Access::Load16, addr);
+                extra += bus.timing.data(self.class, Access::Load16, addr);
             }
             ArmOp::StrbImm => {
                 let pre = op & (1 << 24) != 0;
@@ -451,66 +452,67 @@ impl Cpu {
                 if !pre || wb {
                     self.regs[rn] = target;
                 }
-                self.extra_cycles += bus.timing.data(self.class, Access::Store16, addr);
+                extra += bus.timing.data(self.class, Access::Store16, addr);
             }
-            ArmOp::SingleTransferReg => self.arm_single_transfer(bus, op),
-            ArmOp::Ldm => self.arm_ldm(bus, op),
-            ArmOp::Stm => self.arm_stm(bus, op),
+            ArmOp::SingleTransferReg => extra = self.arm_single_transfer(bus, op),
+            ArmOp::Ldm => extra = self.arm_ldm(bus, op),
+            ArmOp::Stm => extra = self.arm_stm(bus, op),
             ArmOp::B => {
                 let off = ((op as i32) << 8 >> 6) as u32;
                 self.regs[15] = self.regs[15].wrapping_add(off);
-                self.extra_cycles |= BRANCHED;
+                extra |= BRANCHED;
             }
             ArmOp::Bl => {
                 let off = ((op as i32) << 8 >> 6) as u32;
                 self.regs[14] = self.regs[15].wrapping_sub(4);
                 self.regs[15] = self.regs[15].wrapping_add(off);
-                self.extra_cycles |= BRANCHED;
+                extra |= BRANCHED;
             }
-            ArmOp::Multiply => self.arm_multiply(op),
-            ArmOp::MultiplyLong => self.arm_multiply_long(op),
-            ArmOp::Halfword => self.arm_halfword(bus, op),
+            ArmOp::Multiply => extra = self.arm_multiply(op),
+            ArmOp::MultiplyLong => extra = self.arm_multiply_long(op),
+            ArmOp::Halfword => extra = self.arm_halfword(bus, op),
             ArmOp::BxOrDp => {
                 if op & 0x0FFF_FFF0 == 0x012F_FF10 {
-                    self.arm_bx(op);
+                    extra = self.arm_bx(op);
                 } else {
-                    self.arm_data_processing(bus, op);
+                    extra = self.arm_data_processing(bus, op);
                 }
             }
             ArmOp::SwapOrHalfword => {
                 if op & 0x0FB0_0FF0 == 0x0100_0090 {
-                    self.arm_swap(bus, op);
+                    extra = self.arm_swap(bus, op);
                 } else {
-                    self.arm_halfword(bus, op);
+                    extra = self.arm_halfword(bus, op);
                 }
             }
             ArmOp::MrsOrDp => {
                 if op & 0x0FBF_0FFF == 0x010F_0000 {
                     self.arm_mrs(op);
                 } else {
-                    self.arm_data_processing(bus, op);
+                    extra = self.arm_data_processing(bus, op);
                 }
             }
             ArmOp::MsrRegOrDp => {
                 if op & 0x0FB0_FFF0 == 0x0120_F000 {
                     self.arm_msr(bus, op, false);
                 } else {
-                    self.arm_data_processing(bus, op);
+                    extra = self.arm_data_processing(bus, op);
                 }
             }
             ArmOp::MsrImmOrDp => {
                 if op & 0x0FB0_F000 == 0x0320_F000 {
                     self.arm_msr(bus, op, true);
                 } else {
-                    self.arm_data_processing(bus, op);
+                    extra = self.arm_data_processing(bus, op);
                 }
             }
-            ArmOp::Swi => self.do_swi(bus, op >> 16 & 0xFF),
+            ArmOp::Swi => extra = self.do_swi(bus, op >> 16 & 0xFF),
             ArmOp::Nop => {}
         }
+        extra
     }
 
-    fn arm_bx(&mut self, op: u32) {
+    fn arm_bx(&mut self, op: u32) -> u32 {
         let v = self.regs[(op & 0xF) as usize];
         if v & 1 != 0 {
             self.cpsr |= FLAG_T;
@@ -519,7 +521,7 @@ impl Cpu {
             self.cpsr &= !FLAG_T;
             self.regs[15] = v & !3;
         }
-        self.extra_cycles |= BRANCHED;
+        BRANCHED
     }
 
     /// オペランド 2 のレジスタシフト形。シフト量レジスタ指定時は r15 が +12 で読める。
@@ -532,20 +534,20 @@ impl Cpu {
             if rm == 15 {
                 val = val.wrapping_add(4);
             }
-            self.extra_cycles += 1;
             shift_by_register(val, ty, amount, carry)
         } else {
             shift_by_immediate(self.regs[rm], ty, op >> 7 & 0x1F, carry)
         }
     }
 
-    fn arm_data_processing(&mut self, bus: &mut Bus, op: u32) {
+    fn arm_data_processing(&mut self, bus: &mut Bus, op: u32) -> u32 {
         let opcode = op >> 21 & 0xF;
         let s = op & 1 << 20 != 0;
         let rn = (op >> 16 & 0xF) as usize;
         let rd = (op >> 12 & 0xF) as usize;
         let mut carry = self.cpsr & FLAG_C != 0;
         let reg_shift = op & 1 << 25 == 0 && op & 1 << 4 != 0;
+        let mut extra = reg_shift as u32;
 
         let op2 = if op & 1 << 25 != 0 {
             let rot = (op >> 8 & 0xF) * 2;
@@ -582,7 +584,7 @@ impl Cpu {
         if !(0x8..=0xB).contains(&opcode) {
             self.regs[rd] = result;
             if rd == 15 {
-                self.extra_cycles |= BRANCHED;
+                extra |= BRANCHED;
                 if s {
                     self.restore_cpsr(bus);
                 }
@@ -590,10 +592,11 @@ impl Cpu {
         } else if rd == 15 && s {
             self.restore_cpsr(bus);
         }
+        extra
     }
 
     #[inline]
-    fn arm_multiply(&mut self, op: u32) {
+    fn arm_multiply(&mut self, op: u32) -> u32 {
         let rd = (op >> 16 & 0xF) as usize;
         let rn = (op >> 12 & 0xF) as usize;
         let rs = (op >> 8 & 0xF) as usize;
@@ -607,10 +610,10 @@ impl Cpu {
         if op & 1 << 20 != 0 {
             self.set_nz(r);
         }
-        self.extra_cycles += multiply_cycles(rs_val) + (op >> 21 & 1);
+        multiply_cycles(rs_val) + (op >> 21 & 1)
     }
 
-    fn arm_multiply_long(&mut self, op: u32) {
+    fn arm_multiply_long(&mut self, op: u32) -> u32 {
         let rdhi = (op >> 16 & 0xF) as usize;
         let rdlo = (op >> 12 & 0xF) as usize;
         let rs = (op >> 8 & 0xF) as usize;
@@ -631,10 +634,10 @@ impl Cpu {
                 | if r == 0 { super::FLAG_Z } else { 0 }
                 | ((r >> 32) as u32 & super::FLAG_N);
         }
-        self.extra_cycles += multiply_cycles(rs_val) + 1 + (op >> 21 & 1);
+        multiply_cycles(rs_val) + 1 + (op >> 21 & 1)
     }
 
-    fn arm_swap(&mut self, bus: &mut Bus, op: u32) {
+    fn arm_swap(&mut self, bus: &mut Bus, op: u32) -> u32 {
         let rn = (op >> 16 & 0xF) as usize;
         let rd = (op >> 12 & 0xF) as usize;
         let rm = (op & 0xF) as usize;
@@ -648,8 +651,7 @@ impl Cpu {
             bus.write32(addr, self.regs[rm]);
             self.regs[rd] = v;
         }
-        self.extra_cycles +=
-            bus.timing.data(self.class, Access::Load32, addr) + bus.timing.data(self.class, Access::Store32, addr);
+        bus.timing.data(self.class, Access::Load32, addr) + bus.timing.data(self.class, Access::Store32, addr)
     }
 
     fn arm_mrs(&mut self, op: u32) {
@@ -685,7 +687,8 @@ impl Cpu {
         }
     }
 
-    fn arm_halfword(&mut self, bus: &mut Bus, op: u32) {
+    fn arm_halfword(&mut self, bus: &mut Bus, op: u32) -> u32 {
+        let mut extra = 0;
         let pre = op & 1 << 24 != 0;
         let up = op & 1 << 23 != 0;
         let wb = op & 1 << 21 != 0;
@@ -720,7 +723,7 @@ impl Cpu {
             }
             self.regs[rd] = v;
             if rd == 15 {
-                self.extra_cycles |= BRANCHED;
+                extra |= BRANCHED;
             }
         } else {
             // STRH のみ（SH=2,3 のストアは ARMv4 では未定義）
@@ -731,10 +734,11 @@ impl Cpu {
             }
         }
         let access = if load { Access::Load16 } else { Access::Store16 };
-        self.extra_cycles += bus.timing.data(self.class, access, addr);
+        extra + bus.timing.data(self.class, access, addr)
     }
 
-    fn arm_single_transfer(&mut self, bus: &mut Bus, op: u32) {
+    fn arm_single_transfer(&mut self, bus: &mut Bus, op: u32) -> u32 {
+        let mut extra = 0;
         let pre = op & 1 << 24 != 0;
         let up = op & 1 << 23 != 0;
         let byte = op & 1 << 22 != 0;
@@ -764,7 +768,7 @@ impl Cpu {
             }
             self.regs[rd] = v;
             if rd == 15 {
-                self.extra_cycles |= BRANCHED;
+                extra |= BRANCHED;
             }
         } else {
             // STR r15 は PC+12 を格納する
@@ -784,11 +788,11 @@ impl Cpu {
             (false, true) => Access::Store16,
             (false, false) => Access::Store32,
         };
-        self.extra_cycles += bus.timing.data(self.class, access, addr);
+        extra + bus.timing.data(self.class, access, addr)
     }
 
     #[inline]
-    fn arm_ldm(&mut self, bus: &mut Bus, op: u32) {
+    fn arm_ldm(&mut self, bus: &mut Bus, op: u32) -> u32 {
         let pre = op & 1 << 24 != 0;
         let up = op & 1 << 23 != 0;
         let s = op & 1 << 22 != 0;
@@ -805,16 +809,15 @@ impl Cpu {
                 (if pre { low } else { low.wrapping_add(4) }, low)
             };
             self.regs[15] = self.load32(bus, addr);
-            self.extra_cycles |= BRANCHED;
             if s {
                 self.restore_cpsr(bus);
             }
             if wb {
                 self.regs[rn] = new_base;
             }
-            self.extra_cycles += bus.timing.data(self.class, Access::Load32, addr);
-            return;
+            return BRANCHED | bus.timing.data(self.class, Access::Load32, addr);
         }
+        let mut extra = 0;
         let n = list.count_ones();
         let (mut addr, new_base) = if up {
             (if pre { base.wrapping_add(4) } else { base }, base.wrapping_add(4 * n))
@@ -827,16 +830,9 @@ impl Cpu {
             self.regs[rn] = new_base;
         }
         if !user_bank {
-            let mut m = list & 0x7FFF;
-            while m != 0 {
-                let r = m.trailing_zeros() as usize;
-                m &= m - 1;
-                self.regs[r] = self.load32(bus, addr);
-                addr = addr.wrapping_add(4);
-            }
+            self.load_multiple(bus, list, addr, n);
             if list & 0x8000 != 0 {
-                self.regs[15] = self.load32(bus, addr);
-                self.extra_cycles |= BRANCHED;
+                extra |= BRANCHED;
                 if s {
                     self.restore_cpsr(bus);
                 }
@@ -851,11 +847,11 @@ impl Cpu {
                 self.set_user_reg(r, v);
             }
         }
-        self.extra_cycles += bus.timing.multiple(self.class, Access::Load32, base, n);
+        extra + bus.timing.multiple(self.class, Access::Load32, base, n)
     }
 
     #[inline]
-    fn arm_stm(&mut self, bus: &mut Bus, op: u32) {
+    fn arm_stm(&mut self, bus: &mut Bus, op: u32) -> u32 {
         let pre = op & 1 << 24 != 0;
         let up = op & 1 << 23 != 0;
         let s = op & 1 << 22 != 0;
@@ -875,8 +871,7 @@ impl Cpu {
             if wb {
                 self.regs[rn] = new_base;
             }
-            self.extra_cycles += bus.timing.data(self.class, Access::Store32, addr);
-            return;
+            return bus.timing.data(self.class, Access::Store32, addr);
         }
         let n = list.count_ones();
         let (mut addr, new_base) = if up {
@@ -885,16 +880,14 @@ impl Cpu {
             let low = base.wrapping_sub(4 * n);
             (if pre { low } else { low.wrapping_add(4) }, low)
         };
-        if !s && (list & (0x8000 | (1 << rn))) == 0 {
-            let mut m = list;
-            while m != 0 {
-                let r = m.trailing_zeros() as usize;
-                m &= m - 1;
-                bus.write32(addr, self.regs[r]);
-                addr = addr.wrapping_add(4);
+        let first = list.trailing_zeros() as usize;
+        if !s && list & 0x8000 == 0 {
+            // ベースもリストにあれば、先頭なら旧値、それ以外は書き戻し後の値を格納する
+            if wb && rn != first {
+                self.regs[rn] = new_base;
             }
+            self.store_multiple(bus, list, addr, n);
         } else {
-            let first = list.trailing_zeros() as usize;
             let mut m = list;
             while m != 0 {
                 let r = m.trailing_zeros() as usize;
@@ -902,7 +895,6 @@ impl Cpu {
                 let v = if r == 15 {
                     self.regs[15].wrapping_add(4) // PC+12
                 } else if r == rn && !s {
-                    // ベースがリスト先頭なら旧値、それ以外は wb ありなら書き戻し後の値が格納される
                     if r == first || !wb { base } else { new_base }
                 } else if s {
                     self.user_reg(r)
@@ -916,10 +908,11 @@ impl Cpu {
         if wb {
             self.regs[rn] = new_base;
         }
-        self.extra_cycles += bus.timing.multiple(self.class, Access::Store32, base, n);
+        bus.timing.multiple(self.class, Access::Store32, base, n)
     }
 
-    pub(super) fn do_swi(&mut self, bus: &mut Bus, num: u32) {
+    pub(super) fn do_swi(&mut self, bus: &mut Bus, num: u32) -> u32 {
+        self.swi_extra = 0;
         if self.hle_bios {
             super::swi::execute(self, bus, num);
             self.bios_bus = super::bios_bus::SWI;
@@ -927,6 +920,7 @@ impl Cpu {
             let lr = self.regs[15].wrapping_sub(if self.thumb() { 2 } else { 4 });
             self.exception(MODE_SVC, 0x08, lr);
         }
+        self.swi_extra
     }
 }
 
@@ -943,6 +937,20 @@ mod tests {
         assert_eq!(gba.cpu.regs[0], 0);
         assert_ne!(gba.cpu.cpsr & FLAG_Z, 0);
         assert_eq!(gba.cpu.regs[1], 0xFF00_0000);
+    }
+
+    #[test]
+    fn ldm_stm_wrap_at_the_end_of_iwram() {
+        // 2 語目から、IWRAM の先頭へ折り返す
+        let mut gba = setup(&[]);
+        gba.cpu.regs[..4].copy_from_slice(&[0x11, IWRAM + 0x7FFC, IWRAM + 0x8008, 0x33]);
+        gba.cpu.regs[15] = IWRAM + 0x100;
+        gba.bus.write32(IWRAM + 0x100, 0xE8A1_000D); // stmia r1!, {r0, r2, r3}
+        gba.bus.write32(IWRAM + 0x104, 0xE932_0070); // ldmdb r2!, {r4-r6}
+        step(&mut gba, 2);
+        assert_eq!(gba.cpu.regs[4..7], [0x11, IWRAM + 0x8008, 0x33]);
+        assert_eq!(gba.cpu.regs[1..3], [IWRAM + 0x8008, IWRAM + 0x7FFC]);
+        assert_eq!(gba.bus.read32(IWRAM), IWRAM + 0x8008);
     }
 
     #[test]
