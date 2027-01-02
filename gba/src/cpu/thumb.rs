@@ -9,7 +9,7 @@ use crate::timing::Access;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThumbOp {
+pub(super) enum ThumbOp {
     LslImm,
     LsrImm,
     AsrImm,
@@ -73,7 +73,7 @@ enum ThumbOp {
     Nop,
 }
 
-const THUMB_LUT: [ThumbOp; 1024] = {
+pub(super) const THUMB_LUT: [ThumbOp; 1024] = {
     let mut t = [ThumbOp::Nop; 1024];
     let mut i = 0usize;
     while i < 1024 {

@@ -4,6 +4,8 @@
 //! r15 が指す」規約で近似する。命令の時間は [`crate::timing`] の表から求める。
 
 mod arm;
+#[cfg(target_arch = "arm")]
+mod fast;
 mod idle;
 pub(crate) mod swi;
 mod thumb;
@@ -35,6 +37,9 @@ const HLE_IRQ_CYCLES: u32 = 31;
 
 /// 命令の実行は、取り込み (1S) 以外の時間を返す。r15 を書き換えた命令は、この印を混ぜる
 const BRANCHED: u32 = 1 << 31;
+
+/// [`fast`] があるときは、そこで扱えなかった 1 命令だけを Rust の解釈器で実行して戻る
+const ONE_BY_ONE: bool = cfg!(target_arch = "arm");
 
 /// 乗数の上位バイトがすべて 0 かすべて 1 なら早く終わる (GBATEK の `m`)
 #[inline(always)]
@@ -70,8 +75,12 @@ pub(crate) struct IntrWait {
     resume: u32,
 }
 
+// `fast` のアセンブリが `regs` と `fast` を 1 つの番地から読み書きするので、並びを固定する
+#[repr(C)]
 pub struct Cpu {
     pub regs: [u32; 16],
+    #[cfg(target_arch = "arm")]
+    fast: fast::Context,
     pub cpsr: u32,
     /// r8-r12 の退避（FIQ 以外のモード用と FIQ 用）
     bank_r8_12: [u32; 5],
@@ -109,6 +118,8 @@ impl Cpu {
     pub fn new() -> Self {
         Self {
             regs: [0; 16],
+            #[cfg(target_arch = "arm")]
+            fast: fast::Context::new(),
             cpsr: MODE_SVC | FLAG_I | FLAG_F_INIT,
             bank_r8_12: [0; 5],
             bank_r8_12_fiq: [0; 5],
@@ -436,7 +447,16 @@ impl Cpu {
     /// Thumb と ARM を分け、`pc` と取り込み元をローカルに持つ。挙動は [`Cpu::step`] の繰り返しと一致する。
     pub(crate) fn run_batch(&mut self, bus: &mut Bus, budget: u32) {
         self.skip_idle_loop(bus, budget);
+        #[cfg(target_arch = "arm")]
+        self.map_memory(bus);
         while bus.batch.left > 0 {
+            #[cfg(target_arch = "arm")]
+            {
+                self.run_fast(bus);
+                if bus.batch.left <= 0 {
+                    return;
+                }
+            }
             if self.hle_bios && self.regs[15] == HLE_IRQ_RETURN {
                 let c = self.hle_irq_return(bus);
                 bus.batch.left -= c as i32;
@@ -459,7 +479,7 @@ impl Cpu {
             if extra & BRANCHED == 0 {
                 pc = pc.wrapping_add(2);
                 bus.batch.left -= (code.fetch as u32 + extra) as i32;
-                if bus.batch.left <= 0 {
+                if bus.batch.left <= 0 || ONE_BY_ONE {
                     self.regs[15] = pc;
                     return;
                 }
@@ -473,7 +493,7 @@ impl Cpu {
                 pc = self.regs[15] & !1;
                 code = next;
                 self.class = code.class;
-                if bus.batch.left <= 0 || (self.hle_bios && pc == HLE_IRQ_RETURN) {
+                if bus.batch.left <= 0 || ONE_BY_ONE || (self.hle_bios && pc == HLE_IRQ_RETURN) {
                     self.regs[15] = pc;
                     return;
                 }
@@ -493,7 +513,7 @@ impl Cpu {
             if extra & BRANCHED == 0 {
                 pc = pc.wrapping_add(4);
                 bus.batch.left -= (code.fetch as u32 + extra) as i32;
-                if bus.batch.left <= 0 {
+                if bus.batch.left <= 0 || ONE_BY_ONE {
                     self.regs[15] = pc;
                     return;
                 }
@@ -507,7 +527,7 @@ impl Cpu {
                 pc = self.regs[15] & !3;
                 code = next;
                 self.class = code.class;
-                if bus.batch.left <= 0 || (self.hle_bios && pc == HLE_IRQ_RETURN) {
+                if bus.batch.left <= 0 || ONE_BY_ONE || (self.hle_bios && pc == HLE_IRQ_RETURN) {
                     self.regs[15] = pc;
                     return;
                 }

@@ -280,6 +280,12 @@ impl Bus {
         &mut *self.iwram
     }
 
+    /// EWRAM と IWRAM
+    #[cfg(target_arch = "arm")]
+    pub(crate) fn work_ram_mut(&mut self) -> (&mut [u8; EWRAM_SIZE], &mut [u8; IWRAM_SIZE]) {
+        (&mut *self.ewram, &mut *self.iwram)
+    }
+
     /// アライン済み PC からの高速命令フェッチ（Thumb 用 16bit）。ROM → IWRAM → EWRAM の順で直読。
     #[inline(always)]
     pub(crate) fn fetch16_fast(&mut self, addr: u32) -> u16 {
