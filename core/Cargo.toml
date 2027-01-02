@@ -16,3 +16,4 @@ rgb565-output = []
 
 [dev-dependencies]
 png = "0.18"
+serde_json = "1"
